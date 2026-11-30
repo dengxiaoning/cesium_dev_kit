@@ -1,0 +1,38 @@
+{
+  "name": "create-twin-app",
+  "version": "0.1.0",
+  "description": "Scaffold a digital-twin web app powered by cesium_dev_kit in under five minutes.",
+  "keywords": [
+    "cesium",
+    "digital-twin",
+    "scaffold",
+    "create-twin-app",
+    "cesium_dev_kit"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "create-twin-app": "bin/index.mjs"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "templates",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "homepage": "https://dengxiaoning.github.io/cesium_dev_kit",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dengxiaoning/cesium_dev_kit.git",
+    "directory": "packages/create-twin-app"
+  },
+  "bugs": {
+    "url": "https://github.com/dengxiaoning/cesium_dev_kit/issues"
+  },
+  "scripts": {
+    "smoke": "node scripts/smoke.mjs"
+  }
+}

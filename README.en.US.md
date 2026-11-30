@@ -50,6 +50,20 @@ kit.dispose()
 > Requires Cesium `>=1.105`; `three`, `echarts`, `dat.gui` and `libgif` are optional peer dependencies (installed only when their features are used).
 > The library no longer ships a Cesium Ion token. Pass your own via `extraConfig.AccessToken` or set `Cesium.Ion.defaultAccessToken` before creating the viewer.
 
+### Or: a full project in five minutes
+
+Not in the mood for wiring things up from scratch? Use the scaffold:
+
+```bash
+npm create twin-app@latest my-park
+```
+
+What you get runs immediately: a code-generated campus (six buildings, a main road, a site plot), a panel that saves / restores / exports the scene, and a performance overlay.
+**No model downloads, no Ion token, no intranet** — from `npm install` to something visible on the globe usually takes under five minutes.
+
+Templates: `vue-ts` (Vue 3 + TS, default) and `vanilla-ts` (no framework). Source lives in [`packages/create-twin-app`](./packages/create-twin-app).
+Full walkthrough: [A runnable digital twin in five minutes](./guides/create-twin-app.en.md).
+
 **Docs**: [API docs](https://dengxiaoning.github.io/cesium_dev_kit/) ·
 [Examples (70+)](https://dengxiaoning.github.io/cesium_dev_kit/examples/) ·
 [Live demo](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1) ·
@@ -360,6 +374,9 @@ browsers. The overlay uses shadow DOM and pulls in no UI framework.
 Pure helpers (`computeFrameStats`, `evaluateSuspects`, `buildPrescriptions`) are
 exported from `cesium_dev_kit/perf` and can be unit-tested without a viewer.
 
+Full walkthrough, including benchmarking discipline and six pitfalls:
+[Performance diagnostics in practice](./guides/performance-diagnosis.en.md).
+
 ## Scene documents
 
 The most common request in digital twin work is "can we save what we are looking at?".
@@ -404,6 +421,9 @@ Boundaries:
 - analysis results are not recomputed, only a read-only marker is restored;
 - documents carry `kind` and `version`; `validate()` reports issues down to the exact field.
 
+Full walkthrough, including adapters, layer filtering and version migration:
+[Scene documents](./guides/scene-document.en.md).
+
 ## 3D Tiles
 
 3D Tiles is the staple of digital twins, and the first thing that blocks a project.
@@ -441,6 +461,9 @@ await kit.tiles.add(url, { heightOffset: -12.5 })
 ```
 
 Tile styles and offsets are stored in `kit.twinScene` documents and restored on import.
+
+Full walkthrough with a troubleshooting checklist:
+[The 3D Tiles keeper](./guides/3d-tiles.en.md).
 
 ## Spatial analysis
 
@@ -683,10 +706,14 @@ The pure computation helpers (`computeProfileStats` / `buildProfileChartData` / 
 ## Tutorial
 
 - [Getting started with cesium_dev_kit: your first 3D scene in 10 minutes](./guides/getting-started.en.md)
+- [A runnable digital twin in five minutes: create-twin-app](./guides/create-twin-app.en.md)
 - [Terrain editing in practice: dig a foundation pit and save/reload it](./guides/terrain-editing.en.md)
+- [Performance diagnostics in practice: from "it feels laggy" to "here is what to change"](./guides/performance-diagnosis.en.md)
+- [Scene documents: turning "what you see" into "what you can save"](./guides/scene-document.en.md)
+- [The 3D Tiles keeper: from "it will not load" to "I know what is wrong"](./guides/3d-tiles.en.md)
 - [Cesium + Three.js single-context fusion: make ground objects really sink into terrain](./guides/cesium-three-fusion.en.md)
 
-（中文版见 [`guides/*.zh.md`](./guides/)）
+(Chinese versions: [`guides/*.zh.md`](./guides/))
 
 
 ## Development

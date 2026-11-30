@@ -50,6 +50,20 @@ kit.dispose()
 > 需要 Cesium `>=1.105`；`three`、`echarts`、`dat.gui`、`libgif` 均为可选 peer 依赖，只在使用对应功能时安装。
 > 库内不再内置 Cesium Ion token，请通过 `extraConfig.AccessToken` 传入，或在应用入口设置 `Cesium.Ion.defaultAccessToken`。
 
+### 或者：5 分钟起一个完整项目
+
+不想从零配环境？直接用脚手架：
+
+```bash
+npm create twin-app@latest my-park
+```
+
+生成的项目开箱能跑：一个用代码画的园区（6 栋楼 + 主路 + 地块）、一个能保存 / 还原 / 导出场景的面板、
+一个性能浮层。**不下载模型、不要 Ion token、不连内网**，`npm install` 完到看到地球有东西，通常 5 分钟内。
+
+模板：`vue-ts`（Vue 3 + TS，默认）/ `vanilla-ts`（无框架）。源码在 [`packages/create-twin-app`](./packages/create-twin-app)，
+完整说明见 [5 分钟搭一个能跑的数字孪生](./guides/create-twin-app.zh.md)。
+
 **文档入口**：[API 文档](https://dengxiaoning.github.io/cesium_dev_kit/) ·
 [示例大全（70+）](https://dengxiaoning.github.io/cesium_dev_kit/examples/) ·
 [在线 Demo](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1) ·
@@ -665,6 +679,7 @@ kit.analysis.createProfileAnalysis({
 ## 教程
 
 - [快速上手：10 分钟画出第一个三维场景](./guides/getting-started.zh.md)
+- [5 分钟搭一个能跑的数字孪生：create-twin-app](./guides/create-twin-app.zh.md)
 - [地形编辑实战：开挖基坑并导出 / 载入](./guides/terrain-editing.zh.md)
 - [性能体检实战：从「感觉卡」到「知道改哪」](./guides/performance-diagnosis.zh.md)
 - [场景文档：把「看到的」变成「存得下的」](./guides/scene-document.zh.md)

@@ -6,9 +6,31 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
-## 1.6.0 - 2026-11-30
+## 1.6.0 - 2026-12-01
 
 ### 新增 / 变更（Added / Changed）
+
+- 新增 3D Tiles 模块 `kit.tiles`
+  
+  - 加载：`add(url, options)` 支持 SSE、显存上限、阴影、请求头、整体抬高与自动定位
+  - 定位与拾取：`flyTo()` / `pick()`，拾取结果带 batchId 与属性表
+  - 样式：`buildCategoryStyle()` / `buildRangeStyle()` 生成 Cesium3DTileStyle，支持清除
+  - 体检：`inspect()` / `diagnose()` / `toMarkdown()`，覆盖加载失败、悬浮、埋入、
+    包围球异常、SSE 偏高、显存偏高六类结论
+  - 状态：`captureState()` / `applyState()`，并内置 `createTilesAdapter()` 接入场景文档
+  - 新增 `cesium_dev_kit/tiles` 子路径（第 21 个），示例页「3D Tiles 管家」与指南
+- feat(twin-scene): 新增场景文档模块，把场景抽象为可存储 / 可传输 / 可回放的 JSON
+  
+  - 新增 `kit.twinScene`：`capture` / `apply` / `exportScene` / `importScene` / `save` / `load`
+  - 五类节点：相机、图层（影像 / 数据源 / 3D Tiles）、标注、分析结果快照、自定义（适配器）
+  - 纯数据层 `twinSceneCore`：schema 校验、版本迁移、diff、摘要，无 Cesium 依赖、可单测
+  - 适配器机制：`registerAdapter` 让视频、土方等模块随场景一起存取；`terrainEdit` 已内置接入
+  - 新增 `cesium_dev_kit/twin-scene` 子路径（第 20 个）、示例页与 `guides/scene-document.zh.md`
+  - 已知边界：v0 不重建新图层、不重算分析、只捕获模块自身创建的标注
+  - 采集时跳过空数据源：kit 的绘制 / 图形模块会各自挂一个空的 `drawLayer` / `graphicsLayer`，
+    之前它们会全部进文档，一个两图层的场景能采集出 30 个节点
+  - 数据源图层支持按 **name** 兜底匹配：id 是采集顺序生成的，业务重建图层后必然对不上，
+    名字才是跨会话稳定的锚点
 
 - 新增 `kit.perf` 性能体检模块：采样真实帧间隔，输出 FPS / P95 帧耗时 / draw call / Entity / 瓦片与内存指标，
   给出 6 条可执行处方（按需渲染、放宽 SSE、限制瓦片缓存、关闭 MSAA、关闭阴影、Entity → Primitive 建议），

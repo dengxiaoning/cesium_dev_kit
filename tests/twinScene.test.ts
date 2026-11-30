@@ -316,7 +316,8 @@ function createMockViewer() {
     maximumMemoryUsage: 512,
     url: 'https://tiles.example.com/tileset.json'
   }
-  const dataSource = { name: 'geojson-1', show: true }
+  // 真实数据源里一定有实体；没有实体的数据源按设计不进场景文档
+  const dataSource = { name: 'geojson-1', show: true, entities: { values: [{ id: 'building-1' }] } }
   const camera: any = {
     positionCartographic: { longitude: 2.0301, latitude: 0.6961, height: 1200 },
     heading: 0.7854,
@@ -378,6 +379,37 @@ describe('TwinScene 模块', () => {
 
     const tilesetNode = doc.nodes.find((node) => node.type === 'layer' && node.kind === 'tileset')
     expect(tilesetNode && tilesetNode.type === 'layer' ? tilesetNode.url : '').toContain('tileset.json')
+  })
+
+  it('空数据源不会被采集进文档', () => {
+    // kit 的绘制 / 图形模块会各自挂一个空的 drawLayer / graphicsLayer，
+    // 它们不是业务图层，进文档只会让节点列表变成噪音
+    const { viewer, scene } = setup()
+    const existing = viewer.dataSources.get(0)
+    const emptyLayer = { name: 'drawLayer', show: true, entities: { values: [] } }
+    viewer.dataSources = {
+      length: 2,
+      get: (index: number) => (index === 0 ? existing : emptyLayer)
+    } as any
+
+    const doc = scene.capture()
+    const names = doc.nodes.filter((node) => node.type === 'layer').map((node) => node.name)
+    expect(names).not.toContain('drawLayer')
+    expect(names).toContain('geojson-1')
+  })
+
+  it('重建同名数据源后仍能按名字还原', () => {
+    // id 是采集顺序生成的，业务重建图层后必然对不上；名字才是跨会话稳定的锚点
+    const { viewer, scene } = setup()
+    const doc = scene.capture()
+
+    const rebuilt = { name: 'geojson-1', show: false, entities: { values: [{ id: 'building-1' }] } }
+    viewer.dataSources = { length: 1, get: () => rebuilt } as any
+
+    const result = scene.apply(doc)
+    const skippedLayers = result.skipped.filter((item) => item.type === 'layer')
+    expect(skippedLayers).toHaveLength(0)
+    expect(rebuilt.show).toBe(true)
   })
 
   it('多次采集得到稳定的图层 id', () => {

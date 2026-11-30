@@ -319,6 +319,11 @@ export function createTwinSceneModule() {
         for (let i = 0; i < dataSources.length; i++) {
           const source = dataSources.get(i)
           if (!source) continue
+          // 空数据源不进文档：kit 的绘制 / 图形模块会各自挂一个空的 drawLayer / graphicsLayer，
+          // 它们只是运行时脚手架，存进文档只会让节点列表变成噪音。
+          // 真的画了东西（实体数 > 0）才会被采集。
+          const entityCount = source.entities?.values?.length ?? 0
+          if (entityCount === 0) continue
           const node: TwinLayerNode = {
             type: 'layer',
             id: this._idFor(source, 'datasource'),
@@ -486,7 +491,13 @@ export function createTwinSceneModule() {
         node.url && !byId
           ? layers.find((item) => item.node.url === node.url && item.node.kind === node.kind)
           : undefined
-      const hit = byId ?? byUrl
+      // 数据源按名字兜底：id 是「采集顺序」生成的，重建同名图层后必然对不上，
+      // 但名字是业务自己起的、跨会话稳定（比如 park / buildings）。
+      const byName =
+        !byId && !byUrl && node.kind === 'datasource' && node.name
+          ? layers.find((item) => item.node.kind === 'datasource' && item.node.name === node.name)
+          : undefined
+      const hit = byId ?? byUrl ?? byName
       if (!hit) {
         return {
           ok: false,

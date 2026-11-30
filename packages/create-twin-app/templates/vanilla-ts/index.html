@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>__PROJECT_TITLE__</title>
+  </head>
+  <body>
+    <div class="twin">
+      <div id="twin-canvas" class="twin-canvas"></div>
+
+      <header class="twin-hud">
+        <h1>__PROJECT_TITLE__</h1>
+        <p>cesium_dev_kit 脚手架 · 场景可保存、可还原、可导出</p>
+      </header>
+
+      <section class="twin-panel">
+        <div class="row">
+          <button type="button" id="btn-save">保存场景</button>
+          <button type="button" id="btn-restore">还原场景</button>
+        </div>
+        <div class="row">
+          <button type="button" id="btn-export">导出 JSON</button>
+          <button type="button" id="btn-reset">重置园区</button>
+        </div>
+        <div class="row">
+          <button type="button" id="btn-perf">打开性能浮层</button>
+        </div>
+        <p class="summary" id="summary"></p>
+        <p class="status" id="status">正在初始化…</p>
+        <p class="tip">拖动地球转一圈再点「保存 → 重置 → 还原」，相机会回到你保存时的位置。</p>
+      </section>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

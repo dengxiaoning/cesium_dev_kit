@@ -353,6 +353,7 @@
     "test:e2e": "playwright test",
     "serve": "vite preview",
     "check:exports": "node scripts/check-exports.mjs",
+    "scaffold:smoke": "node packages/create-twin-app/scripts/smoke.mjs",
     "check:publint": "publint",
     "check:types": "attw --pack . --profile node16",
     "check:pkg": "npm run build:lib && npm run check:exports && publint && attw --pack . --profile node16",
