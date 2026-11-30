@@ -1,6 +1,6 @@
 {
   "name": "cesium_dev_kit",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "description": "A Cesium development kit: plotting, measurement, analysis, custom materials/primitives, sensors, heatmap, effects and more.",
   "keywords": [
     "cesium",
@@ -230,6 +230,16 @@
         "default": "./dist/terrain.cjs"
       }
     },
+    "./perf": {
+      "import": {
+        "types": "./dist/perf.d.mts",
+        "default": "./dist/perf.mjs"
+      },
+      "require": {
+        "types": "./dist/perf.d.ts",
+        "default": "./dist/perf.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "typesVersions": {
@@ -287,6 +297,9 @@
       ],
       "terrain": [
         "dist/terrain.d.ts"
+      ],
+      "perf": [
+        "dist/perf.d.ts"
       ]
     }
   },

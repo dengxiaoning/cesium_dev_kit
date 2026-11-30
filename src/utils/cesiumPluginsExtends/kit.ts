@@ -16,7 +16,8 @@ import {
   StraightArrow,
   PincerArrow,
   ThreeJs,
-  TerrainEdit
+  TerrainEdit,
+  Perf
 } from './libs'
 import type { BaseInstance } from './libs/Base'
 import { disposeModule, resolveScopedConstructor, transferCleanups, disposeViewer } from './libs/Base'
@@ -37,6 +38,7 @@ import type { StraightArrowInstance } from './libs/plot/StraightArrow'
 import type { PincerArrowInstance } from './libs/plot/PincerArrow'
 import type { ThreeJsInstance } from './libs/ThreeJs'
 import type { TerrainEditInstance } from './libs/TerrainEdit'
+import type { PerfInstance } from './libs/Perf'
 import { createContext, disposeContext } from './libs/context'
 import type { CesiumContext, CesiumContextOptions } from './libs/context'
 import { reportError } from './libs/errors'
@@ -97,6 +99,12 @@ export interface ResModulesType {
    * 依赖 three.js：需要 `createKit({ three })`，并在使用前调用 `kit.threeJs.initThree()`。
    */
   terrainEdit: TerrainEditInstance
+  /**
+   * 性能体检模块：采样帧率 / 场景开销，给出并执行优化处方。
+   *
+   * 不依赖 three.js，任意 kit 实例都可用。
+   */
+  perf: PerfInstance
 }
 
 /**
@@ -210,9 +218,12 @@ export function createKit(options: CreateKitOptions): ResModulesType {
   const _threeJs = new ThreeJs(_viewer, cesiumGlobal, defaultStatic, threeConf)
   // 地形编辑依赖 three 场景，先拿到 threeJs 实例，真正绘制时再要求 initThree
   const _terrainEdit = new TerrainEdit(_viewer, cesiumGlobal, three, _threeJs)
+  // 性能体检只读 scene，不依赖 three；放在最前面销毁，确保浮层与采样先停
+  const _perf = new Perf(_viewer, cesiumGlobal)
 
   // 按「依赖方先销毁、viewer 最后销毁」的顺序释放各模块资源
   const moduleInstances: any[] = [
+    _perf,
     _terrainEdit,
     _threeJs,
     _analysis,
@@ -275,6 +286,7 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     pincerArrowObj: _pincerArrowObj,
     threeJs: _threeJs,
     terrainEdit: _terrainEdit,
+    perf: _perf,
     dispose,
     isDisposed: () => disposed
   }

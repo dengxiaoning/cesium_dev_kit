@@ -10,6 +10,7 @@ import { ThreeJs } from './ThreeJs'
 import { Control } from './Control'
 import { Math2d, Math3d, AttackArrow, StraightArrow, PincerArrow } from '../libs/index'
 import { TerrainEdit } from '../libs/index'
+import { Perf } from './Perf'
 
 export type { SingleImportOptions, SingleImportConstructor } from './Base'
 export {
@@ -28,5 +29,6 @@ export {
   AttackArrow,
   StraightArrow,
   PincerArrow,
-  TerrainEdit
+  TerrainEdit,
+  Perf
 }

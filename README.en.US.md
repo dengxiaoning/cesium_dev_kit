@@ -15,10 +15,10 @@
 
 ### Why choose it
 
-- **Import only what you need**: 18 subpaths (`/graphics`, `/analysis`, `/three`, `/terrain`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
+- **Import only what you need**: 19 subpaths (`/graphics`, `/analysis`, `/three`, `/terrain`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
 - **Rare capabilities**: terrain editing (excavation / raise / terraces / water / cut-fill) and Three.js single-context fusion (sharing Cesium's canvas and depth buffer) are uncommon in the Cesium ecosystem.
 - **Framework-agnostic**: a plain API that works in React / Vue / vanilla; `createKit()` has a clear lifecycle and an idempotent `dispose()`.
-- **Maintainable**: TypeScript types, stable error codes, 477 APIs, 70+ live examples, docs and demo match one-to-one.
+- **Maintainable**: TypeScript types, stable error codes, 497 APIs, 70+ live examples, docs and demo match one-to-one.
 
 ### 30-second quick start
 
@@ -166,7 +166,7 @@ Each subpath only bundles its own dependency graph. For example
 Available subpaths: `/graphics`, `/material`, `/primitive`, `/draw`, `/analysis`,
 `/plugin`, `/pass-effect`, `/control`, `/three`, `/vue`, `/react`, `/plot`,
 `/history`, `/annotation`, `/web-components`, `/custom-cesium-plugin`,
-`/default-static`, `/terrain`.
+`/default-static`, `/terrain`, `/perf`.
 
 ### Default images and assets
 
@@ -330,6 +330,35 @@ Caveats:
 - Do not call `renderer.setSize()` in fused mode: assigning canvas width/height clears the drawing buffer (and wipes Cesium's frame). Size is driven by Cesium's canvas.
 
 To check whether occlusion is actually active, call `kit.threeJs.getFusionStatus()`; it reports frustum count, logarithmic depth, MSAA samples and the current depth source.
+
+## Performance diagnostics
+
+Two questions dominate 3D projects: "where is the bottleneck?" and "did the tuning
+actually help?". `kit.perf` closes the loop: sample → diagnose → prescribe → re-measure.
+
+```ts
+const perf = kit.perf
+perf.start()
+perf.panel({ position: 'bottom-right' }) // FPS / draw calls / entities / tiles
+
+const report = perf.report()
+console.log(report.suspects) // [{ id: 'entity-overload', ... }]
+
+const result = await perf.benchmark()
+console.log(result.before.stats.avgFps, '->', result.after.stats.avgFps)
+```
+
+Six prescriptions ship today: request-render mode, relaxed screen-space error,
+capped tile cache, MSAA off, shadows off, and Entity → Primitive (advice only).
+Every `apply()` is reversible, and `destroy()` restores the scene automatically.
+
+Notes: frame stats come from `scene.postRender` and exclude idle gaps, so
+request-render mode does not skew the FPS; draw calls are approximated from
+`scene.frameState.commandList.length`; JS heap is only available in Chromium-based
+browsers. The overlay uses shadow DOM and pulls in no UI framework.
+
+Pure helpers (`computeFrameStats`, `evaluateSuspects`, `buildPrescriptions`) are
+exported from `cesium_dev_kit/perf` and can be unit-tested without a viewer.
 
 ## Spatial analysis
 

@@ -41,7 +41,7 @@ const LIB_DIR = path.join(ROOT, 'src/utils/cesiumPluginsExtends/libs')
 const OUT_DIR = path.join(ROOT, 'src/utils/cesiumPluginsExtends/api')
 
 /** 不参与文档生成的实现文件 */
-const SKIP_FILES = new Set(['index.ts', 'heatmap.ts', 'glsl'])
+const SKIP_FILES = new Set(['index.ts', 'heatmap.ts', 'perfCore.ts', 'glsl'])
 
 /** 参与文档生成的源码目录：libs/ 下的模块，以及 libs/plot 下的标绘箭头 */
 const SOURCE_DIRS = [

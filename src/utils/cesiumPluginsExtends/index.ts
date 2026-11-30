@@ -19,6 +19,7 @@ import {
   StraightArrow,
   PincerArrow,
   TerrainEdit,
+  Perf,
 } from './singleImport/index'
 
 export type { CreateKitOptions, ResModulesType } from './indexOld'
@@ -44,6 +45,22 @@ export type {
   TerrainTemplateType,
   TerrainTemplateOptions
 } from './libs/TerrainEdit'
+export type {
+  PerfInstance,
+  PerfConstructor,
+  PerfStartOptions,
+  PerfPanelOptions,
+  PerfApplyResult,
+  PerfBenchmarkResult
+} from './libs/Perf'
+export type {
+  PerfReport,
+  PerfThresholds,
+  SceneMetrics,
+  TilesMetrics,
+  Suspect,
+  Prescription
+} from './libs/perfCore'
 
 export {
   // 推荐入口
@@ -81,4 +98,5 @@ export {
   StraightArrow,
   PincerArrow,
   TerrainEdit,
+  Perf,
 };

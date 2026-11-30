@@ -6,6 +6,17 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.6.0 - 2026-11-30
+
+### 新增 / 变更（Added / Changed）
+
+- 新增 `kit.perf` 性能体检模块：采样真实帧间隔，输出 FPS / P95 帧耗时 / draw call / Entity / 瓦片与内存指标，
+  给出 6 条可执行处方（按需渲染、放宽 SSE、限制瓦片缓存、关闭 MSAA、关闭阴影、Entity → Primitive 建议），
+  支持一键应用 / 撤销、前后对比 `benchmark()`、Markdown 报告，以及基于影子 DOM 的无框架浮层。
+  
+  新增 `cesium_dev_kit/perf` 子路径，导出纯计算函数（`computeFrameStats` / `evaluateSuspects` /
+  `buildPrescriptions` / `reportToMarkdown`），可脱离 viewer 单测。
+
 ## 1.5.1 - 2026-11-28
 
 ### 修复（Fixed）

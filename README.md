@@ -15,10 +15,10 @@
 
 ### 为什么选它
 
-- **按需引入**：18 个子路径（`/graphics`、`/analysis`、`/three`、`/terrain`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
+- **按需引入**：19 个子路径（`/graphics`、`/analysis`、`/three`、`/terrain`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
 - **稀缺能力**：地形编辑（开挖 / 堆高 / 台阶 / 水面 / 土方统计）和 Three.js 单上下文深度融合（共享 Cesium 的 canvas 与深度缓冲），在 Cesium 生态里都不常见。
 - **无框架绑定**：原生 API，React / Vue / 原生页面都能用；`createKit()` 生命周期清晰，`dispose()` 幂等。
-- **可维护**：TypeScript 类型、稳定错误码、477 个 API、70+ 在线示例，文档与 Demo 一一对应。
+- **可维护**：TypeScript 类型、稳定错误码、497 个 API、70+ 在线示例，文档与 Demo 一一对应。
 
 ### 30 秒上手
 
@@ -157,7 +157,7 @@ dispose()
 `cesium_dev_kit/graphics` 不会连带引入 `echarts` / `dat.gui`。可用子路径：
 `/graphics`、`/material`、`/primitive`、`/draw`、`/analysis`、`/plugin`、
 `/pass-effect`、`/control`、`/three`、`/vue`、`/react`、`/plot`、`/history`、
-`/annotation`、`/web-components`、`/custom-cesium-plugin`、`/default-static`、`/terrain`。
+`/annotation`、`/web-components`、`/custom-cesium-plugin`、`/default-static`、`/terrain`、`/perf`。
 
 ### 默认图片与静态资源
 
@@ -312,6 +312,39 @@ kit.threeJs.loop(() => {
 - 融合模式不要调用 `renderer.setSize()`：给 canvas 宽高赋值会清空绘制缓冲（连带擦掉 Cesium 的画面），尺寸由 Cesium 的画布决定。
 
 排查遮挡是否生效，用 `kit.threeJs.getFusionStatus()`，它会返回视锥数量、对数深度开关、MSAA 采样数与当前深度来源。
+
+## 性能体检
+
+三维项目最常见的两个问题是「不知道慢在哪」和「调完不知道有没有变好」。
+`kit.perf` 把这两件事做成闭环：采样 → 体检 → 处方 → 复测。
+
+```ts
+const perf = kit.perf
+perf.start()
+perf.panel({ position: 'bottom-right' }) // 实时浮层：FPS / draw call / Entity / 瓦片
+
+// 3 秒后
+const report = perf.report()
+console.log(report.suspects) // [{ id: 'entity-overload', title: 'Entity 数量过多', ... }]
+
+// 一键应用可自动执行的处方，并前后各采样一次
+const result = await perf.benchmark()
+console.log(result.before.stats.avgFps, '->', result.after.stats.avgFps)
+```
+
+目前包含 6 条处方：开启按需渲染、放宽屏幕空间误差、限制瓦片缓存、关闭 MSAA、
+关闭阴影，以及 Entity → Primitive（只给建议，不改业务代码）。所有 `apply()` 都能
+`revert()`，`destroy()` 会自动还原，不会把场景留在被改过的状态。
+
+边界说明：
+
+- 帧率基于 `scene.postRender` 统计；开启按需渲染后，静止期的长间隔计入 `idleFrames`，不会把帧率算低；
+- draw call 取 `scene.frameState.commandList.length`，是近似值；
+- 堆内存只有 Chrome 系浏览器能拿到，其他环境该字段为 `undefined`；
+- 浮层使用影子 DOM，不依赖任何 UI 框架，也不会污染宿主样式。
+
+纯计算部分（`computeFrameStats` / `evaluateSuspects` / `buildPrescriptions`）从
+`cesium_dev_kit/perf` 导出，可脱离 viewer 单测。
 
 ## 空间分析
 
@@ -551,6 +584,7 @@ kit.analysis.createProfileAnalysis({
 
 - [快速上手：10 分钟画出第一个三维场景](./guides/getting-started.zh.md)
 - [地形编辑实战：开挖基坑并导出 / 载入](./guides/terrain-editing.zh.md)
+- [性能体检实战：从「感觉卡」到「知道改哪」](./guides/performance-diagnosis.zh.md)
 - [Cesium + Three.js 单上下文融合](./guides/cesium-three-fusion.zh.md)
 
 （英文版见 [`guides/*.en.md`](./guides/)）

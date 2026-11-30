@@ -16,6 +16,7 @@ import { StraightArrow } from './plot/StraightArrow'
 import { PincerArrow } from './plot/PincerArrow'
 import { ThreeJs } from './ThreeJs'
 import { TerrainEdit } from './TerrainEdit'
+import { Perf } from './Perf'
 
 
 export {
@@ -36,5 +37,6 @@ export {
   StraightArrow,
   PincerArrow,
   ThreeJs,
-  TerrainEdit
+  TerrainEdit,
+  Perf
 }

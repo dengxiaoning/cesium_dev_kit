@@ -1008,6 +1008,22 @@
         }
       },
       {
+        "name": "perf",
+        "path": "perf",
+        "component": "example/tools/perf/index",
+        "meta": {
+          "auth": [
+            "admin",
+            "test"
+          ],
+          "title": "性能体检",
+          "icon": "mdi:speedometer",
+          "isAffix": false,
+          "isHide": false,
+          "isKeepAlive": true
+        }
+      },
+      {
         "name": "drag",
         "path": "drag",
         "component": "example/tools/drag/index",

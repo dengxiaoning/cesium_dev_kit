@@ -33,7 +33,8 @@ export default defineConfig({
     history: 'src/utils/cesiumPluginsExtends/history/index.ts',
     annotation: 'src/utils/cesiumPluginsExtends/annotation/index.ts',
     'web-components': 'src/utils/cesiumPluginsExtends/web-components/index.ts',
-    terrain: 'src/utils/cesiumPluginsExtends/terrain/index.ts'
+    terrain: 'src/utils/cesiumPluginsExtends/terrain/index.ts',
+    perf: 'src/utils/cesiumPluginsExtends/singleImport/Perf.ts'
   },
   format: ['esm', 'cjs'],
   dts: true,
