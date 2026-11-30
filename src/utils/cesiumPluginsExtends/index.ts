@@ -20,6 +20,8 @@ import {
   PincerArrow,
   TerrainEdit,
   Perf,
+  TwinScene,
+  Tiles,
 } from './singleImport/index'
 
 export type { CreateKitOptions, ResModulesType } from './indexOld'
@@ -61,6 +63,82 @@ export type {
   Suspect,
   Prescription
 } from './libs/perfCore'
+export { createTerrainAdapter, TWIN_SCENE_KIND, TWIN_SCENE_VERSION } from './libs/TwinScene'
+export type {
+  TwinSceneInstance,
+  TwinSceneConstructor,
+  TwinSceneAdapter,
+  TwinSceneCaptureOptions,
+  TwinSceneApplyOptions,
+  TwinSceneApplyResult,
+  TwinSceneEvent,
+  TwinSceneListener
+} from './libs/TwinScene'
+export {
+  createTwinSceneDoc,
+  describeTwinScene,
+  diffTwinScene,
+  migrateTwinScene,
+  normalizeTwinScene,
+  summarizeTwinScene,
+  validateTwinScene,
+  TWIN_SCENE_MIGRATIONS
+} from './libs/twinSceneCore'
+export { createTilesAdapter } from './libs/Tiles'
+export type {
+  TileAddOptions,
+  TileApplyStateResult,
+  TileFlyOptions,
+  TilePickResult,
+  TileShadows,
+  TilesConstructor,
+  TilesHandle,
+  TilesInstance
+} from './libs/Tiles'
+export {
+  DEFAULT_TILE_THRESHOLDS,
+  aggregateTilesReport,
+  buildCategoryStyle,
+  buildRangeStyle,
+  diffTileState,
+  evaluateTileMeasure,
+  normalizeStyle,
+  severityWeight,
+  tilesReportToMarkdown
+} from './libs/tileCore'
+export type {
+  TileCategoryRule,
+  TileIssue,
+  TileIssueCode,
+  TileMeasure,
+  TileRangeStop,
+  TileState,
+  TileStyleJson,
+  TileStyleOptions,
+  TileThresholds,
+  TilesReport,
+  TilesReportItem
+} from './libs/tileCore'
+export type {
+  TwinSceneDoc,
+  TwinSceneIssue,
+  TwinSceneValidation,
+  TwinSceneDiffResult,
+  TwinSceneSummary,
+  TwinSceneMigrationResult,
+  TwinNode,
+  TwinNodeType,
+  TwinNodeChange,
+  TwinLayerNode,
+  TwinLayerKind,
+  TwinAnnotationNode,
+  TwinAnnotationStyle,
+  TwinAnnotationGeometry,
+  TwinAnalysisNode,
+  TwinCustomNode,
+  TwinCamera,
+  TwinPosition
+} from './libs/twinSceneCore'
 
 export {
   // 推荐入口
@@ -99,4 +177,6 @@ export {
   PincerArrow,
   TerrainEdit,
   Perf,
+  TwinScene,
+  Tiles,
 };

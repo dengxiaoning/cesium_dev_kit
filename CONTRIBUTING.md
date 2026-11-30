@@ -24,6 +24,24 @@ This project exists thanks to all the people who contribute.<br/>
    pick `patch` / `minor` / `major`.
 9. Make a new `pull request` in [cesium_dev_kit](https://github.com/dengxiaoning/cesium_dev_kit) repository.
 
+## Touching JSDoc? Run the docs gate first
+
+CI regenerates both doc sites and fails if any English page still contains Chinese. The check
+only sees the generated HTML, so problems stay invisible until a rebuild. Three traps:
+
+- **Do not put `@category` in source.** Categories are injected from `CATEGORIES_ZH` / `CATEGORIES_EN`
+  in `scripts/gen-api-stubs.mjs`; a hand-written tag survives into `modules.html` as Chinese.
+- **Comments inside an `@example` code fence are skipped** by the translator. Drop the ` ```ts `
+  fence, or write the comment and any sample strings in English.
+- Add missing text to `scripts/i18n/exact.json` (single line) or `blocks.json` (multi-line, key is
+  the lines joined with `\n`). Whatever is left is listed in `.i18n-untranslated.md`.
+
+Run this before pushing anything under `src/`:
+
+```bash
+npm run docs:verify   # docs:all + docs:check
+```
+
 ## Git Contribution submission specification
 
 - `feat` New features

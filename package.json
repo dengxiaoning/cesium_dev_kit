@@ -240,6 +240,26 @@
         "default": "./dist/perf.cjs"
       }
     },
+    "./twin-scene": {
+      "import": {
+        "types": "./dist/twin-scene.d.mts",
+        "default": "./dist/twin-scene.mjs"
+      },
+      "require": {
+        "types": "./dist/twin-scene.d.ts",
+        "default": "./dist/twin-scene.cjs"
+      }
+    },
+    "./tiles": {
+      "import": {
+        "types": "./dist/tiles.d.mts",
+        "default": "./dist/tiles.mjs"
+      },
+      "require": {
+        "types": "./dist/tiles.d.ts",
+        "default": "./dist/tiles.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "typesVersions": {
@@ -300,6 +320,12 @@
       ],
       "perf": [
         "dist/perf.d.ts"
+      ],
+      "twin-scene": [
+        "dist/twin-scene.d.ts"
+      ],
+      "tiles": [
+        "dist/tiles.d.ts"
       ]
     }
   },

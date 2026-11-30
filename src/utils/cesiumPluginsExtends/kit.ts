@@ -17,7 +17,11 @@ import {
   PincerArrow,
   ThreeJs,
   TerrainEdit,
-  Perf
+  Perf,
+  TwinScene,
+  Tiles,
+  createTerrainAdapter,
+  createTilesAdapter
 } from './libs'
 import type { BaseInstance } from './libs/Base'
 import { disposeModule, resolveScopedConstructor, transferCleanups, disposeViewer } from './libs/Base'
@@ -39,6 +43,8 @@ import type { PincerArrowInstance } from './libs/plot/PincerArrow'
 import type { ThreeJsInstance } from './libs/ThreeJs'
 import type { TerrainEditInstance } from './libs/TerrainEdit'
 import type { PerfInstance } from './libs/Perf'
+import type { TwinSceneInstance } from './libs/TwinScene'
+import type { TilesInstance } from './libs/Tiles'
 import { createContext, disposeContext } from './libs/context'
 import type { CesiumContext, CesiumContextOptions } from './libs/context'
 import { reportError } from './libs/errors'
@@ -105,6 +111,19 @@ export interface ResModulesType {
    * 不依赖 three.js，任意 kit 实例都可用。
    */
   perf: PerfInstance
+  /**
+   * 场景文档模块：把当前场景采集为 JSON（相机 / 图层 / 标注 / 分析 / 适配器内容），
+   * 支持还原、存取与 diff。
+   *
+   * 不依赖 three.js。`terrainEdit` 的地形改动已通过内置适配器接进来。
+   */
+  twinScene: TwinSceneInstance
+  /**
+   * 3D Tiles 模块：加载、定位、拾取、样式与体检。
+   *
+   * 瓦片集的样式与抬高量会随场景文档一起保存（通过内置适配器）。
+   */
+  tiles: TilesInstance
 }
 
 /**
@@ -220,10 +239,22 @@ export function createKit(options: CreateKitOptions): ResModulesType {
   const _terrainEdit = new TerrainEdit(_viewer, cesiumGlobal, three, _threeJs)
   // 性能体检只读 scene，不依赖 three；放在最前面销毁，确保浮层与采样先停
   const _perf = new Perf(_viewer, cesiumGlobal)
+  // 3D Tiles：不依赖 three，瓦片集样式会通过适配器进入场景文档
+  const _tiles = new Tiles(_viewer, cesiumGlobal)
+  // 场景文档：把地形编辑的结果接成 custom 节点，场景导出时一并保存
+  const _twinScene = new TwinScene(_viewer, cesiumGlobal)
+  try {
+    _twinScene.registerAdapter(createTerrainAdapter(_terrainEdit))
+    _twinScene.registerAdapter(createTilesAdapter(_tiles))
+  } catch (err) {
+    reportError(err, { scope: 'createKit.twinSceneAdapter' })
+  }
 
   // 按「依赖方先销毁、viewer 最后销毁」的顺序释放各模块资源
   const moduleInstances: any[] = [
+    _twinScene,
     _perf,
+    _tiles,
     _terrainEdit,
     _threeJs,
     _analysis,
@@ -287,6 +318,8 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     threeJs: _threeJs,
     terrainEdit: _terrainEdit,
     perf: _perf,
+    twinScene: _twinScene,
+    tiles: _tiles,
     dispose,
     isDisposed: () => disposed
   }

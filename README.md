@@ -15,10 +15,10 @@
 
 ### 为什么选它
 
-- **按需引入**：19 个子路径（`/graphics`、`/analysis`、`/three`、`/terrain`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
+- **按需引入**：21 个子路径（`/graphics`、`/analysis`、`/three`、`/terrain`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
 - **稀缺能力**：地形编辑（开挖 / 堆高 / 台阶 / 水面 / 土方统计）和 Three.js 单上下文深度融合（共享 Cesium 的 canvas 与深度缓冲），在 Cesium 生态里都不常见。
 - **无框架绑定**：原生 API，React / Vue / 原生页面都能用；`createKit()` 生命周期清晰，`dispose()` 幂等。
-- **可维护**：TypeScript 类型、稳定错误码、497 个 API、70+ 在线示例，文档与 Demo 一一对应。
+- **可维护**：TypeScript 类型、稳定错误码、535 个 API、70+ 在线示例，文档与 Demo 一一对应。
 
 ### 30 秒上手
 
@@ -346,6 +346,88 @@ console.log(result.before.stats.avgFps, '->', result.after.stats.avgFps)
 纯计算部分（`computeFrameStats` / `evaluateSuspects` / `buildPrescriptions`）从
 `cesium_dev_kit/perf` 导出，可脱离 viewer 单测。
 
+## 场景文档
+
+数字孪生里最常见的需求是「把当前看到的东西存下来」。`kit.twinScene` 把场景抽象成一份 JSON：
+相机、图层表现、标注、分析结果，导入即回到同一状态。
+
+```ts
+const scene = kit.twinScene
+
+// 采集：相机 + 图层 + 标注 + 分析 + 适配器内容
+const doc = scene.capture({ name: '园区 A 巡检视角' })
+scene.save('park-a')
+
+// 换个时间、换台机器
+scene.load('park-a')                       // 相机、图层显隐、标注全部复原
+
+// 差异比较：保存前提示「有未保存改动」
+const diff = scene.diff(doc, scene.capture())
+diff.cameraChanged                         // true
+diff.changed[0].fields                     // ['label']
+```
+
+五类节点：`camera`、`layer`（影像 / 数据源 / 3D Tiles）、`annotation`（点线面）、
+`analysis`（结果快照，只存不算）、`custom`（适配器贡献的内容）。
+
+已有模块通过适配器接入，`kit.terrainEdit` 的地形改动已内置：
+
+```ts
+kit.twinScene.registerAdapter({
+  kind: 'video',
+  capture: () => [{ type: 'custom', kind: 'video', id: 'cam-01', payload: { url: '...' } }],
+  restore: (nodes) => nodes.forEach((node) => kit.video.addCamera(node.payload as any))
+})
+```
+
+边界说明：
+
+- v0 只还原「场景里已存在」的图层（按 id / url 命中），不会重建新图层，找不到的进 `skipped`；
+- 只捕获 `twinScene.addNode()` 创建的标注，业务自有实体需通过适配器接入；
+- 分析结果不重算，只重建只读标记；
+- 文档带 `kind` 与 `version`，导入前 `validate()` 会给出精确到字段的问题列表。
+
+> 完整用法见 [场景文档：把「看到的」变成「存得下的」](./guides/scene-document.zh.md)。
+
+## 3D Tiles 管家
+
+3D Tiles 是数字孪生的主食，也是第一个卡住人的地方。`kit.tiles` 把「加载 → 定位 → 拾取 → 样式 → 体检」
+收敛成一条链：
+
+```ts
+const layer = await kit.tiles.add('static/data/3DTiles/building/tileset.json', {
+  maximumScreenSpaceError: 16,
+  flyTo: true
+})
+
+layer.setStyle(kit.tiles.buildRangeStyle('height', [
+  { value: 50, color: '#22c55e' },
+  { value: 200, color: '#ef4444' }
+]))
+
+const hit = kit.tiles.pick(movement.position)   // 命中要素 + 属性表
+const report = kit.tiles.inspect()              // 悬浮 / 埋入 / 显存 / SSE
+```
+
+体检给的是可读结论，而不是一串数字：
+
+| 结论 | 含义 |
+| --- | --- |
+| `floating` / `buried` | 模型整体悬浮或埋入，通常是高程基准不对 |
+| `load-failed` | CORS、404、鉴权或 https 页面加载 http 瓦片 |
+| `memory-heavy` / `sse-high` | 显存或精度参数不合理 |
+| `tiny-extent` / `huge-extent` | 包围球异常，空数据或未分块 |
+
+高程偏差用 `heightOffset` 统一纠偏（沿法线方向平移，不是地心 Z 轴）：
+
+```ts
+await kit.tiles.add(url, { heightOffset: -12.5 })
+```
+
+瓦片集的样式与抬高量会随 `kit.twinScene` 的场景文档一起保存，导入即还原。
+
+> 完整用法与排查清单见 [3D Tiles 管家：从「加载不出来」到「知道哪里不对」](./guides/3d-tiles.zh.md)。
+
 ## 空间分析
 
 `kit.analysis` 提供一组开箱即用的三维分析，调用后在地图上交互（画线 / 画面 / 点击），结果通过 `callback` 返回，多数结果对象带 `remove()` 可移除：
@@ -585,6 +667,8 @@ kit.analysis.createProfileAnalysis({
 - [快速上手：10 分钟画出第一个三维场景](./guides/getting-started.zh.md)
 - [地形编辑实战：开挖基坑并导出 / 载入](./guides/terrain-editing.zh.md)
 - [性能体检实战：从「感觉卡」到「知道改哪」](./guides/performance-diagnosis.zh.md)
+- [场景文档：把「看到的」变成「存得下的」](./guides/scene-document.zh.md)
+- [3D Tiles 管家：从「加载不出来」到「知道哪里不对」](./guides/3d-tiles.zh.md)
 - [Cesium + Three.js 单上下文融合](./guides/cesium-three-fusion.zh.md)
 
 （英文版见 [`guides/*.en.md`](./guides/)）

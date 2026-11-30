@@ -17,6 +17,8 @@ import { PincerArrow } from './plot/PincerArrow'
 import { ThreeJs } from './ThreeJs'
 import { TerrainEdit } from './TerrainEdit'
 import { Perf } from './Perf'
+import { TwinScene, createTerrainAdapter } from './TwinScene'
+import { Tiles, createTilesAdapter } from './Tiles'
 
 
 export {
@@ -38,5 +40,9 @@ export {
   PincerArrow,
   ThreeJs,
   TerrainEdit,
-  Perf
+  Perf,
+  TwinScene,
+  createTerrainAdapter,
+  Tiles,
+  createTilesAdapter
 }

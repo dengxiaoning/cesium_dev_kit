@@ -91,5 +91,14 @@
   "示意图\n(顶点1)                (顶点2)": "Diagram\n(vertex 1)                (vertex 2)",
   "图形模块\n用于向地图加载各种实体对象": "Graphics module.\nLoads various entity objects onto the map.",
   "全局类：\n通过html标签构建信息框": "Global class:\nbuilds an info box from an HTML tag.",
-  "全局类：\n三维柱状图层管理": "Global class:\nthree-dimensional bar layer management."
+  "全局类：\n三维柱状图层管理": "Global class:\nthree-dimensional bar layer management.",
+  "把「当前场景」采集为一份可存储 / 可传输 / 可回放的 JSON，\n解决数字孪生项目里「场景无法保存、无法协作、无法交给 AI 处理」的问题。": "Turns the current scene into a storable / transferable / replayable JSON document,\nsolving the digital-twin pain of scenes that cannot be saved, shared or handed to AI.",
+  "把「当前看到的场景」抽象成一份可存储、可传输、可回放的 JSON：\n相机、图层表现、标注、分析结果、以及模块适配器贡献的内容。": "Abstracts what you see into a storable, transferable, replayable JSON document:/ncamera, layer state, annotations, analysis results and anything contributed by module adapters.",
+  "采样基于 `scene.postRender`，因此统计的是真实帧间隔；开启按需渲染后，\n静止期的长间隔会计入 `idleFrames`，不会把帧率算低。": "Sampling hooks `scene.postRender`, so the measured intervals are real frame intervals; with on-demand rendering enabled,\nlong gaps while idle are counted into `idleFrames` instead of dragging the frame rate down.",
+  "为每个实例创建独立闭包，避免采样状态在多个 viewer 之间共享。\n由 createScopedConstructor 在每次 new 时调用。": "Creates an isolated closure per instance so sampling state is never shared between viewers.\nCalled by createScopedConstructor on every new.",
+  "宿主应用自己的基础数据源（传感器、业务图层）常常不想被当成「场景内容」，\n用它可以排除：`layerFilter: (node) => node.kind !== 'datasource'`": "A host application often does not want its own base data sources (sensors, business layers)\ntreated as scene content; use it to exclude them: `layerFilter: (node) => node.kind !== 'datasource'`",
+  "把「加载瓦片集 → 定位 → 拾取 → 样式 → 体检」收敛成一条调用链，\n并把常见接入问题（CORS、高程基准、SSE、显存）做成可读的结论。": "Turns load → frame → pick → style → diagnose into one call chain,\nand turns the usual integration problems (CORS, height datum, SSE, memory) into readable conclusions.",
+  "只采集 `TwinScene` 的 `layer` 节点表达不了的信息（样式与抬高量），\n因此不会和已有的 tileset 图层节点重复。kit 内部已自动注册。": "Captures only what a `TwinScene` `layer` node cannot express (style and height offset),\nso it never duplicates the existing tileset layer nodes. Registered automatically inside kit.",
+  "为每个实例创建独立闭包，避免模块级 Cesium/dfSt 及交互状态在多个 viewer 间共享。\n由 createScopedConstructor 在每次 new 时调用。": "Creates an isolated closure per instance so module-level Cesium/dfSt state and interaction state\nare never shared between viewers. Called by createScopedConstructor on every new.",
+  "Cesium 在瓦片内容就绪前会给出中间值，实测能差出几十公里；\n只靠 `tilesLoaded` 不够，因为它反映的是上一帧视野。": "Cesium reports intermediate values before tile content is ready; measurements differ by tens of kilometres.\n`tilesLoaded` alone is not enough, because it reflects the previous frame's view."
 }

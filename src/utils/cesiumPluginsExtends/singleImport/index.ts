@@ -11,6 +11,8 @@ import { Control } from './Control'
 import { Math2d, Math3d, AttackArrow, StraightArrow, PincerArrow } from '../libs/index'
 import { TerrainEdit } from '../libs/index'
 import { Perf } from './Perf'
+import { TwinScene } from './TwinScene'
+import { Tiles } from './Tiles'
 
 export type { SingleImportOptions, SingleImportConstructor } from './Base'
 export {
@@ -30,5 +32,7 @@ export {
   StraightArrow,
   PincerArrow,
   TerrainEdit,
-  Perf
+  Perf,
+  TwinScene,
+  Tiles
 }

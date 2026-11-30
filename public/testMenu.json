@@ -1024,6 +1024,38 @@
         }
       },
       {
+        "name": "twinScene",
+        "path": "twinScene",
+        "component": "example/tools/twinScene/index",
+        "meta": {
+          "auth": [
+            "admin",
+            "test"
+          ],
+          "title": "场景文档",
+          "icon": "mdi:file-document-multiple-outline",
+          "isAffix": false,
+          "isHide": false,
+          "isKeepAlive": true
+        }
+      },
+      {
+        "name": "tiles",
+        "path": "tiles",
+        "component": "example/tools/tiles/index",
+        "meta": {
+          "auth": [
+            "admin",
+            "test"
+          ],
+          "title": "3D Tiles 管家",
+          "icon": "mdi:cube-scan",
+          "isAffix": false,
+          "isHide": false,
+          "isKeepAlive": true
+        }
+      },
+      {
         "name": "drag",
         "path": "drag",
         "component": "example/tools/drag/index",

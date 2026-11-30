@@ -34,7 +34,9 @@ export default defineConfig({
     annotation: 'src/utils/cesiumPluginsExtends/annotation/index.ts',
     'web-components': 'src/utils/cesiumPluginsExtends/web-components/index.ts',
     terrain: 'src/utils/cesiumPluginsExtends/terrain/index.ts',
-    perf: 'src/utils/cesiumPluginsExtends/singleImport/Perf.ts'
+    perf: 'src/utils/cesiumPluginsExtends/singleImport/Perf.ts',
+    'twin-scene': 'src/utils/cesiumPluginsExtends/singleImport/TwinScene.ts',
+    tiles: 'src/utils/cesiumPluginsExtends/singleImport/Tiles.ts'
   },
   format: ['esm', 'cjs'],
   dts: true,

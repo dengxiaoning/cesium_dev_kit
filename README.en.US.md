@@ -15,10 +15,10 @@
 
 ### Why choose it
 
-- **Import only what you need**: 19 subpaths (`/graphics`, `/analysis`, `/three`, `/terrain`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
+- **Import only what you need**: 21 subpaths (`/graphics`, `/analysis`, `/three`, `/terrain`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
 - **Rare capabilities**: terrain editing (excavation / raise / terraces / water / cut-fill) and Three.js single-context fusion (sharing Cesium's canvas and depth buffer) are uncommon in the Cesium ecosystem.
 - **Framework-agnostic**: a plain API that works in React / Vue / vanilla; `createKit()` has a clear lifecycle and an idempotent `dispose()`.
-- **Maintainable**: TypeScript types, stable error codes, 497 APIs, 70+ live examples, docs and demo match one-to-one.
+- **Maintainable**: TypeScript types, stable error codes, 535 APIs, 70+ live examples, docs and demo match one-to-one.
 
 ### 30-second quick start
 
@@ -166,7 +166,7 @@ Each subpath only bundles its own dependency graph. For example
 Available subpaths: `/graphics`, `/material`, `/primitive`, `/draw`, `/analysis`,
 `/plugin`, `/pass-effect`, `/control`, `/three`, `/vue`, `/react`, `/plot`,
 `/history`, `/annotation`, `/web-components`, `/custom-cesium-plugin`,
-`/default-static`, `/terrain`, `/perf`.
+`/default-static`, `/terrain`, `/perf`, `/twin-scene`, `/tiles`.
 
 ### Default images and assets
 
@@ -359,6 +359,88 @@ browsers. The overlay uses shadow DOM and pulls in no UI framework.
 
 Pure helpers (`computeFrameStats`, `evaluateSuspects`, `buildPrescriptions`) are
 exported from `cesium_dev_kit/perf` and can be unit-tested without a viewer.
+
+## Scene documents
+
+The most common request in digital twin work is "can we save what we are looking at?".
+`kit.twinScene` turns the scene into a JSON document: camera, layer state, annotations and
+analysis results. Import it and you are back in exactly the same state.
+
+```ts
+const scene = kit.twinScene
+
+const doc = scene.capture({ name: 'Park A inspection view' })
+scene.save('park-a')
+
+// Another day, another machine
+scene.load('park-a')                       // camera, layer visibility and annotations restored
+
+// Diff: warn about unsaved changes before leaving
+const diff = scene.diff(doc, scene.capture())
+diff.cameraChanged                         // true
+diff.changed[0].fields                     // ['label']
+```
+
+Five node kinds: `camera`, `layer` (imagery / data source / 3D Tiles), `annotation`
+(point / polyline / polygon), `analysis` (result snapshot, never recomputed) and `custom`
+(contributed by adapters).
+
+Existing modules plug in through adapters; `kit.terrainEdit` is wired in by default:
+
+```ts
+kit.twinScene.registerAdapter({
+  kind: 'video',
+  capture: () => [{ type: 'custom', kind: 'video', id: 'cam-01', payload: { url: '...' } }],
+  restore: (nodes) => nodes.forEach((node) => kit.video.addCamera(node.payload as any))
+})
+```
+
+Boundaries:
+
+- v0 restores only layers that already exist in the scene (matched by id / url); it never
+  builds new layers, and misses are reported in `skipped`;
+- only annotations created through `twinScene.addNode()` are captured — bring your own
+  entities in through an adapter;
+- analysis results are not recomputed, only a read-only marker is restored;
+- documents carry `kind` and `version`; `validate()` reports issues down to the exact field.
+
+## 3D Tiles
+
+3D Tiles is the staple of digital twins, and the first thing that blocks a project.
+`kit.tiles` turns "load → frame → pick → style → diagnose" into one chain:
+
+```ts
+const layer = await kit.tiles.add('static/data/3DTiles/building/tileset.json', {
+  maximumScreenSpaceError: 16,
+  flyTo: true
+})
+
+layer.setStyle(kit.tiles.buildRangeStyle('height', [
+  { value: 50, color: '#22c55e' },
+  { value: 200, color: '#ef4444' }
+]))
+
+const hit = kit.tiles.pick(movement.position)   // feature + property table
+const report = kit.tiles.inspect()              // floating / buried / memory / SSE
+```
+
+Diagnosis returns readable conclusions rather than raw numbers:
+
+| Code | Meaning |
+| --- | --- |
+| `floating` / `buried` | The whole model hovers or sinks — usually a height datum mismatch |
+| `load-failed` | CORS, 404, auth, or http tiles on an https page |
+| `memory-heavy` / `sse-high` | Memory cap or precision settings are off |
+| `tiny-extent` / `huge-extent` | Bounding sphere is suspicious: empty data or no tiling |
+
+Fix a height offset once instead of editing every component (translation follows the local
+normal, not the earth Z axis):
+
+```ts
+await kit.tiles.add(url, { heightOffset: -12.5 })
+```
+
+Tile styles and offsets are stored in `kit.twinScene` documents and restored on import.
 
 ## Spatial analysis
 

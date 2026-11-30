@@ -553,15 +553,15 @@ export function createPerfModule() {
           continue
         }
         const statistics = primitive?.statistics
-        const isTileset =
-          primitive?.isCesium3DTileset === true ||
-          (statistics && typeof statistics.numberOfTilesSelected === 'number')
-        if (!isTileset) continue
+        if (primitive?.isCesium3DTileset !== true) continue
 
         tiles.tilesets++
-        tiles.selected += Number(statistics?.numberOfTilesSelected) || 0
+        // Cesium 1.122 起统计字段改名为 selected / visited，旧版本是 numberOfTilesSelected
+        tiles.selected +=
+          Number(statistics?.selected ?? statistics?.numberOfTilesSelected) || 0
         tiles.pending += Number(statistics?.numberOfPendingRequests) || 0
-        tiles.visited += Number(statistics?.numberOfTilesVisited) || 0
+        tiles.visited +=
+          Number(statistics?.visited ?? statistics?.numberOfTilesVisited) || 0
 
         const memory =
           Number(primitive.totalMemoryUsageInBytes) || Number(primitive.cacheBytes) || 0
@@ -801,7 +801,6 @@ export function createPerfModule() {
 /**
  * 性能体检模块。
  *
- * @category 性能诊断
  * @example
  * const perf = kit.perf
  * perf.start()

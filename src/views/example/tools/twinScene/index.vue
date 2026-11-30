@@ -1,0 +1,387 @@
+<template>
+  <div class="twin-scene-demo">
+    <div id="cesiumContainer" class="map3d-contaner"></div>
+
+    <el-card class="panel">
+      <template #header>
+        <div class="card-header">
+          <span>场景文档</span>
+          <el-tag size="mini" type="success">kit.twinScene</el-tag>
+        </div>
+      </template>
+
+      <p class="hint">
+        场景 = 相机 + 图层 + 标注 + 分析 的一份 JSON。采集 → 改乱 → 还原，看能否精确复原。
+      </p>
+
+      <div class="btn-row">
+        <el-button size="mini" type="primary" @click="capture">采集场景</el-button>
+        <el-button size="mini" @click="scatter">改乱场景</el-button>
+        <el-button size="mini" type="success" @click="restore">一键还原</el-button>
+      </div>
+
+      <div class="btn-row">
+        <el-button size="mini" @click="addSample">再添加一组示例</el-button>
+        <el-button size="mini" @click="saveLocal">存本地</el-button>
+        <el-button size="mini" @click="loadLocal">读本地</el-button>
+      </div>
+
+      <template v-if="diff && !diff.isEmpty">
+        <div class="section-title">与上次采集的差异</div>
+        <div class="diff">
+          <div v-if="diff.cameraChanged">相机已移动</div>
+          <div v-if="diff.added.length">新增 {{ diff.added.length }} 个节点</div>
+          <div v-if="diff.removed.length">删除 {{ diff.removed.length }} 个节点</div>
+          <div v-if="diff.changed.length">修改 {{ diff.changed.length }} 个节点</div>
+        </div>
+      </template>
+
+      <template v-if="log.length">
+        <div class="section-title">操作结果</div>
+        <div class="log">
+          <div v-for="(line, index) in log" :key="index" :class="line.level">{{ line.text }}</div>
+        </div>
+      </template>
+
+      <template v-if="summary">
+        <el-divider class="divider" />
+        <div class="section-title">场景摘要</div>
+        <div class="summary">{{ summary }}</div>
+      </template>
+
+      <template v-if="nodes.length">
+        <div class="section-title">节点（{{ nodes.length }}）</div>
+        <div class="nodes">
+          <div v-for="node in visibleNodes" :key="node.id" class="node">
+            <el-tag size="mini" :type="tagType(node)">{{ label(node) }}</el-tag>
+            <span class="node-name">{{ nodeName(node) }}</span>
+          </div>
+          <div v-if="nodes.length > visibleNodes.length" class="more">
+            还有 {{ nodes.length - visibleNodes.length }} 个节点未展开
+          </div>
+        </div>
+      </template>
+
+      <el-divider class="divider" />
+      <div class="section-title">
+        已保存的 JSON
+        <span>
+          <el-button size="mini" text type="primary" @click="applyJson">导入</el-button>
+          <el-button size="mini" text @click="showJson = !showJson">{{ showJson ? '收起' : '展开' }}</el-button>
+        </span>
+      </div>
+      <el-input
+        v-if="showJson"
+        v-model="json"
+        type="textarea"
+        :rows="8"
+        placeholder="采集后这里会显示场景 JSON，可直接编辑再导入"
+      />
+    </el-card>
+  </div>
+</template>
+
+<script>
+import * as Cesium from 'cesium'
+import { createKit } from '@/utils/cesiumPluginsExtends/index'
+
+const CENTER = [104.09, 30.65]
+
+export default {
+  data() {
+    return {
+      json: '',
+      summary: '',
+      nodes: [],
+      diff: null,
+      showJson: false,
+      log: [],
+      savedJson: ''
+    }
+  },
+  computed: {
+    visibleNodes() {
+      return this.nodes.slice(0, 8)
+    }
+  },
+  mounted() {
+    this.initMap()
+  },
+  beforeUnmount() {
+    if (this.cKit) {
+      this.cKit.dispose()
+      this.cKit = null
+    }
+  },
+  methods: {
+    initMap() {
+      Cesium.Ion.defaultAccessToken = import.meta.env.VITE_CESIUM_ION_TOKEN
+      this.cKit = createKit({
+        cesiumGlobal: Cesium,
+        containerId: 'cesiumContainer',
+        viewerConfig: { infoBox: false, shouldAnimate: true },
+        extraConfig: {
+          depthTest: true,
+          AccessToken: import.meta.env.VITE_CESIUM_ION_TOKEN
+        },
+        MapImageryList: [
+          {
+            type: 'UrlTemplateImageryProvider',
+            option: {
+              url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+              subdomains: ['0', '1', '2', '3'],
+              tilingScheme: new Cesium.WebMercatorTilingScheme()
+            }
+          }
+        ]
+      })
+
+      this.cKit.viewer.camera.setView({
+        destination: Cesium.Cartesian3.fromDegrees(CENTER[0], CENTER[1], 5000),
+        orientation: { heading: 0, pitch: Cesium.Math.toRadians(-50), roll: 0 }
+      })
+
+      this.twinScene = this.cKit.twinScene
+      this.twinScene.subscribe((event) => {
+        if (event.type === 'apply') this.syncView()
+      })
+
+      this.addSample()
+    },
+
+    /** 三个示例标注 + 一条分析结果，用来演示「场景内容」 */
+    addSample() {
+      const scene = this.twinScene
+      scene.addNode({
+        type: 'annotation',
+        id: '',
+        geometry: 'point',
+        positions: [{ lon: CENTER[0], lat: CENTER[1], height: 30 }],
+        label: '监控中心',
+        style: { color: '#38bdf8', pointSize: 12 }
+      })
+      scene.addNode({
+        type: 'annotation',
+        id: '',
+        geometry: 'polyline',
+        positions: [
+          { lon: CENTER[0] - 0.01, lat: CENTER[1] - 0.006 },
+          { lon: CENTER[0] + 0.01, lat: CENTER[1] + 0.006 }
+        ],
+        style: { color: '#f59e0b', lineWidth: 5 }
+      })
+      scene.addNode({
+        type: 'analysis',
+        id: '',
+        analysis: 'excavate',
+        result: { volume: 1250.5, area: 860 },
+        unit: 'm³',
+        positions: [{ lon: CENTER[0] + 0.004, lat: CENTER[1] - 0.004 }],
+        label: '基坑土方'
+      })
+      this.capture()
+      this.log = []
+    },
+
+    /** 采集参数：排除宿主应用自己的数据源，只保留影像与瓦片作为「场景图层」 */
+    captureOptions() {
+      return {
+        name: '园区 A 巡检视角',
+        layerFilter: (node) => node.kind !== 'datasource'
+      }
+    },
+
+    capture() {
+      if (!this.twinScene) return
+      const doc = this.twinScene.capture(this.captureOptions())
+      this.json = JSON.stringify(doc, null, 2)
+      this.savedJson = this.json
+      this.refresh(doc)
+      this.push('info', `已采集：${this.twinScene.describe(doc)}`)
+    },
+
+    refresh(doc) {
+      const target = doc ?? this.twinScene.capture()
+      this.nodes = target.nodes
+      this.summary = this.twinScene.describe(target)
+    },
+
+    /** 故意把场景改乱：移动相机、隐藏底图、删掉一个标注 */
+    scatter() {
+      const viewer = this.cKit.viewer
+      const layers = viewer.imageryLayers
+      if (layers.length) layers.get(0).show = false
+      const nodes = this.twinScene.getNodes()
+      if (nodes.length) this.twinScene.removeNode(nodes[0].id)
+      viewer.camera.setView({
+        destination: Cesium.Cartesian3.fromDegrees(CENTER[0] + 0.02, CENTER[1] + 0.02, 12000),
+        orientation: { heading: Cesium.Math.toRadians(45), pitch: Cesium.Math.toRadians(-20), roll: 0 }
+      })
+      const current = this.twinScene.capture(this.captureOptions())
+      this.refresh(current)
+      this.diff = this.savedJson ? this.twinScene.diff(this.savedJson, current) : null
+      this.push('warn', '已改乱：底图隐藏、删掉一个标注、相机拉远。点「一键还原」看是否复原。')
+    },
+
+    /** 从上次采集的 JSON 还原 */
+    restore() {
+      if (!this.savedJson) return
+      try {
+        const result = this.twinScene.importScene(this.savedJson)
+        this.refresh(result.doc)
+        this.diff = this.twinScene.diff(this.savedJson, result.doc)
+        this.push('info', `还原完成：应用 ${result.applied} 个节点，跳过 ${result.skipped.length} 个`)
+        result.skipped.forEach((item) => this.push('warn', `跳过 ${item.id}：${item.reason}`))
+        result.warnings.forEach((item) => this.push('warn', item))
+      } catch (err) {
+        this.push('warn', `还原失败：${err.message}`)
+      }
+    },
+
+    applyJson() {
+      try {
+        const result = this.twinScene.importScene(this.json)
+        this.refresh(result.doc)
+        this.push('info', `导入成功：应用 ${result.applied} 个节点`)
+      } catch (err) {
+        this.push('warn', `导入失败：${err.message}`)
+      }
+    },
+
+    saveLocal() {
+      try {
+        const key = this.twinScene.save('demo')
+        this.push('info', `已写入 localStorage：${key}`)
+      } catch (err) {
+        this.push('warn', err.message)
+      }
+    },
+
+    loadLocal() {
+      try {
+        const result = this.twinScene.load('demo')
+        if (!result) {
+          this.push('warn', '本地没有存过场景，先点「存本地」')
+          return
+        }
+        this.refresh(result.doc)
+        this.push('info', `已读取并还原 ${result.applied} 个节点`)
+      } catch (err) {
+        this.push('warn', err.message)
+      }
+    },
+
+    push(level, text) {
+      this.log = [{ level, text }, ...this.log].slice(0, 6)
+    },
+
+    label(node) {
+      if (node.type === 'layer') return node.kind
+      if (node.type === 'annotation') return node.geometry
+      if (node.type === 'analysis') return '分析'
+      return node.kind
+    },
+
+    tagType(node) {
+      if (node.type === 'layer') return 'info'
+      if (node.type === 'analysis') return 'warning'
+      if (node.type === 'custom') return 'danger'
+      return 'success'
+    },
+
+    nodeName(node) {
+      if (node.type === 'layer') return node.name || node.url || ''
+      if (node.type === 'annotation') return node.label || `${node.positions.length} 个点`
+      if (node.type === 'analysis') return `${node.analysis}${node.unit ? ` · ${node.unit}` : ''}`
+      return node.label || node.kind
+    }
+  }
+}
+</script>
+
+<style scoped>
+.twin-scene-demo {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+.panel {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  width: 340px;
+  max-height: calc(100% - 32px);
+  overflow: auto;
+  z-index: 10;
+}
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.hint {
+  margin: 0 0 12px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #94a3b8;
+}
+.btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.divider {
+  margin: 12px 0;
+}
+.section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 10px 0 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #334155;
+}
+.summary {
+  font-size: 12px;
+  line-height: 1.7;
+  color: #475569;
+}
+.nodes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.node {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.more {
+  font-size: 12px;
+  color: #94a3b8;
+}
+.node-name {
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diff {
+  font-size: 12px;
+  color: #d97706;
+  line-height: 1.6;
+}
+.log {
+  font-size: 12px;
+  line-height: 1.6;
+}
+.log.info {
+  color: #16a34a;
+}
+.log.warn {
+  color: #d97706;
+}
+</style>
