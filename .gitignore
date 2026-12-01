@@ -13,6 +13,13 @@ playwright-report
 test-results
 mcp/assets
 
+# 脚手架本地试跑产物：`npm create twin-app@latest my-park` 生成的目录。
+# 内容与 packages/create-twin-app/templates/vue-ts 等价，随时可重新生成，不提交。
+/my-park/
+
+# tsup 构建时把 config 打包成临时副本（文件名带随机哈希），不是源码
+tsup.config.bundled_*.mjs
+
 # package-lock.json 纳入版本管理（CI 用 npm ci 才能可复现构建），
 # 这里只挡其他包管理器的 lock，避免同一个仓库出现多份依赖快照
 pnpm-lock.yaml

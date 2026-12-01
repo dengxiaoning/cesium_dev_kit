@@ -147,9 +147,55 @@ npm deprecate "cesium_dev_kit@<1.1.0" ""
 ## 和 CI 的关系
 
 - 推 `main`：只重建文档站（`docs.yml`），不发布
-- 打 `v*` tag：测试 → 构建 → `npm publish` → 建 GitHub Release
+- 打 `v*` tag：测试 → 构建 → `npm publish` → 发脚手架 → 建 GitHub Release
 
 也就是说"合并代码"和"发版"彻底解耦，攒批不会阻塞任何人。
+
+## 两个包：库和脚手架
+
+仓库里有两个独立发布的包，`v*` tag 会一次发两个：
+
+| 包 | 目录 | 发布内容 |
+| --- | --- | --- |
+| `cesium_dev_kit` | 根目录 | 库本身 |
+| `create-twin-app` | `packages/create-twin-app` | 脚手架（模板随包体发布） |
+
+脚手架漏发过一次：v1.6.0 发完，`npm create twin-app@latest` 直接 404，因为 `release.yml`
+当时只 `npm publish` 了根包。现在 CI 里多了一步，位置在根包之后 —— 主包先到位，用户
+`npm install` 时才不会解析到旧版本。
+
+这一步还守着一道**版本锚点**：模板锁的库版本写在
+`packages/create-twin-app/lib/cli.mjs` 的 `DEFAULT_KIT_RANGE`，库升了版本却忘了改，
+用户装出来的还是老库。CI 会剥掉 `^` / `~` / `>=` 后比对起始版本，不一致直接失败。
+所以**每次改根 `package.json` 版本，顺手把这一行改掉**。
+
+需要单独发脚手架（比如 CI 没跑、或改完脚手架想立刻发）：
+
+```bash
+cd packages/create-twin-app
+npm publish --access public          # 先 npm login；带 2FA 的账号要 --otp=123456
+npm view create-twin-app version     # 确认 latest 已指向新版本
+```
+
+验证方式就是使用者真正会敲的那一条：
+
+```bash
+npm create twin-app@latest my-park
+```
+
+不发布也能试，两种方式（都实测过）：
+
+```bash
+# A. 直接在仓库里跑源码
+node packages/create-twin-app/bin/index.mjs my-park
+
+# B. 打成 tarball 再跑 —— 等价于发布后的行为，能验证 files 字段有没有漏文件
+cd packages/create-twin-app && npm pack --pack-destination /tmp
+npm exec --yes --package=/tmp/create-twin-app-0.1.0.tgz -- create-twin-app my-park
+```
+
+注意不要写成 `npx ./create-twin-app-0.1.0.tgz my-park`：当前 npm 对这种本地 tarball 简写
+会静默什么都不做（退出码 0、无输出、不生成目录），很难发现。
 
 ## 文档站版本化
 

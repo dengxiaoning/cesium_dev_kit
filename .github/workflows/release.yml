@@ -83,6 +83,41 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
+      # 脚手架是独立发布的包（packages/create-twin-app），根包的发版不会自动带上它。
+      # 漏发的结果很直接：`npm create twin-app@latest` 会 404 —— v1.6.0 发完就踩过一次。
+      #
+      # 顺序放在根包之后：模板里锁的是 cesium_dev_kit 的版本范围，主包先到位，
+      # 用户 `npm install` 时才不会解析到旧版本。
+      #
+      # 顺带守住版本锚点：DEFAULT_KIT_RANGE 是模板写死的一行，库升了版本却忘了改，
+      # 用户装出来的还是老库。用 satisfies 判断抓不住（^1.6.0 也满足 1.7.0），
+      # 所以剥掉 ^ / ~ / >= 前缀后比对起始版本。
+      #
+      # 这里不引 semver（它只是被别的包提上来的，不是直接依赖），也不用参数展开剥 ~：
+      # 那个 ~ 会先做波浪号展开导致匹配失败，踩过一次。
+      - name: Publish create-twin-app to npm
+        run: |
+          cd packages/create-twin-app
+          kit=$(node -p "require('../../package.json').version")
+          range=$(node --input-type=module -e "import { DEFAULT_KIT_RANGE } from './lib/cli.mjs'; console.log(DEFAULT_KIT_RANGE)")
+          echo "库版本 $kit / 模板锁定 $range"
+
+          # " >=1.6.0 <2.0.0" -> "1.6.0"：先剥前缀，再取第一个 token
+          anchor=$(printf '%s' "$range" | sed -E 's/^(\^|~|>=|=)//' | awk '{print $1}')
+          if [ "$anchor" != "$kit" ]; then
+            echo "::error::DEFAULT_KIT_RANGE ($range) 的起始版本是 $anchor，与库版本 $kit 不一致，先改 packages/create-twin-app/lib/cli.mjs 再发版"
+            exit 1
+          fi
+
+          version=$(node -p "require('./package.json').version")
+          if npm view "create-twin-app@$version" version >/dev/null 2>&1; then
+            echo "create-twin-app@$version 已发布，跳过"
+          else
+            npm publish --provenance --access public
+          fi
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
       # npm 发布成功后，同步建一条 GitHub Release。
       # 版本页是外部判断「这个项目还在维护吗」的第一入口，之前一直停在 v1.1.19。
       # 正文取自上面校验步骤生成的 .release-notes.md（来自 CHANGELOG.md 的对应小节）。
