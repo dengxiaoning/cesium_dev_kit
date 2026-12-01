@@ -1,7 +1,7 @@
 {
   "name": "cesium-dev-kit-mcp",
-  "version": "0.1.0",
-  "description": "MCP server that lets AI assistants (Claude, Cursor, Copilot…) look up the cesium_dev_kit API, class docs and examples.",
+  "version": "0.2.0",
+  "description": "MCP server that lets AI assistants (Claude, Cursor, Copilot…) look up the cesium_dev_kit API, read and edit twin-scene documents, and diagnose performance reports.",
   "type": "module",
   "bin": {
     "cesium-dev-kit-mcp": "./src/index.mjs"
@@ -13,6 +13,9 @@
   ],
   "scripts": {
     "start": "node src/index.mjs",
+    "test": "node --test test/tools.test.mjs && node test/smoke.mjs",
+    "test:unit": "node --test test/tools.test.mjs",
+    "smoke": "node test/smoke.mjs",
     "prepublishOnly": "node scripts/download-index.mjs"
   },
   "keywords": [

@@ -703,6 +703,39 @@ kit.analysis.createProfileAnalysis({
 
 The pure computation helpers (`computeProfileStats` / `buildProfileChartData` / `interpolateLngLat`) are exported from `cesium_dev_kit/analysis` and can be unit-tested or used to render your own chart without a viewer.
 
+## Let an AI read the scene, edit it, and diagnose performance (MCP)
+
+`cesium-dev-kit-mcp` is an MCP server. Once it is wired into Claude Desktop / Cursor / Copilot,
+the assistant can work directly on the scene documents and performance reports you export:
+
+```bash
+npx cesium-dev-kit-mcp
+```
+
+| Tool | Input | Output |
+| --- | --- | --- |
+| `perf_report` | JSON from `kit.perf.report()` + `prescribe()` | Metrics table, symptom-vs-cause attribution, prescriptions ranked by value, each with the code to apply it |
+| `scene_get` | JSON from `kit.twinScene.exportScene()` | Camera / layers / annotations / analysis / custom nodes, plus a list of hazards |
+| `scene_apply` | A scene document plus structured edits | The updated document and its diff, ready for `importScene()` |
+
+Plus the original doc-lookup tools: `search`, `get_class_doc`, `get_example`, `get_quickstart`.
+
+```ts
+// In the browser: export
+const doc = kit.twinScene.exportScene()
+console.log(JSON.stringify({ report: kit.perf.report(), prescriptions: kit.perf.prescribe() }))
+```
+
+```ts
+// Import what the AI produced. Order matters: v0 restores existing layers, it never rebuilds from a url
+buildPark(kit)
+kit.twinScene.importScene(sceneJson)
+```
+
+**Boundary**: the MCP server runs in Node and cannot see the viewer in your browser. It does not
+sample and it does not mutate a running scene — it produces documents, and your app calls
+`importScene()`. See [mcp/README.md](./mcp/README.md).
+
 ## Tutorial
 
 - [Getting started with cesium_dev_kit: your first 3D scene in 10 minutes](./guides/getting-started.en.md)

@@ -30,6 +30,15 @@ jobs:
       - name: Unit tests
         run: npm test
 
+      # MCP server 是独立发布的包，有自己的依赖和 lockfile，根目录的 npm ci 不会装它。
+      # 它对外是「AI 能看到什么」的接口，schema 写错不会编译报错，只能靠这两个测试兜。
+      # 只在 22.x 上跑一次：它不涉及库的编译产物，没必要跟着三档 Node 重复。
+      - name: MCP server tests
+        if: matrix.node-version == '22.x'
+        run: |
+          npm --prefix mcp ci --no-audit --no-fund
+          npm --prefix mcp test
+
       - name: Type check
         run: npm run typecheck
 

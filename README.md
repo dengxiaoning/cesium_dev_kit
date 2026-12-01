@@ -676,6 +676,38 @@ kit.analysis.createProfileAnalysis({
 
 纯计算部分（`computeProfileStats` / `buildProfileChartData` / `interpolateLngLat`）从 `cesium_dev_kit/analysis` 导出，可脱离 viewer 单测或自行渲染图表。
 
+## 让 AI 直接读场景、改场景、看性能（MCP）
+
+`cesium-dev-kit-mcp` 是一个 MCP server，Claude Desktop / Cursor / Copilot 装上之后，
+可以直接分析你导出的场景文档与性能报告：
+
+```bash
+npx cesium-dev-kit-mcp
+```
+
+| 工具 | 输入 | 输出 |
+| --- | --- | --- |
+| `perf_report` | `kit.perf.report()` + `prescribe()` 的 JSON | 指标表、症状与原因归因、按性价比排序的处方，每条带改法代码 |
+| `scene_get` | `kit.twinScene.exportScene()` 的 JSON | 相机 / 图层 / 标注 / 分析结果 / 自定义节点 + 隐患清单 |
+| `scene_apply` | 场景文档 + 一批结构化改动 | 改好的文档与差异，可直接 `importScene()` |
+
+外加原有的 `search` / `get_class_doc` / `get_example` / `get_quickstart` 四个文档检索工具。
+
+```ts
+// 浏览器里导出
+const doc = kit.twinScene.exportScene()
+console.log(JSON.stringify({ report: kit.perf.report(), prescriptions: kit.perf.prescribe() }))
+```
+
+```ts
+// AI 改完之后导回去；顺序不能反：v0 只还原已有图层，不按 url 重建
+buildPark(kit)
+kit.twinScene.importScene(sceneJson)
+```
+
+**边界说明**：MCP 跑在 Node 里，看不到浏览器里的 viewer，不会自己采样、也不会直接改正在跑的场景。
+它产出的是文档，落地仍由业务侧调用 `importScene()`。详见 [mcp/README.md](./mcp/README.md)。
+
 ## 教程
 
 - [快速上手：10 分钟画出第一个三维场景](./guides/getting-started.zh.md)

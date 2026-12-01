@@ -14,6 +14,10 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 
+import { loadJson } from './lib/json-input.mjs'
+import { perfReportMarkdown } from './lib/perf.mjs'
+import { sceneMarkdown, applySceneEdits, applyResultMarkdown, validateScene } from './lib/scene.mjs'
+
 const BASE_URL = 'https://dengxiaoning.github.io/cesium_dev_kit'
 const INDEX_URL = `${BASE_URL}/api-index.json`
 const SNAPSHOT = new URL('./assets/api-index.json', import.meta.url)
@@ -159,7 +163,7 @@ function exampleMarkdown(index, name) {
   ].join('\n')
 }
 
-const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.1.0' })
+const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.2.0' })
 
 server.registerTool(
   'search',
@@ -257,6 +261,158 @@ server.registerTool(
       `示例索引：${index.baseUrl}/examples/`
     ].join('\n')
     return { content: [{ type: 'text', text }] }
+  }
+)
+
+/**
+ * ---------------------------------------------------------------------------
+ * 从「查文档」升级到「操作场景」的三个工具。
+ *
+ * 它们处理的对象都是**导出的 JSON**，不是活着的页面：MCP 跑在 Node 里，
+ * 拿不到浏览器的 viewer。所以工作流固定成两步 ——
+ *   页面里 `JSON.stringify(kit.perf.report())` / `kit.twinScene.exportScene()`，
+ *   然后把结果交给 AI。工具描述里必须说清楚这一点，否则模型会以为自己改了场景。
+ * ---------------------------------------------------------------------------
+ */
+
+const jsonArg = z
+  .union([z.string(), z.record(z.any())])
+  .optional()
+  .describe('JSON 对象，或 JSON 字符串（粘贴时带的 ``` 围栏会自动去掉）')
+
+server.registerTool(
+  'perf_report',
+  {
+    title: '诊断性能报告',
+    description:
+      '把 kit.perf.report() / prescribe() 导出的 JSON 变成可执行结论：指标表、症状与原因归因、按性价比排序的处方，以及每条的改法代码。不连浏览器，不会自己采样 —— 报告需由页面导出后传入（见 cesium_dev_kit 的性能体检指南）。',
+    inputSchema: {
+      report: jsonArg.describe('kit.perf.report() 的返回值'),
+      prescriptions: z
+        .array(z.record(z.any()))
+        .optional()
+        .describe('kit.perf.prescribe() 的返回值；给了就直接用，没给按命中的原因保守推断'),
+      path: z.string().optional().describe('也可以给一个 JSON 文件路径，代替 report')
+    }
+  },
+  async ({ report, prescriptions, path }) => {
+    try {
+      const payload = await loadJson({ value: report, path, label: '性能报告' })
+      // 允许直接传页面侧 ```JSON.stringify({ report, prescriptions })``` 的合体形式
+      const body = payload?.report ? payload.report : payload
+      const list = prescriptions || payload?.prescriptions
+      return { content: [{ type: 'text', text: perfReportMarkdown(body, list) }] }
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: `无法解析性能报告：${err.message}` }] }
+    }
+  }
+)
+
+server.registerTool(
+  'scene_get',
+  {
+    title: '读取场景文档',
+    description:
+      '解析 kit.twinScene.exportScene() 导出的场景 JSON，回答「这个场景里有什么」：相机、图层、标注、分析结果、自定义节点，并指出重复 id、未知节点类型、点数不足等隐患。适合让 AI 先看懂现场再动手。',
+    inputSchema: {
+      doc: jsonArg.describe('场景文档（kit.twinScene.exportScene() 的输出）'),
+      path: z.string().optional().describe('也可以给一个 JSON 文件路径，代替 doc')
+    }
+  },
+  async ({ doc, path }) => {
+    try {
+      const payload = await loadJson({ value: doc, path, label: '场景文档' })
+      return { content: [{ type: 'text', text: sceneMarkdown(payload) }] }
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: `无法解析场景文档：${err.message}` }] }
+    }
+  }
+)
+
+const positionSchema = z.object({
+  lon: z.number().min(-180).max(180),
+  lat: z.number().min(-90).max(90),
+  height: z.number().optional()
+})
+
+const editSchema = z.discriminatedUnion('op', [
+  z.object({
+    op: z.literal('set-camera'),
+    lon: z.number().optional(),
+    lat: z.number().optional(),
+    height: z.number().optional(),
+    heading: z.number().optional(),
+    pitch: z.number().optional(),
+    roll: z.number().optional()
+  }),
+  z.object({
+    op: z.literal('add-annotation'),
+    id: z.string().optional(),
+    geometry: z.enum(['point', 'polyline', 'polygon']).optional(),
+    positions: z.array(positionSchema).min(1),
+    label: z.string().optional(),
+    style: z.record(z.any()).optional()
+  }),
+  z.object({
+    op: z.literal('add-analysis'),
+    id: z.string().optional(),
+    analysis: z.string(),
+    result: z.union([z.number(), z.string(), z.record(z.union([z.number(), z.string()]))]).optional(),
+    unit: z.string().optional(),
+    label: z.string().optional(),
+    params: z.record(z.any()).optional(),
+    positions: z.array(positionSchema).optional()
+  }),
+  z.object({
+    op: z.literal('set-layer'),
+    id: z.string(),
+    show: z.boolean().optional(),
+    opacity: z.number().min(0).max(1).optional(),
+    brightness: z.number().optional(),
+    contrast: z.number().optional(),
+    saturation: z.number().optional(),
+    gamma: z.number().optional(),
+    maximumScreenSpaceError: z.number().optional(),
+    maximumMemoryUsage: z.number().optional(),
+    name: z.string().optional(),
+    url: z.string().optional()
+  }),
+  z.object({ op: z.literal('remove-node'), id: z.string() }),
+  z.object({
+    op: z.literal('rename'),
+    name: z.string().optional(),
+    description: z.string().optional()
+  })
+])
+
+server.registerTool(
+  'scene_apply',
+  {
+    title: '编辑场景文档',
+    description:
+      '对场景文档做一批结构化改动（移相机 / 加标注 / 记录分析结果 / 改图层表现 / 删节点 / 改名），返回改好的完整文档与差异清单，可直接喂给 kit.twinScene.importScene()。单条改动失败不会中断整批，会列在「跳过」里说明原因。只改文档，不碰正在运行的页面。',
+    inputSchema: {
+      base: jsonArg.describe('基础场景文档；不给就传空数组文档也可（会补 kind / version）'),
+      path: z.string().optional().describe('也可以给一个 JSON 文件路径，代替 base'),
+      edits: z.array(editSchema).min(1).describe('按顺序执行的改动列表'),
+      pretty: z.boolean().optional().describe('返回的 JSON 是否缩进，默认 true')
+    }
+  },
+  async ({ base, path, edits, pretty }) => {
+    try {
+      const payload = await loadJson({ value: base, path, label: '场景文档' })
+      const result = applySceneEdits(payload, edits)
+      const check = validateScene(result.doc)
+      const text = applyResultMarkdown(result, { pretty: pretty !== false })
+      const tail = check.ok
+        ? '\n\n---\n\n导入前自查：通过。'
+        : `\n\n---\n\n导入前自查发现 ${check.issues.length} 处需要注意：\n${check.issues
+            .map((issue) => `- ${issue}`)
+            .join('\n')}`
+      return { content: [{ type: 'text', text: text + tail }] }
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: `无法应用改动：${err.message}` }] }
+    }
   }
 )
 

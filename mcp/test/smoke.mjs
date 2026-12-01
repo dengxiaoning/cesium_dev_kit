@@ -1,17 +1,30 @@
-// MCP server 冒烟测试：通过 stdio 走一遍 initialize + tools/call。
+// MCP server 冒烟测试：通过 stdio 走一遍 initialize → tools/list → tools/call。
+//
+// 只验证「协议层能通、工具已注册、参数能过 schema」，不重复断言业务逻辑
+// （那是 test/tools.test.mjs 的事）。两者一起构成「改完能跑」的最小证据。
 import { spawn } from 'node:child_process'
+import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+
+// 优先用本地刚生成的索引（改完源码能看到最新文档），没有就退回内置快照，
+// 这样在没跑过 docs 的机器和 CI 上也能独立跑通。
+const localIndex = fileURLToPath(new URL('../../docs/api-index.json', import.meta.url))
 
 const server = spawn(process.execPath, [fileURLToPath(new URL('../src/index.mjs', import.meta.url))], {
   env: {
     ...process.env,
-    // 用本地生成的 api-index.json，避免依赖外网
-    CESIUM_DEV_KIT_API_INDEX: fileURLToPath(new URL('../../docs/api-index.json', import.meta.url))
+    ...(existsSync(localIndex) ? { CESIUM_DEV_KIT_API_INDEX: localIndex } : {})
   },
   stdio: ['pipe', 'pipe', 'pipe']
 })
 
+server.stderr.on('data', (chunk) => process.stderr.write(chunk))
+
+let seq = 0
+const pending = new Map()
 let buffer = ''
+
 server.stdout.on('data', (chunk) => {
   buffer += chunk.toString()
   let idx
@@ -25,45 +38,150 @@ server.stdout.on('data', (chunk) => {
     } catch {
       continue
     }
-    handle(msg)
+    if (msg.id === undefined || !pending.has(msg.id)) continue
+    const { resolve, reject } = pending.get(msg.id)
+    pending.delete(msg.id)
+    if (msg.error) reject(new Error(JSON.stringify(msg.error)))
+    else resolve(msg.result)
   }
 })
-
-server.stderr.on('data', (chunk) => process.stderr.write(chunk))
-
-let initialized = false
-let pending = []
 
 function send(obj) {
   server.stdin.write(JSON.stringify(obj) + '\n')
 }
 
-function handle(msg) {
-  if (msg.id === 1) {
-    send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
-    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_quickstart', arguments: {} } })
-  } else if (msg.id === 2) {
-    const text = msg.result?.content?.map((item) => item.text).join('\n') || ''
-    console.log('=== get_quickstart 结果（截断）===')
-    console.log(text.slice(0, 400))
-    send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'search', arguments: { query: '雷达' } } })
-  } else if (msg.id === 3) {
-    const text = msg.result?.content?.map((item) => item.text).join('\n') || ''
-    console.log('=== search「雷达」结果（截断）===')
-    console.log(text.slice(0, 600))
-    server.kill()
-    process.exit(0)
-  } else if (msg.id && msg.error) {
-    console.error('ERROR', JSON.stringify(msg.error))
-    server.kill()
-    process.exit(1)
-  }
+function rpc(method, params) {
+  const id = ++seq
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject })
+    send({ jsonrpc: '2.0', id, method, params })
+  })
 }
 
-send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'smoke', version: '0' } } })
+async function callTool(name, args) {
+  const result = await rpc('tools/call', { name, arguments: args })
+  const text = (result.content || []).map((item) => item.text || '').join('\n')
+  return { text, isError: !!result.isError }
+}
 
-setTimeout(() => {
-  console.error('超时：未收到预期响应')
+const timer = setTimeout(() => {
+  console.error('超时：15 秒内没跑完')
   server.kill()
   process.exit(1)
 }, 15000)
+
+const sceneDoc = {
+  kind: 'cesium-dev-kit/twin-scene',
+  version: 1,
+  id: 'smoke-scene',
+  name: '冒烟场景',
+  createdAt: '2026-12-01T00:00:00.000Z',
+  updatedAt: '2026-12-01T00:00:00.000Z',
+  camera: { lon: 104.09, lat: 30.65, height: 3000, heading: 0, pitch: -45, roll: 0 },
+  nodes: [
+    { type: 'layer', id: 'imagery-1', kind: 'imagery', name: '底图', show: true, url: 'https://x/{z}/{y}/{x}' },
+    { type: 'annotation', id: 'node-1', geometry: 'point', positions: [{ lon: 104.09, lat: 30.65 }], label: 'A' }
+  ]
+}
+
+try {
+  await rpc('initialize', {
+    protocolVersion: '2024-11-05',
+    capabilities: {},
+    clientInfo: { name: 'smoke', version: '0' }
+  })
+  send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
+
+  // 1. 工具清单
+  const { tools } = await rpc('tools/list', {})
+  const names = tools.map((tool) => tool.name).sort()
+  assert.deepEqual(
+    names,
+    ['get_class_doc', 'get_example', 'get_quickstart', 'perf_report', 'scene_apply', 'scene_get', 'search'],
+    `工具清单不符合预期：${names.join(', ')}`
+  )
+  console.log(`✔ tools/list：${names.length} 个工具 —`, names.join(', '))
+
+  // 2. 原有检索工具
+  const quick = await callTool('get_quickstart', {})
+  assert.ok(quick.text.includes('快速开始'), 'get_quickstart 没返回内容')
+  console.log('✔ get_quickstart：', quick.text.split('\n')[0])
+
+  // 3. perf_report
+  const perf = await callTool('perf_report', {
+    report: {
+      generatedAt: '2026-12-01T00:00:00.000Z',
+      stats: {
+        frames: 600,
+        idleFrames: 0,
+        durationMs: 10000,
+        avgFps: 22.5,
+        p50FrameMs: 40,
+        p95FrameMs: 72,
+        worstFrameMs: 190
+      },
+      scene: {
+        drawCalls: 2600,
+        entities: 5200,
+        primitives: 10,
+        tiles: { tilesets: 1, selected: 40, pending: 8, visited: 300, cacheBytes: 300 * 1024 * 1024, sse: 12 },
+        requestRenderMode: false,
+        msaa: 4,
+        resolutionScale: 1,
+        shadows: true
+      },
+      suspects: [
+        { id: 'low-fps', severity: 'high', title: '平均帧率偏低', detail: '22.5 fps', threshold: '>= 30 fps' },
+        {
+          id: 'entity-overload',
+          severity: 'high',
+          title: 'Entity 数量过多',
+          detail: '5200 个 Entity',
+          threshold: '<= 2000 个'
+        }
+      ]
+    }
+  })
+  assert.ok(!perf.isError, `perf_report 报错：${perf.text}`)
+  assert.ok(perf.text.includes('性能体检'), 'perf_report 没返回诊断')
+  assert.ok(perf.text.includes('Entity 数量过多'), 'perf_report 没做归因')
+  console.log('✔ perf_report：', perf.text.split('\n')[0])
+
+  // 4. scene_get
+  const got = await callTool('scene_get', { doc: sceneDoc })
+  assert.ok(!got.isError, `scene_get 报错：${got.text}`)
+  assert.ok(got.text.includes('冒烟场景'), 'scene_get 没返回场景名')
+  assert.ok(got.text.includes('图层（1）'), 'scene_get 没统计图层')
+  console.log('✔ scene_get：', got.text.split('\n')[0])
+
+  // 5. scene_apply
+  const applied = await callTool('scene_apply', {
+    base: sceneDoc,
+    edits: [{ op: 'set-camera', height: 800 }, { op: 'rename', name: '改过的场景' }],
+    pretty: false
+  })
+  assert.ok(!applied.isError, `scene_apply 报错：${applied.text}`)
+  assert.ok(applied.text.includes('场景已更新'), 'scene_apply 没返回结果')
+  const json = /```json\n([\s\S]*?)\n```/.exec(applied.text)
+  assert.ok(json, 'scene_apply 没给出可导入的 JSON')
+  const parsed = JSON.parse(json[1])
+  assert.equal(parsed.camera.height, 800)
+  assert.equal(parsed.name, '改过的场景')
+  console.log('✔ scene_apply：', applied.text.split('\n')[0])
+
+  // 6. 坏输入要给可读错误，而不是崩
+  const bad = await callTool('scene_get', { doc: '{"kind":"geojson","nodes":[]}' })
+  assert.ok(bad.isError, '非法 kind 应返回 isError')
+  assert.ok(bad.text.includes('这不是场景文档'), `错误信息不够明确：${bad.text}`)
+  console.log('✔ 坏输入：', bad.text.split('\n')[0])
+
+  clearTimeout(timer)
+  server.kill()
+  console.log('\n冒烟测试通过。')
+  process.exit(0)
+} catch (err) {
+  clearTimeout(timer)
+  console.error('\n冒烟测试失败：', err.message)
+  server.kill()
+  process.exit(1)
+}
