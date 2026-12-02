@@ -19,6 +19,7 @@ import { TerrainEdit } from './TerrainEdit'
 import { Perf } from './Perf'
 import { TwinScene, createTerrainAdapter } from './TwinScene'
 import { Tiles, createTilesAdapter } from './Tiles'
+import { Video, createVideoAdapter } from './Video'
 
 
 export {
@@ -44,5 +45,7 @@ export {
   TwinScene,
   createTerrainAdapter,
   Tiles,
-  createTilesAdapter
+  createTilesAdapter,
+  Video,
+  createVideoAdapter
 }

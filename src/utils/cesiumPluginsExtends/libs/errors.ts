@@ -25,6 +25,8 @@ export type CesiumDevKitErrorCode =
   | 'UNSUPPORTED_ENVIRONMENT'
   /** 实例已销毁后继续调用 */
   | 'DISPOSED'
+  /** 用户主动取消了交互（关闭预览窗、按 Esc） */
+  | 'CANCELLED'
   /** Cesium 版本 / 内部 API 不兼容 */
   | 'UNSUPPORTED_CESIUM_VERSION'
   /** 其它内部错误 */

@@ -167,11 +167,30 @@ export default {
       })
 
       this.flyTo()
+      this.getClickPosition()
     },
     flyTo () {
       this.c_viewer.camera.flyTo({
-        destination: Cesium.Cartesian3.fromDegrees(CENTER[0], CENTER[1], 12000),
-        orientation: { heading: 0, pitch: Cesium.Math.toRadians(-55), roll: 0 }
+        destination: {
+          "x": -1338689.2802283687,
+          "y": 5331228.757111697,
+          "z": 3232137.1238512015
+        },
+        orientation: {
+          "heading": 6.283185307179584,
+          "pitch": -0.9599356351396797,
+          "roll": 6.283185307179584
+        }
+      })
+    },
+    //Test： 左键点击后位置
+    getClickPosition () {
+      var $this = this;
+      this.analysis.bindHandelEvent({
+        leftClick: function click (event, _handlers) {
+          const pos = $this.analysis.getHandlerClickPosition(event);
+          console.log(pos);
+        }
       })
     },
     jitter (range = 0.012) {

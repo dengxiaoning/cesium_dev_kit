@@ -41,7 +41,15 @@ const LIB_DIR = path.join(ROOT, 'src/utils/cesiumPluginsExtends/libs')
 const OUT_DIR = path.join(ROOT, 'src/utils/cesiumPluginsExtends/api')
 
 /** 不参与文档生成的实现文件 */
-const SKIP_FILES = new Set(['index.ts', 'heatmap.ts', 'perfCore.ts', 'twinSceneCore.ts', 'tileCore.ts', 'glsl'])
+const SKIP_FILES = new Set([
+  'index.ts',
+  'heatmap.ts',
+  'perfCore.ts',
+  'twinSceneCore.ts',
+  'tileCore.ts',
+  'videoCore.ts',
+  'glsl'
+])
 
 /** 参与文档生成的源码目录：libs/ 下的模块，以及 libs/plot 下的标绘箭头 */
 const SOURCE_DIRS = [
@@ -791,6 +799,7 @@ const CATEGORIES_ZH = {
   Perf: '性能诊断',
   TwinScene: '场景文档',
   Tiles: '三维瓦片',
+  Video: '视频融合',
   CustomCesiumPlugin: '扩展',
   Base: '基础设施'
 }
@@ -818,6 +827,7 @@ const CATEGORIES_EN = {
   Perf: 'Performance Diagnostics',
   TwinScene: 'Scene Documents',
   Tiles: '3D Tiles',
+  Video: 'Video Fusion',
   CustomCesiumPlugin: 'Extensions',
   Base: 'Infrastructure'
 }
@@ -848,6 +858,7 @@ const CLASS_ORDER = [
   'Perf',
   'TwinScene',
   'Tiles',
+  'Video',
   'Base'
 ]
 

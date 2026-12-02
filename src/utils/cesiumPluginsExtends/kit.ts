@@ -20,8 +20,10 @@ import {
   Perf,
   TwinScene,
   Tiles,
+  Video,
   createTerrainAdapter,
-  createTilesAdapter
+  createTilesAdapter,
+  createVideoAdapter
 } from './libs'
 import type { BaseInstance } from './libs/Base'
 import { disposeModule, resolveScopedConstructor, transferCleanups, disposeViewer } from './libs/Base'
@@ -45,6 +47,7 @@ import type { TerrainEditInstance } from './libs/TerrainEdit'
 import type { PerfInstance } from './libs/Perf'
 import type { TwinSceneInstance } from './libs/TwinScene'
 import type { TilesInstance } from './libs/Tiles'
+import type { VideoInstance } from './libs/Video'
 import { createContext, disposeContext } from './libs/context'
 import type { CesiumContext, CesiumContextOptions } from './libs/context'
 import { reportError } from './libs/errors'
@@ -124,6 +127,13 @@ export interface ResModulesType {
    * 瓦片集的样式与抬高量会随场景文档一起保存（通过内置适配器）。
    */
   tiles: TilesInstance
+  /**
+   * 视频融合模块：把摄像头画面按位姿投到地形上，并附标定辅助。
+   *
+   * 投影走「像素网格求地形交点 + 三角网 + 深度测试」，
+   * 因此建筑会自然挡住视频；相机位姿可通过 4 个以上控制点反算。
+   */
+  video: VideoInstance
 }
 
 /**
@@ -241,11 +251,14 @@ export function createKit(options: CreateKitOptions): ResModulesType {
   const _perf = new Perf(_viewer, cesiumGlobal)
   // 3D Tiles：不依赖 three，瓦片集样式会通过适配器进入场景文档
   const _tiles = new Tiles(_viewer, cesiumGlobal)
+  // 视频融合：相机位姿与地址随场景文档保存（通过内置适配器）
+  const _video = new Video(_viewer, cesiumGlobal)
   // 场景文档：把地形编辑的结果接成 custom 节点，场景导出时一并保存
   const _twinScene = new TwinScene(_viewer, cesiumGlobal)
   try {
     _twinScene.registerAdapter(createTerrainAdapter(_terrainEdit))
     _twinScene.registerAdapter(createTilesAdapter(_tiles))
+    _twinScene.registerAdapter(createVideoAdapter(_video))
   } catch (err) {
     reportError(err, { scope: 'createKit.twinSceneAdapter' })
   }
@@ -254,6 +267,7 @@ export function createKit(options: CreateKitOptions): ResModulesType {
   const moduleInstances: any[] = [
     _twinScene,
     _perf,
+    _video,
     _tiles,
     _terrainEdit,
     _threeJs,
@@ -320,6 +334,7 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     perf: _perf,
     twinScene: _twinScene,
     tiles: _tiles,
+    video: _video,
     dispose,
     isDisposed: () => disposed
   }

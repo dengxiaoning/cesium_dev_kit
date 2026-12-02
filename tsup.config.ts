@@ -36,7 +36,8 @@ export default defineConfig({
     terrain: 'src/utils/cesiumPluginsExtends/terrain/index.ts',
     perf: 'src/utils/cesiumPluginsExtends/singleImport/Perf.ts',
     'twin-scene': 'src/utils/cesiumPluginsExtends/singleImport/TwinScene.ts',
-    tiles: 'src/utils/cesiumPluginsExtends/singleImport/Tiles.ts'
+    tiles: 'src/utils/cesiumPluginsExtends/singleImport/Tiles.ts',
+    video: 'src/utils/cesiumPluginsExtends/singleImport/Video.ts'
   },
   format: ['esm', 'cjs'],
   dts: true,

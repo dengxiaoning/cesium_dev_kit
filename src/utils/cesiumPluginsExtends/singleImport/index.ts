@@ -13,6 +13,7 @@ import { TerrainEdit } from '../libs/index'
 import { Perf } from './Perf'
 import { TwinScene } from './TwinScene'
 import { Tiles } from './Tiles'
+import { Video } from './Video'
 
 export type { SingleImportOptions, SingleImportConstructor } from './Base'
 export {
@@ -34,5 +35,6 @@ export {
   TerrainEdit,
   Perf,
   TwinScene,
-  Tiles
+  Tiles,
+  Video
 }

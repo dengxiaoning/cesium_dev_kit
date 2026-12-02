@@ -70,13 +70,7 @@
           <el-button size="mini" text @click="showJson = !showJson">{{ showJson ? '收起' : '展开' }}</el-button>
         </span>
       </div>
-      <el-input
-        v-if="showJson"
-        v-model="json"
-        type="textarea"
-        :rows="8"
-        placeholder="采集后这里会显示场景 JSON，可直接编辑再导入"
-      />
+      <el-input v-if="showJson" v-model="json" type="textarea" :rows="8" placeholder="采集后这里会显示场景 JSON，可直接编辑再导入" />
     </el-card>
   </div>
 </template>
@@ -88,7 +82,7 @@ import { createKit } from '@/utils/cesiumPluginsExtends/index'
 const CENTER = [104.09, 30.65]
 
 export default {
-  data() {
+  data () {
     return {
       json: '',
       summary: '',
@@ -100,21 +94,21 @@ export default {
     }
   },
   computed: {
-    visibleNodes() {
+    visibleNodes () {
       return this.nodes.slice(0, 8)
     }
   },
-  mounted() {
+  mounted () {
     this.initMap()
   },
-  beforeUnmount() {
+  beforeUnmount () {
     if (this.cKit) {
       this.cKit.dispose()
       this.cKit = null
     }
   },
   methods: {
-    initMap() {
+    initMap () {
       Cesium.Ion.defaultAccessToken = import.meta.env.VITE_CESIUM_ION_TOKEN
       this.cKit = createKit({
         cesiumGlobal: Cesium,
@@ -136,9 +130,17 @@ export default {
         ]
       })
 
-      this.cKit.viewer.camera.setView({
-        destination: Cesium.Cartesian3.fromDegrees(CENTER[0], CENTER[1], 5000),
-        orientation: { heading: 0, pitch: Cesium.Math.toRadians(-50), roll: 0 }
+      this.cKit.base.flyTo({
+        position: {
+          "x": -1336977.4574569222,
+          "y": 5327808.333699393,
+          "z": 3232555.496763395
+        },
+        orientation: {
+          "heading": 0.5752409977543165,
+          "pitch": -0.9560618933564391,
+          "roll": 6.283175764605534
+        }
       })
 
       this.twinScene = this.cKit.twinScene
@@ -147,10 +149,20 @@ export default {
       })
 
       this.addSample()
+      this.getClickPosition()
     },
-
+    //Test： 左键点击后位置
+    getClickPosition () {
+      var $this = this;
+      this.cKit.base.bindHandelEvent({
+        leftClick: function click (event, _handlers) {
+          const pos = $this.cKit.base.getHandlerClickPosition(event);
+          console.log(pos);
+        }
+      })
+    },
     /** 三个示例标注 + 一条分析结果，用来演示「场景内容」 */
-    addSample() {
+    addSample () {
       const scene = this.twinScene
       scene.addNode({
         type: 'annotation',
@@ -165,8 +177,8 @@ export default {
         id: '',
         geometry: 'polyline',
         positions: [
-          { lon: CENTER[0] - 0.01, lat: CENTER[1] - 0.006 },
-          { lon: CENTER[0] + 0.01, lat: CENTER[1] + 0.006 }
+          { lon: CENTER[0] - 0.01, lat: CENTER[1] - 0.0006 },
+          { lon: CENTER[0] + 0.01, lat: CENTER[1] + 0.0006 }
         ],
         style: { color: '#f59e0b', lineWidth: 5 }
       })
@@ -176,7 +188,7 @@ export default {
         analysis: 'excavate',
         result: { volume: 1250.5, area: 860 },
         unit: 'm³',
-        positions: [{ lon: CENTER[0] + 0.004, lat: CENTER[1] - 0.004 }],
+        positions: [{ lon: CENTER[0] + 0.0004, lat: CENTER[1] - 0.0004 }],
         label: '基坑土方'
       })
       this.capture()
@@ -184,14 +196,14 @@ export default {
     },
 
     /** 采集参数：排除宿主应用自己的数据源，只保留影像与瓦片作为「场景图层」 */
-    captureOptions() {
+    captureOptions () {
       return {
         name: '园区 A 巡检视角',
         layerFilter: (node) => node.kind !== 'datasource'
       }
     },
 
-    capture() {
+    capture () {
       if (!this.twinScene) return
       const doc = this.twinScene.capture(this.captureOptions())
       this.json = JSON.stringify(doc, null, 2)
@@ -200,14 +212,14 @@ export default {
       this.push('info', `已采集：${this.twinScene.describe(doc)}`)
     },
 
-    refresh(doc) {
+    refresh (doc) {
       const target = doc ?? this.twinScene.capture()
       this.nodes = target.nodes
       this.summary = this.twinScene.describe(target)
     },
 
     /** 故意把场景改乱：移动相机、隐藏底图、删掉一个标注 */
-    scatter() {
+    scatter () {
       const viewer = this.cKit.viewer
       const layers = viewer.imageryLayers
       if (layers.length) layers.get(0).show = false
@@ -224,7 +236,7 @@ export default {
     },
 
     /** 从上次采集的 JSON 还原 */
-    restore() {
+    restore () {
       if (!this.savedJson) return
       try {
         const result = this.twinScene.importScene(this.savedJson)
@@ -238,7 +250,7 @@ export default {
       }
     },
 
-    applyJson() {
+    applyJson () {
       try {
         const result = this.twinScene.importScene(this.json)
         this.refresh(result.doc)
@@ -248,7 +260,7 @@ export default {
       }
     },
 
-    saveLocal() {
+    saveLocal () {
       try {
         const key = this.twinScene.save('demo')
         this.push('info', `已写入 localStorage：${key}`)
@@ -257,7 +269,7 @@ export default {
       }
     },
 
-    loadLocal() {
+    loadLocal () {
       try {
         const result = this.twinScene.load('demo')
         if (!result) {
@@ -271,25 +283,25 @@ export default {
       }
     },
 
-    push(level, text) {
+    push (level, text) {
       this.log = [{ level, text }, ...this.log].slice(0, 6)
     },
 
-    label(node) {
+    label (node) {
       if (node.type === 'layer') return node.kind
       if (node.type === 'annotation') return node.geometry
       if (node.type === 'analysis') return '分析'
       return node.kind
     },
 
-    tagType(node) {
+    tagType (node) {
       if (node.type === 'layer') return 'info'
       if (node.type === 'analysis') return 'warning'
       if (node.type === 'custom') return 'danger'
       return 'success'
     },
 
-    nodeName(node) {
+    nodeName (node) {
       if (node.type === 'layer') return node.name || node.url || ''
       if (node.type === 'annotation') return node.label || `${node.positions.length} 个点`
       if (node.type === 'analysis') return `${node.analysis}${node.unit ? ` · ${node.unit}` : ''}`

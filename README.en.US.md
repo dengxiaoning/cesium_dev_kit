@@ -93,11 +93,11 @@ Pushing to `main` triggers `.github/workflows/docs.yml`, which builds both and d
 ## Features
 |![terrainEdit](src/assets/image/preview/terrainEdit.png) |![analysis](src/assets/image/preview/analysis.png)|![plot](src/assets/image/preview/plot.png)|
 | :----------------------------------------------------: |:----------------------------------------------------:|:-------------------------------------: | 
-|                terrainEdit               |                         analysis    |                                                   标绘   |
+|                terrainEdit         |           analysis    |                标绘   |
 |![dynamicRiver](src/assets/image/preview/heatmap3d.png)|![extrude](src/assets/image/preview/extrude.png)|![fireworksEffect](src/assets/image/preview/fireworksEffect.png)|
-|                        heatmap3d |                 extrude         |           fireworksEffect      |
-|![radar](src/assets/image/preview/radar.png)|![roaming](src/assets/image/preview/pathRoam.png)|![custPrimitive](src/assets/image/preview/custPrimitive.png) |
-|                radar          |                            roaming              |                  custPrimitive          |
+|                heatmap3d |                 extrude         |     fireworksEffect      |
+|![videoFusion](src/assets/image/preview/videoFusion.png)|![roaming](src/assets/image/preview/pathRoam.png)|![custPrimitive](src/assets/image/preview/custPrimitive.png) |
+|             videoFusion          |               roaming              |                  custPrimitive          |
 
 [More>>](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1)
 
@@ -465,6 +465,46 @@ Tile styles and offsets are stored in `kit.twinScene` documents and restored on 
 Full walkthrough with a troubleshooting checklist:
 [The 3D Tiles keeper](./guides/3d-tiles.en.md).
 
+## Video fusion and calibration
+
+Camera footage is not solved by "sticking a flat quad on the ground": terrain rises and the texture punches through, a building stands in front and the picture bleeds over its roof. `kit.video` casts one ray per pixel-grid cell, intersects terrain, builds a textured triangle mesh and keeps depth testing on, so it follows the relief and stays occluded:
+
+```ts
+const camera = kit.video.attach({
+  id: 'cam-01',
+  url: 'static/data/file/cs.mp4',
+  pose: { lon: 110.47, lat: 29.35, height: 60, heading: 95, pitch: -28, fov: 55 },
+  image: { width: 1280, height: 720 },
+  density: 'high'
+})
+
+await camera.focus()              // move the scene camera to the device pose for a fit check
+camera.setOpacity(0.85)
+console.log(camera.meshStats())   // vertices / triangles / sky pixels clipped
+```
+
+Field calibration is not maths, it is points: match image points with ground points and let the solver do the rest (DLT, pose decomposition, Gauss-Newton refinement).
+
+```ts
+const session = kit.video.calibrate({ image: { width: 1280, height: 720 }, fov: 55 })
+await session.pickImage(4)
+await session.pickWorld(4)
+const result = session.solve()   // rmse / maxResidual are pixel-level reprojection errors
+if (result.ok) session.apply('cam-01')
+```
+
+| Capability | Detail |
+| --- | --- |
+| Three sources | `url` / `stream` (WebRTC, canvas.captureStream) / an existing `element` |
+| Terrain fit | Samples an elevation grid with `sampleTerrainMostDetailed` and rebuilds automatically, no manual reproject |
+| Occlusion | `mask: 'depth'` lets buildings hide the footage, `'none'` always draws on top (switching rebuilds the primitive) |
+| Scene documents | Pose, heading, URL and opacity persist with `kit.twinScene`; missing cameras are re-attached on restore |
+
+Pixels whose terrain sits above the camera are cut away (the camera is buried in the slope, so there is no ground to land on); `meshStats().skipped` confirms it is intentional.
+
+Full walkthrough and troubleshooting:
+[Video fusion](./guides/video.en.md).
+
 ## Spatial analysis
 
 `kit.analysis` ships a set of ready-to-use 3D analyses. After calling one, you interact on the map (draw a line / polygon, or click); results are delivered through `callback`, and most result objects expose `remove()`:
@@ -744,6 +784,7 @@ sample and it does not mutate a running scene — it produces documents, and you
 - [Performance diagnostics in practice: from "it feels laggy" to "here is what to change"](./guides/performance-diagnosis.en.md)
 - [Scene documents: turning "what you see" into "what you can save"](./guides/scene-document.en.md)
 - [The 3D Tiles keeper: from "it will not load" to "I know what is wrong"](./guides/3d-tiles.en.md)
+- [Video fusion: draping camera footage onto terrain and calibrating the pose](./guides/video.en.md)
 - [Cesium + Three.js single-context fusion: make ground objects really sink into terrain](./guides/cesium-three-fusion.en.md)
 
 (Chinese versions: [`guides/*.zh.md`](./guides/))

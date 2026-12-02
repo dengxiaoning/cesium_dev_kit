@@ -96,8 +96,8 @@ npm run docs:serve       # 本地预览 http://localhost:5174
 |                地形编辑               |                         分析    |                                                   标绘   |
 | ![heatmap3d](src/assets/image/preview/heatmap3d.png) | ![extrude](src/assets/image/preview/extrude.png)  | ![fireworksEffect](src/assets/image/preview/fireworksEffect.png) |
 |                                    三维热力 |                 图形挤压         |           烟花      |
-|![radar](src/assets/image/preview/radar.png)|![roaming](src/assets/image/preview/pathRoam.png) |![自定义图元](src/assets/image/preview/custPrimitive.png) |
-|                雷达案例          |                            第一人称漫游             |                  自定义图元          |
+|![videoFusion](src/assets/image/preview/videoFusion.png)|![roaming](src/assets/image/preview/pathRoam.png) |![自定义图元](src/assets/image/preview/custPrimitive.png) |
+|                视频融合          |                            第一人称漫游             |                  自定义图元          |
 
 [更多示例（含源码）>>](https://dengxiaoning.github.io/cesium_dev_kit/examples/)
 
@@ -442,6 +442,46 @@ await kit.tiles.add(url, { heightOffset: -12.5 })
 
 > 完整用法与排查清单见 [3D Tiles 管家：从「加载不出来」到「知道哪里不对」](./guides/3d-tiles.zh.md)。
 
+## 视频融合与标定
+
+摄像头画面不会被「贴一张平面」解决：地形一起伏就穿模，楼一挡就穿透。`kit.video` 按像素网格打射线求地形交点，
+生成带纹理坐标的三角网再开深度测试，所以起伏贴合、建筑能挡住画面：
+
+```ts
+const camera = kit.video.attach({
+  id: 'cam-01',
+  url: 'static/data/file/cs.mp4',
+  pose: { lon: 110.47, lat: 29.35, height: 60, heading: 95, pitch: -28, fov: 55 },
+  image: { width: 1280, height: 720 },
+  density: 'high'
+})
+
+await camera.focus()              // 把相机摆到机位，肉眼比对贴合度
+camera.setOpacity(0.85)
+console.log(camera.meshStats())   // 顶点 / 三角形 / 被裁掉的天空
+```
+
+现场标定不用算，用点：画面点与地面点一一对上，剩下的交给解算器（DLT + 位姿分解 + 高斯牛顿精修）。
+
+```ts
+const session = kit.video.calibrate({ image: { width: 1280, height: 720 }, fov: 55 })
+await session.pickImage(4)
+await session.pickWorld(4)
+const result = session.solve()   // rmse / maxResidual 是像素级重投影误差
+if (result.ok) session.apply('cam-01')
+```
+
+| 能力 | 说明 |
+| --- | --- |
+| 三种视频源 | `url` / `stream`（WebRTC、canvas.captureStream）/ 现成 `element` |
+| 地形贴合 | 后台用 `sampleTerrainMostDetailed` 采高程格网，采完自动重算，不必手动 reproject |
+| 遮挡 | `mask: 'depth'` 让建筑挡住画面，`'none'` 永远置顶（切换需重建图元） |
+| 场景文档 | 机位、朝向、地址、不透明度随 `kit.twinScene` 保存，还原时缺的自动补挂 |
+
+地形高于相机的像素会被裁掉（相机埋在坡里，几何上没有可落的地面），`meshStats().skipped` 能确认这不是 bug。
+
+> 完整用法与排查见 [视频融合：把摄像头画面贴到地形上，并把机位标定准](./guides/video.zh.md)。
+
 ## 空间分析
 
 `kit.analysis` 提供一组开箱即用的三维分析，调用后在地图上交互（画线 / 画面 / 点击），结果通过 `callback` 返回，多数结果对象带 `remove()` 可移除：
@@ -716,6 +756,7 @@ kit.twinScene.importScene(sceneJson)
 - [性能体检实战：从「感觉卡」到「知道改哪」](./guides/performance-diagnosis.zh.md)
 - [场景文档：把「看到的」变成「存得下的」](./guides/scene-document.zh.md)
 - [3D Tiles 管家：从「加载不出来」到「知道哪里不对」](./guides/3d-tiles.zh.md)
+- [视频融合：把摄像头画面贴到地形上，并把机位标定准](./guides/video.zh.md)
 - [Cesium + Three.js 单上下文融合](./guides/cesium-three-fusion.zh.md)
 
 （英文版见 [`guides/*.en.md`](./guides/)）

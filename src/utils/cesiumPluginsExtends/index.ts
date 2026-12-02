@@ -22,6 +22,7 @@ import {
   Perf,
   TwinScene,
   Tiles,
+  Video,
 } from './singleImport/index'
 
 export type { CreateKitOptions, ResModulesType } from './indexOld'
@@ -119,6 +120,54 @@ export type {
   TilesReport,
   TilesReportItem
 } from './libs/tileCore'
+export { createVideoAdapter } from './libs/Video'
+export type {
+  VideoInstance,
+  VideoConstructor,
+  VideoHandle,
+  VideoAttachOptions,
+  VideoState,
+  VideoApplyStateResult,
+  VideoEvent,
+  VideoListener,
+  VideoProjectTarget,
+  VideoMaskMode,
+  CalibrationSession,
+  CalibrationOptions
+} from './libs/Video'
+export {
+  buildProjectionMesh,
+  choosePlayback,
+  describePose,
+  estimateCoverage,
+  focalFromFov,
+  fovFromFocal,
+  intersectGround,
+  pixelRayDirection,
+  poseToAxes,
+  projectWorldPoint,
+  refinePose,
+  solvePose,
+  verifyPose,
+  MESH_COLS,
+  WGS84_A,
+  WGS84_B
+} from './libs/videoCore'
+export type {
+  CalibrationPair,
+  CalibrationResult,
+  ImageSize,
+  LngLatHeight,
+  MeshDensity,
+  NormalizedPose,
+  PlaybackMode,
+  PlaybackPlan,
+  PoseVerification,
+  ProjectedPoint,
+  ProjectionMesh,
+  ProjectionMeshOptions,
+  VideoPose
+} from './libs/videoCore'
 export type {
   TwinSceneDoc,
   TwinSceneIssue,
@@ -179,4 +228,5 @@ export {
   Perf,
   TwinScene,
   Tiles,
+  Video,
 };

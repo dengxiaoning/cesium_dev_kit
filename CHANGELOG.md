@@ -6,6 +6,74 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.7.0 - 2026-12-02
+
+### 新增 / 变更（Added / Changed）
+
+- feat(video): 新增「图上四角标定」，只在图上点 4 下就能标定机位，并修掉取消操作被当成取点完成的问题
+  
+  - 新增 `session.pickCorners()`：依次在图上点画面左上、右上、右下、左下角落在地面的位置，
+    画面点由库按边框补上（`cornerPairs()` / `CORNER_UVS`），不用再开预览窗。
+    解算仍走同一条链路，拿到的是真实机位而不是贴图，视锥 / 遮挡 / 距离裁剪照常可用
+  - 新增错误码 `CANCELLED`：预览窗「关闭」改为取消（以前会当成正常结束，哪怕一个点都没点
+    也会继续走到地图取点，最后报「至少需要 4 个控制点」）；地图取点新增 `Esc` 取消，
+    两个入口都抛 `code: 'CANCELLED'`，调用方 `try/catch` 即可区分取消与真失败
+  - 四角模式下 `solve()` 不再给出「恰好 4 个点，建议补到 6 个」的提示（该模式天然只有 4 点），
+    改为在点不够时明确提示需要的顺序
+  - 示例页「视频融合」新增「图上四角标定」按钮，指南补充两种标定的适用场景与限制
+- feat(video): 新增 `kit.video` 视频融合与标定辅助，把监控 / 无人机画面按真实机位投到地形上
+  
+  - 新增 `kit.video`：`attach` / `get` / `list` / `update` / `focus` / `reprojectAll` /
+    `remove` / `clear` / `calibrate` / `solve` / `captureState` / `applyState` / `probe`；
+    句柄另有 `pose` / `setPose` / `setOpacity` / `setShow` / `focus` / `reproject` /
+    `state` / `meshStats` / `remove`
+  - 三种视频源三选一：`url`（mp4 等）、`stream`（`MediaStream`，可直接接摄像头 / WebRTC）、
+    `element`（复用已有 `<video>`）；带 `url` 时才参与场景持久化
+  - 投影链路：像素网格 → 视线射线 → 地形求交 → 三角网 + `MaterialAppearance`，视频逐帧贴图。
+    `density` 分 `low` / `medium` / `high`（32 / 64 / 112 列），`project: 'terrain' | 'flat'`
+    决定贴合地形还是贴水平面，`maxDistance` 裁掉过远射线
+  - 遮挡：`mask: 'depth' | 'none'`。`depth` 走深度测试，楼体正常挡住画面；`none` 恒定置顶
+  - 标定：`calibrate(options)` 开一个交互会话，`pickImage(n)` 在画面上取点、`pickWorld(n)`
+    在地图上取对应地面点，`solve()` 解算、`apply(id)` 写回；不想交互就直接
+    `solve(pairs, { image, fov })` 传一组控制点。纯函数 `solvePose` / `refinePose` / `verifyPose`
+    做 DLT 解单应 → 位姿分解 → 高斯牛顿精修，结果带重投影 RMSE、逐点残差与最大误差
+  - 地形精度：后台用 `sampleTerrainMostDetailed` 预采 17×17 高程格网（外扩 25%），
+    避免 `globe.getHeight` 在瓦片未加载时给出假高程把整片投影拉进地下；采完自动重算并发 `update`
+  - 视频纹理绕过 Cesium 的一个限制：`Material.getUniformType()` 不认 `HTMLVideoElement`，
+    会给 video 元素挂 `type = 'sampler2D'` 标记走原生视频纹理，省掉每帧 `drawImage` 进 canvas
+  - 状态：`captureState()` / `applyState()`，并内置 `createVideoAdapter()` 接入场景文档
+  - 新增 `cesium_dev_kit/video` 子路径（第 22 个），示例页「视频融合」，
+    指南 `guides/video.zh.md` / `guides/video.en.md`
+
+### 修复（Fixed）
+
+- fix(video): 手动标定后视频停在一帧，以及图上取点没有落点反馈
+  
+  - 预览窗不再把投影用的 `video` 元素搬进面板：它是材质贴图的纹理源，离开文档后浏览器会
+    降级解码，Cesium 只在 `readyState >= 2` 时 `copyFrom`，贴图就永久停在最后一帧。
+    改成 canvas 逐帧镜像，源元素原地不动（这就是「手动标定完视频不动了、四角标定却没事」
+    的原因）；关窗时顺手把被挂起的视频推回播放
+  - 自己创建的 `video` 挂进文档里一个不可见的停放容器，避免长期 detached 被降级解码；
+    调用方传入的 `element` 不动
+  - 地图取点新增可视反馈：每个落点画一个带序号的青色标记（四角模式写「左上角 / 右上角 /
+    右下角 / 左下角」），屏幕底部提示条实时显示已取几点、下一个该点哪个角
+  - 点到天空或空白处不再静默丢弃：提示条变黄说明这一下没落在地面上
+  - 取消（Esc）或会话结束（`dispose()`）会清掉落点标记与提示条，不留残留实体和 DOM
+- fix(video): 修掉投影「悬在半空」成一张水平面，以及视频停在一帧不动
+  
+  - 高程来源改成「格网 → 当前渲染地形 → 兜底平面」三档兜底。以前格网外的点直接退回
+    相机脚下的兜底高度，一整片顶点压到同一个常数上，投影就变成悬空的水平面
+  - `update()` / `reproject()` / `reprojectAll()` / `applyState()` 统一走
+    `_refreshTerrain()`：机位被标定挪走、旧格网盖不住新范围时丢掉旧格网重采。
+    这条是「四角标定完还是悬空」的直接原因
+  - 地形采样失败不再一错到底：先按最详细层级采，失败或全是无效值就退到粗层级，
+    再失败按 1.5s 倍数退避重试三次；采样期间机位又变过会在这一轮结束后补采
+  - `tilesLoaded` 后仍没有精确格网时补采一次，避免一次瓦片请求失败就永远停在兜底平面
+  - 视频播放不再只调一次静默 `play()`：`loadeddata` / `canplay` / 延时各重试一次，
+    仍被浏览器拒绝时通过 `error` 事件带出原因，而不是让画面悄悄停在一帧
+  - 示例页新增「高程 min~max（差）」与「播放状态」两行读数：高程差为 0 就是地形没采到，
+    播放状态能直接区分「视频没播」和「投影没刷新」
+
 ## 1.6.0 - 2026-12-01
 
 ### 新增 / 变更（Added / Changed）

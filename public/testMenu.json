@@ -1056,6 +1056,22 @@
         }
       },
       {
+        "name": "video",
+        "path": "video",
+        "component": "example/tools/video/index",
+        "meta": {
+          "auth": [
+            "admin",
+            "test"
+          ],
+          "title": "视频融合",
+          "icon": "mdi:video-box",
+          "isAffix": false,
+          "isHide": false,
+          "isKeepAlive": true
+        }
+      },
+      {
         "name": "drag",
         "path": "drag",
         "component": "example/tools/drag/index",
