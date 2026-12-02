@@ -95,27 +95,48 @@
   </div>
 </template>
 
-<script>
+<script lang="ts">
 import * as Cesium from 'cesium'
+import { defineComponent, markRaw } from 'vue'
 import { createKit } from '@/utils/cesiumPluginsExtends/index'
+import type {
+  ResModulesType,
+  TileIssue,
+  TileMeasure,
+  TilePickResult,
+  TilesHandle,
+  TilesInstance
+} from '@/utils/cesiumPluginsExtends/index'
 
 const LOCAL_TILESET = 'static/data/3DTiles/building/tileset.json'
 
-export default {
+/** catch 变量在 strict 下是 unknown，统一收口取文案 */
+function errText (err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+type LogLine = { level: string; text: string }
+
+export default defineComponent({
   data() {
     return {
+      // kit / tiles / viewer 都是 Cesium 不透明对象，markRaw 避免被 Vue 深度代理
+      cKit: null as ResModulesType | null,
+      tiles: null as TilesInstance | null,
+      viewer: null as Cesium.Viewer | null,
+      handler: null as Cesium.ScreenSpaceEventHandler | null,
+      timer: null as ReturnType<typeof setInterval> | null,
       url: LOCAL_TILESET,
       loading: false,
       layerId: '',
       sse: 16,
       sseOptions: [8, 16, 24, 32],
       visible: true,
-      stats: null,
-      issues: [],
-      pick: null,
+      stats: null as TileMeasure | null,
+      issues: [] as TileIssue[],
+      pick: null as TilePickResult | null,
       styleHint: '',
-      log: [],
-      timer: null
+      log: [] as LogLine[]
     }
   },
   mounted() {
@@ -123,6 +144,9 @@ export default {
   },
   beforeUnmount() {
     if (this.timer) clearInterval(this.timer)
+    // 顺手补上 handler 的释放：原来只清 timer，点击监听会留在 canvas 上
+    this.handler?.destroy()
+    this.handler = null
     if (this.cKit) {
       this.cKit.dispose()
       this.cKit = null
@@ -131,7 +155,7 @@ export default {
   methods: {
     initMap() {
       Cesium.Ion.defaultAccessToken = import.meta.env.VITE_CESIUM_ION_TOKEN
-      this.cKit = createKit({
+      const kit = markRaw(createKit({
         cesiumGlobal: Cesium,
         containerId: 'cesiumContainer',
         viewerConfig: { infoBox: false, shouldAnimate: true },
@@ -149,18 +173,21 @@ export default {
             }
           }
         ]
-      })
+      }))
+      this.cKit = kit
 
-      this.tiles = this.cKit.tiles
-      this.viewer = this.cKit.viewer
-      this.viewer.camera.setView({
+      const tiles = markRaw(kit.tiles)
+      const viewer = markRaw(kit.viewer)
+      this.tiles = tiles
+      this.viewer = viewer
+      viewer.camera.setView({
         destination: Cesium.Cartesian3.fromDegrees(104.09, 30.65, 6000),
         orientation: { heading: 0, pitch: Cesium.Math.toRadians(-45), roll: 0 }
       })
 
-      const handler = new Cesium.ScreenSpaceEventHandler(this.viewer.scene.canvas)
-      handler.setInputAction((movement) => {
-        const hit = this.tiles.pick(movement.position)
+      const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas)
+      handler.setInputAction((movement: Cesium.ScreenSpaceEventHandler.PositionedEvent) => {
+        const hit = tiles.pick(movement.position)
         if (hit) {
           this.pick = hit
           this.push('info', `命中 ${hit.name}：${Object.keys(hit.properties).length} 个属性`)
@@ -172,7 +199,7 @@ export default {
       this.load()
     },
 
-    waitSettled(handle) {
+    waitSettled(handle: TilesHandle): Promise<void> {
       return new Promise((resolve) => {
         let attempts = 0
         const tick = () => {
@@ -188,46 +215,53 @@ export default {
     },
 
     refreshStats() {
-      if (!this.layerId || !this.tiles) return
-      const handle = this.tiles.get(this.layerId)
+      const tiles = this.tiles
+      if (!this.layerId || !tiles) return
+      const handle = tiles.get(this.layerId)
       if (!handle) return
-      this.stats = handle.stats()
-      this.visible = this.stats.show
+      const stats = handle.stats()
+      this.stats = stats
+      this.visible = stats.show
     },
 
     async load() {
-      if (!this.url) return
+      const tiles = this.tiles
+      if (!tiles || !this.url) return
       this.loading = true
       this.issues = []
       this.pick = null
       try {
-        if (this.layerId) this.tiles.remove(this.layerId)
-        const handle = await this.tiles.add(this.url, {
+        if (this.layerId) tiles.remove(this.layerId)
+        const handle = await tiles.add(this.url, {
           maximumScreenSpaceError: this.sse,
           maximumMemoryUsage: 512
         })
         this.layerId = handle.id
-        this.stats = handle.stats()
+        const stats = handle.stats()
+        this.stats = stats
         await handle.flyTo({ duration: 1.6 })
-        this.push('info', `已加载 ${handle.id}（${this.stats.radius.toFixed(0)} m 范围）`)
+        this.push('info', `已加载 ${handle.id}（${stats.radius.toFixed(0)} m 范围）`)
         // 等瓦片加载完再体检，否则包围球还没定稿
         await this.waitSettled(handle)
         this.refreshStats()
         this.inspect()
       } catch (err) {
-        this.push('warn', err?.message || String(err))
+        this.push('warn', errText(err))
       } finally {
         this.loading = false
       }
     },
 
     flyTo() {
-      if (!this.layerId) return
-      this.tiles.flyTo(this.layerId, { duration: 1.2 })
+      const tiles = this.tiles
+      if (!tiles || !this.layerId) return
+      tiles.flyTo(this.layerId, { duration: 1.2 })
     },
 
     toggleShow() {
-      const handle = this.tiles.get(this.layerId)
+      const tiles = this.tiles
+      if (!tiles) return
+      const handle = tiles.get(this.layerId)
       if (!handle) return
       this.visible = !this.visible
       handle.setShow(this.visible)
@@ -235,20 +269,21 @@ export default {
     },
 
     remove() {
-      if (!this.layerId) return
-      this.tiles.remove(this.layerId)
+      const tiles = this.tiles
+      if (!tiles || !this.layerId) return
+      tiles.remove(this.layerId)
       this.push('warn', '已移除模型')
       this.layerId = ''
       this.stats = null
       this.issues = []
     },
 
-    formatHeight(value) {
+    formatHeight(value: number | null) {
       return typeof value === 'number' ? `${value.toFixed(0)} m` : '未知'
     },
 
-    applySse(value) {
-      const handle = this.tiles.get(this.layerId)
+    applySse(value: number) {
+      const handle = this.tiles?.get(this.layerId)
       if (!handle) return
       this.sse = value
       handle.setScreenSpaceError(value)
@@ -260,8 +295,10 @@ export default {
      * tint  —— 统一半透明，验证样式链路
      * category —— 按属性分类，属性名换成自己模型里的字段即可
      */
-    applyStyle(kind) {
-      const handle = this.tiles.get(this.layerId)
+    applyStyle(kind: string) {
+      const tiles = this.tiles
+      if (!tiles) return
+      const handle = tiles.get(this.layerId)
       if (!handle) return
       if (kind === 'none') {
         handle.setStyle(null)
@@ -276,7 +313,7 @@ export default {
         this.push('info', '已应用统一半透明样式')
         return
       }
-      const style = this.tiles.buildCategoryStyle(
+      const style = tiles.buildCategoryStyle(
         'type',
         [
           { value: 'wall', color: '#ef4444' },
@@ -290,7 +327,7 @@ export default {
     },
 
     pickCenter() {
-      const hit = this.tiles.pick()
+      const hit = this.tiles?.pick()
       if (!hit) {
         this.push('warn', '画布中心没有模型，先定位或移动视角')
         return
@@ -299,7 +336,9 @@ export default {
     },
 
     inspect() {
-      const report = this.tiles.inspect()
+      const tiles = this.tiles
+      if (!tiles) return
+      const report = tiles.inspect()
       this.issues = report.issues
       if (!report.items.length) {
         this.push('warn', '还没有加载任何瓦片集')
@@ -310,7 +349,7 @@ export default {
     },
 
     async copyReport() {
-      const text = this.tiles.toMarkdown()
+      const text = this.tiles?.toMarkdown() ?? ''
       try {
         await navigator.clipboard.writeText(text)
         this.push('info', '报告已复制到剪贴板')
@@ -319,11 +358,11 @@ export default {
       }
     },
 
-    push(level, text) {
+    push(level: string, text: string) {
       this.log = [{ level, text }, ...this.log].slice(0, 5)
     }
   }
-}
+})
 </script>
 
 <style scoped>

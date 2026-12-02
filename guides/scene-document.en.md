@@ -121,33 +121,82 @@ recomputation is an explicit action.
 
 ## Bringing your own modules in: adapters
 
-Annotations and layers are built in, but video fusion, earthwork and custom layers have no
-idea how to store themselves. Adapters are the hatch:
+Only four node kinds are built in: camera, layer, annotation, analysis. Video fusion, tileset
+style overrides and terrain editing each carry their own state and reach the document through
+an adapter — **capture turns their state into `custom` nodes, restore hands it back to the module**.
+
+`createKit()` already registers three for you:
+
+| `kind` | From | What it stores |
+| --- | --- | --- |
+| `terrain` | `createTerrainAdapter(kit.terrainEdit)` | Terrain edits — pits and raises (`exportData()`) |
+| `tiles` | `createTilesAdapter(kit.tiles)` | Style overrides and `heightOffset` per tileset; only the ones you changed |
+| `video` | `createVideoAdapter(kit.video)` | The full `VideoState` of every fused camera |
+
+Importing `TwinScene` standalone does not register them; do it yourself:
+
+```ts
+import * as Cesium from 'cesium'
+import { TwinScene } from 'cesium_dev_kit/twin-scene'
+import { Video, createVideoAdapter } from 'cesium_dev_kit/video'
+
+const viewer = new Cesium.Viewer('cesiumContainer')      // both modules share one viewer
+const { twinScene } = TwinScene({ cesiumGlobal: Cesium, viewer })
+const { video } = Video({ cesiumGlobal: Cesium, viewer })
+
+twinScene.registerAdapter(createVideoAdapter(video))     // same for terrain and tiles
+```
+
+For your own modules, write one — just keep the `kind` distinct from the three above:
 
 ```ts
 kit.twinScene.registerAdapter({
-  kind: 'video',                       // matches the node kind
-  capture: () => [
-    {
-      type: 'custom',
-      kind: 'video',
-      id: 'cam-01',
-      payload: { url: 'https://.../cam01.m3u8', lon: 104.09, lat: 30.65, fov: 60 }
-    }
-  ],
-  restore: (nodes) => {
-    nodes.forEach((node) => kit.video.addCamera(node.payload as any))
-  },
-  clear: () => kit.video.clearAll()
+  kind: 'sensor',
+  // capture: snapshot the state into nodes. A throw here only affects this adapter
+  capture: () => kit.sensor.list().map((item) => ({
+    type: 'custom',
+    kind: 'sensor',
+    id: item.id,
+    label: item.name,
+    payload: { lon: item.lon, lat: item.lat, height: item.height, threshold: item.threshold }
+  })),
+  // restore: receives TwinCustomNode[], payload is unknown — assert it to your own type
+  restore: (nodes) => nodes.forEach((node) => kit.sensor.add(node.payload as SensorPayload)),
+  // optional: apply / clear calls it first, wiping your content before rebuilding
+  clear: () => kit.sensor.clear()
 })
 ```
 
 `payload` is entirely yours; the core layer only stores and replays it verbatim. One adapter
 throwing does not affect other nodes — the error is reported through `reportError`.
 
-Terrain editing already ships an adapter: pits and raises made by `kit.terrainEdit` are saved
-as `custom` nodes with `kind: 'terrain'`. When you import `TwinScene` standalone, register it
-manually with `createTerrainAdapter(kit.terrainEdit)`.
+### What video fusion looks like in a document
+
+Attach a camera and it is in the document — no adapter code needed:
+
+```ts
+kit.video.attach({
+  id: 'cam-01',
+  url: 'static/data/file/cs.mp4',
+  pose: { lon: 104.09, lat: 30.65, height: 120, heading: 20, pitch: -28, roll: 0, fov: 60 }
+})
+
+// After capture the document carries one more custom node:
+// { type: 'custom', kind: 'video', id: 'cam-01',
+//   payload: { id, name, url, pose, project, mask, opacity, show, density, image } }
+```
+
+Restore goes through the same state snapshot:
+
+```ts
+const states = kit.video.captureState()   // only cameras with a url are listed
+kit.video.applyState(states)              // existing ones only get the new pose, no re-streaming; missing ones are attached
+```
+
+That is why "remove the video, then import the document" brings the picture back — which is
+exactly what the *Remove video* / *Restore* buttons (移除视频 / 一键还原) on the `/twinScene`
+example page demonstrate. Streamed cameras have no address and cannot be restored; pass
+`persist: false` at attach time to keep them out of the document.
 
 ## Store only what belongs there: layer filtering
 
@@ -223,7 +272,10 @@ The scene is already JSON, so an AI can read it, modify it and generate it. Two 
 2. **Write** — have the model emit a `nodes` array and call `apply`. Coordinates and types
    are constrained by the schema, so hallucinated fields are rejected by validation.
 
-The MCP-side `scene.get` / `scene.apply` will build on these two capabilities (P0-4).
+The MCP-side `scene_get` / `scene_apply` already build on these two capabilities: the first
+reads a document into a summary and flags hazards such as duplicate ids or unknown node types;
+the second takes a batch of structured edits (move camera, add annotations, tweak layers, drop
+nodes) and returns the edited document, ready to feed back into `importScene()`.
 
 ## Boundaries of v0
 
@@ -242,6 +294,8 @@ Stating the boundaries is more useful than overselling:
 
 ## Next steps
 
-- Once `kit.tiles` is wired in, layer nodes carry per-feature styling and overrides;
-- `kit.video` / `kit.earthwork` enter scene documents through adapters;
-- Templates: freeze common views and configurations into `preset`s for one-click switching.
+- **Layer rebuilding** (v0.2): dispatch `addImageryProvider` by provider type; today only layers
+  that already exist can be matched;
+- **Per-feature tiles styling**: the `tiles` adapter stores style overrides and `heightOffset`
+  only — selecting and highlighting individual features is not there yet;
+- **Templates**: freeze common views and configurations into `preset`s for one-click switching.

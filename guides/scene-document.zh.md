@@ -115,33 +115,80 @@ const { twinScene, viewer, dispose } = TwinScene({
 
 ## 把已有模块接进来：适配器
 
-标注和图层是内置的，但视频融合、土方、自定义图层不知道该怎么存。
-适配器就是那个口子：
+内置节点只有四类：相机、图层、标注、分析。视频融合、瓦片样式覆盖、地形编辑这些
+自带状态的模块，靠适配器进文档——**采集时把状态拍成 `custom` 节点，还原时再交回模块**。
+
+`createKit()` 已经替你注册好三个：
+
+| `kind` | 来自 | 存的内容 |
+| --- | --- | --- |
+| `terrain` | `createTerrainAdapter(kit.terrainEdit)` | 开挖 / 抬升的地形改动（`exportData()` 的结果） |
+| `tiles` | `createTilesAdapter(kit.tiles)` | 瓦片集的样式覆盖与 `heightOffset`，只存改过的那几个 |
+| `video` | `createVideoAdapter(kit.video)` | 每一路视频融合的完整 `VideoState` |
+
+单独引入 `TwinScene` 时不会自动挂，手动注册即可：
+
+```ts
+import * as Cesium from 'cesium'
+import { TwinScene } from 'cesium_dev_kit/twin-scene'
+import { Video, createVideoAdapter } from 'cesium_dev_kit/video'
+
+const viewer = new Cesium.Viewer('cesiumContainer')      // 两个模块共用一个 viewer
+const { twinScene } = TwinScene({ cesiumGlobal: Cesium, viewer })
+const { video } = Video({ cesiumGlobal: Cesium, viewer })
+
+twinScene.registerAdapter(createVideoAdapter(video))     // 地形、瓦片同理
+```
+
+自己的业务模块就手写一个，`kind` 别和上面三个撞：
 
 ```ts
 kit.twinScene.registerAdapter({
-  kind: 'video',                       // 对应节点里的 kind
-  capture: () => [
-    {
-      type: 'custom',
-      kind: 'video',
-      id: 'cam-01',
-      payload: { url: 'https://.../cam01.m3u8', lon: 104.09, lat: 30.65, fov: 60 }
-    }
-  ],
-  restore: (nodes) => {
-    nodes.forEach((node) => kit.video.addCamera(node.payload as any))
-  },
-  clear: () => kit.video.clearAll()
+  kind: 'sensor',
+  // 采集：拍成节点。这里抛错只影响本适配器，不会中断整次采集
+  capture: () => kit.sensor.list().map((item) => ({
+    type: 'custom',
+    kind: 'sensor',
+    id: item.id,
+    label: item.name,
+    payload: { lon: item.lon, lat: item.lat, height: item.height, threshold: item.threshold }
+  })),
+  // 还原：收到的是 TwinCustomNode[]，payload 是 unknown，需要自己断言成业务类型
+  restore: (nodes) => nodes.forEach((node) => kit.sensor.add(node.payload as SensorPayload)),
+  // 可选：apply / clear 会先调它，把你管的内容清掉再重建
+  clear: () => kit.sensor.clear()
 })
 ```
 
 `payload` 完全由你定义，核心层只负责原样存、原样还。
 一个适配器抛错不会影响其他节点，错误会走 `reportError` 上报。
 
-地形编辑已经内置了适配器：`kit.terrainEdit` 做的开挖、抬升，会作为
-`kind: 'terrain'` 的 `custom` 节点随场景一起保存。单独引入 `TwinScene` 时，
-可以用 `createTerrainAdapter(kit.terrainEdit)` 手动注册。
+### 视频融合在文档里长什么样
+
+挂上就有，不用手写适配器：
+
+```ts
+kit.video.attach({
+  id: 'cam-01',
+  url: 'static/data/file/cs.mp4',
+  pose: { lon: 104.09, lat: 30.65, height: 120, heading: 20, pitch: -28, roll: 0, fov: 60 }
+})
+
+// 采集后文档里多出一条 custom 节点：
+// { type: 'custom', kind: 'video', id: 'cam-01',
+//   payload: { id, name, url, pose, project, mask, opacity, show, density, image } }
+```
+
+还原走的是同一套状态快照：
+
+```ts
+const states = kit.video.captureState()   // 只有带 url 的相机在列表里
+kit.video.applyState(states)              // 已存在的只更新位姿，不重拉流；缺的补挂
+```
+
+所以「先移除视频、再导入文档」画面能接回来——示例页 `/twinScene` 的
+「移除视频 / 一键还原」两个按钮演示的就是这件事。流式视频没有地址、还原不了，
+挂载时给 `persist: false` 就不会进文档。
 
 ## 只存该存的：图层过滤
 
@@ -211,7 +258,9 @@ TWIN_SCENE_MIGRATIONS[1] = (doc) => ({ ...doc, version: 2, nodes: patch(doc.node
 2. **写**：让模型输出一份 `nodes` 数组，`apply` 即可落地。坐标、类型都由 schema 约束，
    模型编错字段会被校验拦住。
 
-MCP 侧的 `scene.get` / `scene.apply` 会建立在这两个能力上（P0-4）。
+MCP 侧的 `scene_get` / `scene_apply` 已经建立在这两个能力上：前者把文档读成摘要并挑出重复 id、
+未知类型这类隐患；后者接受一批结构化改动（移相机、加标注、改图层、删节点），返回改好的文档，
+可以直接喂回 `importScene()`。
 
 ## v0 的边界
 
@@ -228,6 +277,6 @@ MCP 侧的 `scene.get` / `scene.apply` 会建立在这两个能力上（P0-4）�
 
 ## 下一步
 
-- `kit.tiles` 接入后，图层节点会带单体化与样式覆盖信息；
-- `kit.video` / `kit.earthwork` 通过适配器进入场景文档；
-- 模板化：把常用视角与配置固化成 `preset`，一键切换。
+- **图层重建**（v0.2）：按 provider 类型分派 `addImageryProvider`，现在只能命中「已经存在」的图层；
+- **瓦片单体化**：`tiles` 适配器目前只存样式覆盖与 `heightOffset`，按构件选中、逐个高亮还没有；
+- **模板化**：把常用视角与配置固化成 `preset`，一键切换。

@@ -384,13 +384,23 @@ diff.changed[0].fields                     // ['label']
 五类节点：`camera`、`layer`（影像 / 数据源 / 3D Tiles）、`annotation`（点线面）、
 `analysis`（结果快照，只存不算）、`custom`（适配器贡献的内容）。
 
-已有模块通过适配器接入，`kit.terrainEdit` 的地形改动已内置：
+已有模块通过适配器接入。视频融合、瓦片样式、地形编辑三个适配器 `createKit()` 已经自动挂上，
+不用写代码就能进文档：
+
+```ts
+kit.video.attach({ id: 'cam-01', url: 'static/data/file/cs.mp4', pose: { lon: 104.09, lat: 30.65, height: 120, heading: 20, pitch: -28, fov: 60 } })
+kit.twinScene.capture()                    // 文档里多一条 { type: 'custom', kind: 'video', ... }
+```
+
+自己的业务模块再手写一个：
 
 ```ts
 kit.twinScene.registerAdapter({
-  kind: 'video',
-  capture: () => [{ type: 'custom', kind: 'video', id: 'cam-01', payload: { url: '...' } }],
-  restore: (nodes) => nodes.forEach((node) => kit.video.addCamera(node.payload as any))
+  kind: 'sensor',
+  capture: () => kit.sensor.list().map((item) => ({
+    type: 'custom', kind: 'sensor', id: item.id, payload: { lon: item.lon, lat: item.lat }
+  })),
+  restore: (nodes) => nodes.forEach((node) => kit.sensor.add(node.payload as SensorPayload))
 })
 ```
 

@@ -6,6 +6,21 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.7.1 - 2026-12-02
+
+### 修复（Fixed）
+
+- 修正场景文档指南与 README 里错误的适配器示例
+  
+  - 手册、README（中英）里的视频适配器示例原本调用 `kit.video.addCamera()` / `clearAll()`，
+    这两个方法并不存在；改为真实 API：`video.attach()`、`captureState()`、`applyState()`；
+  - 说明 `terrain` / `tiles` / `video` 三个适配器由 `createKit()` 自动注册，单独引入 `TwinScene`
+    时才需要 `createTerrainAdapter` / `createTilesAdapter` / `createVideoAdapter` 手动挂；
+  - 补充视频节点在文档里的真实形状（`type: 'custom'`, `kind: 'video'`，payload 为完整 `VideoState`）
+    以及「只存带 url 的相机、已存在的只更新位姿」这两条还原行为；
+  - 更正 MCP 工具名 `scene_get` / `scene_apply`（已实现，不再是待办），
+    「下一步」里 `kit.tiles` / `kit.video` 两条已完成项换成真实待办。
+
 ## 1.7.0 - 2026-12-02
 
 ### 新增 / 变更（Added / Changed）

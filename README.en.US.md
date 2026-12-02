@@ -402,13 +402,24 @@ Five node kinds: `camera`, `layer` (imagery / data source / 3D Tiles), `annotati
 (point / polyline / polygon), `analysis` (result snapshot, never recomputed) and `custom`
 (contributed by adapters).
 
-Existing modules plug in through adapters; `kit.terrainEdit` is wired in by default:
+Existing modules plug in through adapters. Three of them — video fusion, tileset styling and
+terrain editing — are already registered by `createKit()`, so they reach the document with no
+extra code:
+
+```ts
+kit.video.attach({ id: 'cam-01', url: 'static/data/file/cs.mp4', pose: { lon: 104.09, lat: 30.65, height: 120, heading: 20, pitch: -28, fov: 60 } })
+kit.twinScene.capture()                   // the document gains { type: 'custom', kind: 'video', ... }
+```
+
+For your own modules, write one:
 
 ```ts
 kit.twinScene.registerAdapter({
-  kind: 'video',
-  capture: () => [{ type: 'custom', kind: 'video', id: 'cam-01', payload: { url: '...' } }],
-  restore: (nodes) => nodes.forEach((node) => kit.video.addCamera(node.payload as any))
+  kind: 'sensor',
+  capture: () => kit.sensor.list().map((item) => ({
+    type: 'custom', kind: 'sensor', id: item.id, payload: { lon: item.lon, lat: item.lat }
+  })),
+  restore: (nodes) => nodes.forEach((node) => kit.sensor.add(node.payload as SensorPayload))
 })
 ```
 

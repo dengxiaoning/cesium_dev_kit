@@ -63,20 +63,28 @@
   </div>
 </template>
 
-<script>
+<script lang="ts">
 import * as Cesium from 'cesium'
+import { defineComponent, markRaw } from 'vue'
 import { createKit } from '@/utils/cesiumPluginsExtends/index'
+import type {
+  PerfBenchmarkResult,
+  PerfReport,
+  ResModulesType
+} from '@/utils/cesiumPluginsExtends/index'
 
 const CENTER = [104.09, 30.65]
 
-export default {
+export default defineComponent({
   data() {
     return {
-      report: null,
-      bench: null,
+      // kit 里是 Cesium Viewer 等不透明对象，markRaw 避免被 Vue 深度代理
+      cKit: null as ResModulesType | null,
+      timer: null as ReturnType<typeof setInterval> | null,
+      report: null as PerfReport | null,
+      bench: null as PerfBenchmarkResult | null,
       benching: false,
-      stressed: false,
-      timer: null
+      stressed: false
     }
   },
   mounted() {
@@ -93,7 +101,7 @@ export default {
   methods: {
     initMap() {
       Cesium.Ion.defaultAccessToken = import.meta.env.VITE_CESIUM_ION_TOKEN
-      this.cKit = createKit({
+      const kit = markRaw(createKit({
         cesiumGlobal: Cesium,
         containerId: 'cesiumContainer',
         viewerConfig: { infoBox: false, shouldAnimate: true },
@@ -111,34 +119,38 @@ export default {
             }
           }
         ]
-      })
+      }))
+      this.cKit = kit
 
-      this.cKit.viewer.camera.setView({
+      // viewer 也要 markRaw：它是 kit 上的成员，直接写进 data 会被 Vue 代理
+      const viewer = markRaw(kit.viewer)
+      viewer.camera.setView({
         destination: Cesium.Cartesian3.fromDegrees(CENTER[0], CENTER[1], 6000),
         orientation: { heading: 0, pitch: Cesium.Math.toRadians(-45), roll: 0 }
       })
 
-      this.cKit.perf.start()
-      this.cKit.perf.panel({ position: 'bottom-right' })
+      kit.perf.start()
+      kit.perf.panel({ position: 'bottom-right' })
       this.refresh()
       this.timer = setInterval(() => this.refresh(), 1000)
     },
     refresh() {
-      if (!this.cKit) return
-      this.report = this.cKit.perf.report()
+      this.report = this.cKit?.perf.report() ?? null
     },
     showPanel() {
-      this.cKit.perf.panel({ position: 'bottom-right' })
+      this.cKit?.perf.panel({ position: 'bottom-right' })
     },
     toggleStress() {
+      const viewer = this.cKit?.viewer
+      if (!viewer) return
       if (this.stressed) {
-        this.cKit.viewer.entities.removeAll()
+        viewer.entities.removeAll()
         this.stressed = false
       } else {
         for (let i = 0; i < 2200; i++) {
           const lng = CENTER[0] + (Math.random() - 0.5) * 0.12
           const lat = CENTER[1] + (Math.random() - 0.5) * 0.12
-          this.cKit.viewer.entities.add({
+          viewer.entities.add({
             position: Cesium.Cartesian3.fromDegrees(lng, lat, 20),
             point: {
               pixelSize: 5,
@@ -151,16 +163,18 @@ export default {
       this.refresh()
     },
     async runBenchmark() {
+      const perf = this.cKit?.perf
+      if (!perf) return
       this.benching = true
       try {
-        this.bench = await this.cKit.perf.benchmark({ warmupMs: 800, durationMs: 2500 })
+        this.bench = await perf.benchmark({ warmupMs: 800, durationMs: 2500 })
         this.refresh()
       } finally {
         this.benching = false
       }
     },
     async copyReport() {
-      const text = this.cKit.perf.toMarkdown()
+      const text = this.cKit?.perf.toMarkdown() ?? ''
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text)
         this.$message.success('报告已复制到剪贴板')
@@ -169,7 +183,7 @@ export default {
       }
     }
   }
-}
+})
 </script>
 
 <style scoped>
