@@ -25,15 +25,22 @@ API 索引来源（按优先级）：
 | `get_example` | 获取某个在线示例的源码 / 示例页 / 在线 Demo 链接 |
 | `get_quickstart` | 安装命令 + 最小可运行示例 |
 
+索引覆盖主仓库全部子路径模块，含地形编辑（`TerrainEdit`）、3D Tiles（`Tiles`）、视频融合（`Video`）、
+场景文档（`TwinScene`）与性能体检（`Perf`）；`search` 也能搜到对应的在线示例（`terrainEdit` / `tiles` / `video` / `twinScene`）。
+
 ### 读 / 改场景、诊断性能
 
 | 工具 | 输入 | 输出 |
 | --- | --- | --- |
 | `perf_report` | `kit.perf.report()` + `kit.perf.prescribe()` 的 JSON | 指标表、症状与原因归因、按性价比排序的处方，每条带改法代码 |
-| `scene_get` | `kit.twinScene.exportScene()` 的 JSON | 场景摘要：相机 / 图层 / 标注 / 分析结果 / 自定义节点 + 隐患清单 |
+| `scene_get` | `kit.twinScene.exportScene()` 的 JSON | 场景摘要：相机 / 图层 / 标注 / 分析结果 / 自定义节点（视频机位与投影参数、tiles 样式与抬高）+ 隐患清单 |
 | `scene_apply` | 场景文档 + 一批结构化改动 | 改好的完整文档、逐条执行记录与差异，可直接 `importScene()` |
 
 三个工具都接受 `path` 参数指向磁盘上的 JSON 文件，省掉复制粘贴。
+
+`kit.tiles` / `kit.video` 通过适配器写进场景文档时，落在 `custom` 节点里（`kind: 'tiles' | 'video'`）。
+`scene_get` 会把视频的位姿、密度、遮挡、不透明度，以及 tiles 的 SSE、显存上限、抬高、有无样式逐项读出来；
+这两个适配器由 `createKit()` 自动注册，单独用 `TwinScene` 时才需要手动挂。
 
 ## 它不做什么（重要）
 
@@ -66,6 +73,7 @@ kit.twinScene.importScene(sceneJson)
 - 「关掉 MSAA 大概能提多少？」→ 处方里的预期收益，附回滚方式
 - 「这个场景里有什么？哪些图层还原不了？」→ 图层表 + 无 url 的图层会被点名
 - 「把相机挪到 800 米高，再给这三个点画条巡检路线」→ `scene_apply` 直接产出可导入 JSON
+- 「2 号监控视频调到 0.6 不透明度，tiles 再抬高 3 米」→ `scene_get` 读出节点 id 与现值，`scene_apply` 用 `set-custom` 改
 
 ## `scene_apply` 支持的改动
 
@@ -75,6 +83,7 @@ kit.twinScene.importScene(sceneJson)
 | `add-annotation` | 加点 / 线 / 面，坐标自动 6 位小数 | `positions` |
 | `add-analysis` | 记录分析结果（只存参数与结果，**不重算**） | `analysis` |
 | `set-layer` | 改图层显隐、透明度、亮度、SSE、内存上限 | `id` |
+| `set-custom` | 改自定义节点的 payload（视频 `opacity` / `show`、tiles `heightOffset` / `style`），浅合并，对象字段整体替换 | `id` + `patch` |
 | `remove-node` | 删节点 | `id` |
 | `rename` | 改场景名 / 描述 | `name` 或 `description` |
 

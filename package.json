@@ -1,6 +1,6 @@
 {
   "name": "cesium_dev_kit",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "A Cesium development kit: plotting, measurement, analysis, custom materials/primitives, sensors, heatmap, effects and more.",
   "keywords": [
     "cesium",
@@ -381,7 +381,10 @@
     "build:demo:pages": "vite build --outDir docs/demo --emptyOutDir",
     "prepack": "npm run build:lib",
     "changeset": "changeset",
-    "release:version": "changeset version && node scripts/changelog-zh.mjs",
+    "release:version": "changeset version && node scripts/changelog-zh.mjs && node scripts/kit-range.mjs --write",
+    "kit:range": "node scripts/kit-range.mjs --write",
+    "kit:range:check": "node scripts/kit-range.mjs",
+    "kit:range:force": "node scripts/kit-range.mjs --write --force",
     "docs:check": "node scripts/check-docs-i18n.mjs",
     "docs:verify": "npm run docs:all && npm run docs:check"
   },

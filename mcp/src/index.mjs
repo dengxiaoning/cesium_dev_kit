@@ -163,7 +163,7 @@ function exampleMarkdown(index, name) {
   ].join('\n')
 }
 
-const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.2.0' })
+const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.3.0' })
 
 server.registerTool(
   'search',
@@ -194,9 +194,9 @@ server.registerTool(
   {
     title: '获取类文档',
     description:
-      '获取某个类的完整文档：方法签名、参数表、返回值和示例。类名如 Graphics、Analysis、TerrainEdit、Material。',
+      '获取某个类的完整文档：方法签名、参数表、返回值和示例。类名如 Graphics、Analysis、TerrainEdit、Tiles、Video、TwinScene、Perf。',
     inputSchema: {
-      name: z.string().describe('类名，如 Graphics / Analysis / TerrainEdit')
+      name: z.string().describe('类名，如 Graphics / Analysis / TerrainEdit / Tiles / Video / TwinScene / Perf')
     }
   },
   async ({ name }) => {
@@ -216,7 +216,7 @@ server.registerTool(
     title: '获取示例',
     description: '获取某个在线示例的入口（源码、示例页、在线 Demo 链接）。',
     inputSchema: {
-      name: z.string().describe('示例 name，如 radarScan / floatingCone / terrainEdit')
+      name: z.string().describe('示例 name，如 radarScan / floatingCone / terrainEdit / tiles / video / twinScene')
     }
   },
   async ({ name }) => {
@@ -313,7 +313,7 @@ server.registerTool(
   {
     title: '读取场景文档',
     description:
-      '解析 kit.twinScene.exportScene() 导出的场景 JSON，回答「这个场景里有什么」：相机、图层、标注、分析结果、自定义节点，并指出重复 id、未知节点类型、点数不足等隐患。适合让 AI 先看懂现场再动手。',
+      '解析 kit.twinScene.exportScene() 导出的场景 JSON，回答「这个场景里有什么」：相机、图层、标注、分析结果、自定义节点（视频融合的机位与投影参数、3D Tiles 的样式与抬高），并指出重复 id、未知节点类型、点数不足、视频缺 url 等隐患。适合让 AI 先看懂现场再动手。',
     inputSchema: {
       doc: jsonArg.describe('场景文档（kit.twinScene.exportScene() 的输出）'),
       path: z.string().optional().describe('也可以给一个 JSON 文件路径，代替 doc')
@@ -377,6 +377,14 @@ const editSchema = z.discriminatedUnion('op', [
     name: z.string().optional(),
     url: z.string().optional()
   }),
+  z.object({
+    op: z.literal('set-custom'),
+    id: z.string(),
+    patch: z
+      .record(z.any())
+      .describe('浅合并进 payload 的字段，如视频的 opacity / show、tiles 的 heightOffset / style'),
+    replace: z.boolean().optional().describe('true 时用 patch 整体替换 payload，默认合并')
+  }),
   z.object({ op: z.literal('remove-node'), id: z.string() }),
   z.object({
     op: z.literal('rename'),
@@ -390,7 +398,7 @@ server.registerTool(
   {
     title: '编辑场景文档',
     description:
-      '对场景文档做一批结构化改动（移相机 / 加标注 / 记录分析结果 / 改图层表现 / 删节点 / 改名），返回改好的完整文档与差异清单，可直接喂给 kit.twinScene.importScene()。单条改动失败不会中断整批，会列在「跳过」里说明原因。只改文档，不碰正在运行的页面。',
+      '对场景文档做一批结构化改动（移相机 / 加标注 / 记录分析结果 / 改图层表现 / 调自定义节点 / 删节点 / 改名），返回改好的完整文档与差异清单，可直接喂给 kit.twinScene.importScene()。单条改动失败不会中断整批，会列在「跳过」里说明原因。只改文档，不碰正在运行的页面。',
     inputSchema: {
       base: jsonArg.describe('基础场景文档；不给就传空数组文档也可（会补 kind / version）'),
       path: z.string().optional().describe('也可以给一个 JSON 文件路径，代替 base'),

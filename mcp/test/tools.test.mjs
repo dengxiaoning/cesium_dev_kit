@@ -281,6 +281,79 @@ test('scene_apply：新增分析结果带结果与单位', () => {
   assert.match(node.id, /^analysis-\d+$/)
 })
 
+test('scene_get：视频与 tiles 自定义节点读出关键参数', () => {
+  const doc = makeScene()
+  doc.nodes.push({
+    type: 'custom',
+    id: 'video-1',
+    kind: 'video',
+    payload: {
+      id: 'video-1',
+      name: '东门监控',
+      url: 'https://v/1.mp4',
+      opacity: 0.8,
+      show: true,
+      density: 'high',
+      mask: 'depth',
+      project: 'terrain',
+      pose: { lon: 104.09, lat: 30.65, height: 12, heading: 45, pitch: -20, roll: 0, fov: 60 },
+      image: { width: 1920, height: 1080 }
+    }
+  })
+  doc.nodes.push({
+    type: 'custom',
+    id: 'tiles-1',
+    kind: 'tiles',
+    payload: {
+      id: 'tiles-1',
+      name: '园区模型',
+      show: true,
+      maximumScreenSpaceError: 16,
+      maximumMemoryUsage: 512,
+      heightOffset: 3,
+      style: { color: '#fff' }
+    }
+  })
+  const text = sceneMarkdown(doc)
+  assert.match(text, /东门监控.*高 12m.*朝向 45°.*视场 60°/)
+  assert.match(text, /1920×1080/)
+  assert.match(text, /SSE 16/)
+  assert.match(text, /抬高 3m/)
+  assert.match(text, /有样式/)
+  assert.match(text, /视频节点只记 `url` 源的机位/)
+})
+
+test('scene_apply：set-custom 浅合并视频参数，保留其余字段', () => {
+  const { doc, log, skipped } = applySceneEdits(makeScene(), [
+    { op: 'set-custom', id: 'cam-01', patch: { opacity: 0.6, show: false } }
+  ])
+  assert.equal(skipped.length, 0)
+  const node = doc.nodes.find((item) => item.id === 'cam-01')
+  assert.equal(node.payload.opacity, 0.6)
+  assert.equal(node.payload.show, false)
+  assert.equal(node.payload.url, 'https://v/1.m3u8', '未给出的字段应保留')
+  assert.match(log[0].note, /opacity/)
+})
+
+test('scene_apply：set-custom 拒绝改 id / kind 与空 patch', () => {
+  const { skipped } = applySceneEdits(makeScene(), [
+    { op: 'set-custom', id: 'cam-01', patch: { kind: 'other' } },
+    { op: 'set-custom', id: 'cam-01', patch: {} },
+    { op: 'set-custom', id: '不存在', patch: { show: false } }
+  ])
+  assert.equal(skipped.length, 3)
+  assert.match(skipped[0].reason, /不能改 kind/)
+  assert.match(skipped[1].reason, /patch 为空/)
+  assert.match(skipped[2].reason, /找不到自定义节点/)
+})
+
+test('validateScene：视频节点没有 url 时提醒不会重建', () => {
+  const doc = makeScene()
+  doc.nodes[3].payload = { fov: 60 }
+  const issues = validateScene(doc).issues.join('\n')
+  assert.match(issues, /没有 url，导入后不会重建/)
+})
+
 test('scene_apply：edits 为空时报错', () => {
   assert.throws(() => applySceneEdits(makeScene(), []), /edits 不能为空/)
 })

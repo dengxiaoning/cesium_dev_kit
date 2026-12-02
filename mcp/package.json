@@ -1,6 +1,6 @@
 {
   "name": "cesium-dev-kit-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "MCP server that lets AI assistants (Claude, Cursor, Copilot…) look up the cesium_dev_kit API, read and edit twin-scene documents, and diagnose performance reports.",
   "type": "module",
   "bin": {

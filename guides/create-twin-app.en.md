@@ -136,8 +136,8 @@ automatically, which is handy for screenshots.
 - **No real model is bundled.** For a model example see the `kit.tiles` guide, which shows a
   local buildings tileset.
 - **The library version in the template is pinned.** It lives in `DEFAULT_KIT_RANGE` in
-  `packages/create-twin-app/lib/cli.mjs` and must be bumped after each release; you can also
-  override it with `--kit` pointing at a `file:` or git URL.
+  `packages/create-twin-app/lib/cli.mjs`, synced by `npm run kit:range` on each release; you
+  can also override it with `--kit` pointing at a `file:` or git URL.
 - **The basemap has a coordinate offset.** GCJ-02 vs WGS84, see above.
 
 ---

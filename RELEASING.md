@@ -164,10 +164,38 @@ npm deprecate "cesium_dev_kit@<1.1.0" ""
 当时只 `npm publish` 了根包。现在 CI 里多了一步，位置在根包之后 —— 主包先到位，用户
 `npm install` 时才不会解析到旧版本。
 
-这一步还守着一道**版本锚点**：模板锁的库版本写在
-`packages/create-twin-app/lib/cli.mjs` 的 `DEFAULT_KIT_RANGE`，库升了版本却忘了改，
-用户装出来的还是老库。CI 会剥掉 `^` / `~` / `>=` 后比对起始版本，不一致直接失败。
-所以**每次改根 `package.json` 版本，顺手把这一行改掉**。
+这一步守着一道**版本锚点**：模板锁的库版本写在
+`packages/create-twin-app/lib/cli.mjs` 的 `DEFAULT_KIT_RANGE`。
+
+先说结论：**发库的版本不需要跟着发脚手架。** `^1.6.0` 的含义是 `>=1.6.0 <2.0.0`，
+库发 1.7.1 时它照样把用户解析到最新，声明是合法的；CI 只要求「库版本落在该范围内」。
+发布步骤本身也会判断版本号：`create-twin-app@<version>` 已在 npm 上就跳过，
+所以版本号没升就是什么都不发，这是常态，不是故障。
+
+只有这两种情况要动脚手架：
+
+| 情况 | 要做的事 |
+| --- | --- |
+| 改了模板 / 脚手架代码 | 升 `packages/create-twin-app/package.json` 的 `version`，下次 tag 自动发 |
+| 库跨了大版本（锚点不再覆盖，如 `^1.6.0` 遇上 `2.0.0`） | `npm run kit:range` + 升脚手架版本，两个都要 |
+
+命令：
+
+```bash
+npm run kit:range          # 必要时才抬锚点（不覆盖当前库版本才写，正常发版零 diff）
+npm run kit:range:force    # 强制抬到 ^<根包版本>
+npm run kit:range:check    # 只校验，CI 用这个
+```
+
+`release:version` 里顺带跑的就是 `kit-range`（必要时模式），所以日常发版不会产生脚手架 diff。
+
+这条校验放在**任何 publish 之前**（`release.yml` 的 `Check scaffold kit range`）。早先是写在
+脚手架的发布步骤里，而那时根包已经发布成功了，一失败就是「库发出去了、脚手架没发」，
+只能再开一个版本号重发 —— v1.7.0 和 v1.7.1 都这么废掉的。现在失败时 npm 上什么都没发生，
+改完重新打 tag 即可。
+
+还有一点容易漏：锚点改了但脚手架 `version` 没升，tag 时这一步会走「已发布，跳过」，
+新锚点根本没出去。**锚点变了就必须同时升脚手架版本号。**
 
 需要单独发脚手架（比如 CI 没跑、或改完脚手架想立刻发）：
 

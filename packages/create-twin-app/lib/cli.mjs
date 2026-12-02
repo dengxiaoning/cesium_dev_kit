@@ -21,10 +21,12 @@ const require = createRequire(import.meta.url)
 /**
  * 模板里写死的最小 kit 版本。
  *
- * 脚手架和库分开发版，这里没法自动同步，所以每次 kit 发次要版本时顺手改这一行；
+ * 脚手架和库分开发版，这一行由根目录的 `npm run kit:range` 同步（`release:version`
+ * 会顺手带上），不要再手改数字。CI 只校验「库版本是否落在该范围内」，
+ * 所以 `^1.6.0` 遇上 1.7.1 是合法的，不会拦发布。
  * 用户也可以 --kit 覆盖（比如指向本地 tarball 或 git 地址）。
  */
-export const DEFAULT_KIT_RANGE = '^1.6.0'
+export const DEFAULT_KIT_RANGE = '^1.7.1'
 
 /** npm 包版本，--version 用 */
 export function readOwnVersion() {

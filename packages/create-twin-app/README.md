@@ -73,4 +73,4 @@ cd /tmp/demo && npm install && npm run build && npm run dev
   做量算 / 定位 / 模型套合要换成自己的 WGS84 影像服务。
 - 场景文档 v0 只还原「已有图层的表现」，不重建图层。所以模板里坚持「先建图层，再 apply」。
 - 模板里的 `cesium_dev_kit` 版本范围写在 `lib/cli.mjs` 的 `DEFAULT_KIT_RANGE`，
-  库发版后要手动同步这一行。
+  由仓库根目录的 `npm run kit:range` 在发版时同步，不必手改。

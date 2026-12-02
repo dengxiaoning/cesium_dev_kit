@@ -65,6 +65,55 @@ function inspect(doc) {
   return { warnings, unknownTypes, duplicates }
 }
 
+/** 视频位姿的一句话：高度 / 朝向 / 视场，缺哪个就略过哪个 */
+function poseBrief(pose) {
+  if (!pose || typeof pose !== 'object') return '无位姿'
+  const parts = []
+  if (isFiniteNumber(pose.height)) parts.push(`高 ${Math.round(pose.height)}m`)
+  if (isFiniteNumber(pose.heading)) parts.push(`朝向 ${Math.round(pose.heading)}°`)
+  if (isFiniteNumber(pose.pitch)) parts.push(`${pose.pitch < 0 ? '俯角' : '仰角'} ${Math.round(Math.abs(pose.pitch))}°`)
+  if (isFiniteNumber(pose.fov)) parts.push(`视场 ${Math.round(pose.fov)}°`)
+  return parts.join(' · ') || '无位姿'
+}
+
+/**
+ * 自定义节点的可读摘要。
+ * `video` / `tiles` 是内置适配器的两种 payload，形状固定，值得逐字段读出来；
+ * 其它适配器由业务自己注册，只能退回「有哪些键」这种保守描述。
+ */
+function customSummary(node) {
+  const payload = node.payload
+  if (Array.isArray(payload)) return `数组（${payload.length} 项）`
+  if (!payload || typeof payload !== 'object') {
+    return payload === undefined ? '⚠️ 没有 payload' : String(payload)
+  }
+  const bits = []
+  if (node.kind === 'video') {
+    if (payload.name) bits.push(payload.name)
+    if (payload.density) bits.push(`密度 ${payload.density}`)
+    if (payload.mask) bits.push(payload.mask === 'depth' ? '遮挡开' : '恒置顶')
+    if (isFiniteNumber(payload.opacity)) bits.push(`不透明度 ${payload.opacity}`)
+    if (payload.show === false) bits.push('隐藏')
+    bits.push(poseBrief(payload.pose))
+    if (payload.image?.width) bits.push(`${payload.image.width}×${payload.image.height}`)
+    if (!payload.url) bits.push('⚠️ 无 url，导入后不会重建')
+    return bits.join(' · ')
+  }
+  if (node.kind === 'tiles') {
+    if (payload.name) bits.push(payload.name)
+    if (isFiniteNumber(payload.maximumScreenSpaceError)) bits.push(`SSE ${payload.maximumScreenSpaceError}`)
+    if (isFiniteNumber(payload.maximumMemoryUsage)) bits.push(`显存上限 ${payload.maximumMemoryUsage}MB`)
+    if (isFiniteNumber(payload.heightOffset) && payload.heightOffset !== 0) {
+      bits.push(`抬高 ${payload.heightOffset}m`)
+    }
+    bits.push(payload.style ? '有样式' : '无样式')
+    if (payload.show === false) bits.push('隐藏')
+    return bits.join(' · ')
+  }
+  const keys = Object.keys(payload)
+  return `{ ${keys.slice(0, 6).join(', ')}${keys.length > 6 ? ', …' : ''} }`
+}
+
 /** 一句话概括，给「先看一眼」用 */
 export function describeScene(doc) {
   const nodes = Array.isArray(doc?.nodes) ? doc.nodes : []
@@ -177,18 +226,20 @@ export function sceneMarkdown(input) {
   }
 
   if (customs.length) {
-    lines.push(`## 自定义节点（${customs.length}）`, '', '| id | kind | payload 摘要 |', '| --- | --- | --- |')
+    lines.push(`## 自定义节点（${customs.length}）`, '', '| id | kind | 内容 |', '| --- | --- | --- |')
     for (const node of customs) {
-      const payload = node.payload
-      const summary =
-        payload && typeof payload === 'object'
-          ? Array.isArray(payload)
-            ? `数组（${payload.length} 项）`
-            : `{ ${Object.keys(payload).slice(0, 6).join(', ')} }`
-          : String(payload)
-      lines.push(`| \`${node.id}\` | ${node.kind || '-'} | ${summary} |`)
+      lines.push(`| \`${node.id}\` | ${node.kind || '-'} | ${customSummary(node)} |`)
     }
     lines.push('')
+    if (customs.some((node) => node.kind === 'video')) {
+      lines.push(
+        '> 视频节点只记 `url` 源的机位与投影参数；`stream` / `element` 源不进文档，导入后需业务侧重新接流。',
+        ''
+      )
+    }
+    if (customs.some((node) => node.kind === 'tiles')) {
+      lines.push('> `tiles` 节点存的是样式与抬高量，套在**已存在**的 tileset 上；v0 不按 url 新建 tileset。', '')
+    }
   }
 
   if (!doc.nodes.length) {
@@ -312,6 +363,27 @@ function applyEdit(doc, edit) {
       }
       if (!changed.length) throw new Error('set-layer 没有给出任何要改的字段')
       return `图层 \`${layer.id}\` 改了 ${changed.join(' / ')}`
+    }
+
+    case 'set-custom': {
+      if (!edit.id) throw new Error('set-custom 需要 id')
+      const node = doc.nodes.find((item) => item.type === 'custom' && item.id === edit.id)
+      if (!node) throw new Error(`找不到自定义节点 \`${edit.id}\``)
+      if (!edit.patch || typeof edit.patch !== 'object' || Array.isArray(edit.patch)) {
+        throw new Error('set-custom 需要 patch 对象（浅合并进 payload）')
+      }
+      const keys = Object.keys(edit.patch)
+      if (!keys.length) throw new Error('patch 为空，没有要改的字段')
+      const forbidden = ['id', 'type', 'kind'].filter((key) => key in edit.patch)
+      if (forbidden.length) throw new Error(`patch 不能改 ${forbidden.join(' / ')}`)
+      const before = JSON.stringify(node.payload ?? null)
+      const base =
+        edit.replace || !node.payload || typeof node.payload !== 'object' || Array.isArray(node.payload)
+          ? {}
+          : node.payload
+      node.payload = { ...base, ...edit.patch }
+      if (JSON.stringify(node.payload) === before) return 'payload 未变化'
+      return `自定义节点 \`${node.id}\` 更新 ${keys.join(' / ')}`
     }
 
     case 'remove-node': {
@@ -445,6 +517,14 @@ export function validateScene(input) {
       const need = node.geometry === 'polygon' ? 3 : node.geometry === 'polyline' ? 2 : 1
       if (!Array.isArray(node.positions) || node.positions.length < need) {
         issues.push(`标注 ${node.id} 的 ${node.geometry} 需要 ≥${need} 个点`)
+      }
+    }
+    if (node?.type === 'custom') {
+      const payload = node.payload
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        issues.push(`自定义节点 ${node.id} 缺少 payload，导入时会被跳过`)
+      } else if (node.kind === 'video' && !payload.url) {
+        issues.push(`视频节点 ${node.id} 没有 url，导入后不会重建（stream / element 源需业务侧重接）`)
       }
     }
   }

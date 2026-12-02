@@ -274,8 +274,8 @@ The scene is already JSON, so an AI can read it, modify it and generate it. Two 
 
 The MCP-side `scene_get` / `scene_apply` already build on these two capabilities: the first
 reads a document into a summary and flags hazards such as duplicate ids or unknown node types;
-the second takes a batch of structured edits (move camera, add annotations, tweak layers, drop
-nodes) and returns the edited document, ready to feed back into `importScene()`.
+the second takes a batch of structured edits (move camera, add annotations, tweak layers, adjust
+custom nodes such as video / tiles, drop nodes) and returns the edited document, ready to feed back into `importScene()`.
 
 ## Boundaries of v0
 

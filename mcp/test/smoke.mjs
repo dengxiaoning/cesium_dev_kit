@@ -107,6 +107,16 @@ try {
   assert.ok(quick.text.includes('快速开始'), 'get_quickstart 没返回内容')
   console.log('✔ get_quickstart：', quick.text.split('\n')[0])
 
+  // 索引快照过期时最容易悄无声息：新模块查不到，但工具照常返回「找不到类」。
+  // 这里挑 1.6 / 1.7 新增的 Tiles、Video 做守门。
+  for (const name of ['Tiles', 'Video', 'TwinScene']) {
+    const doc = await callTool('get_class_doc', { name })
+    assert.ok(!doc.text.includes('找不到类'), `API 索引缺 ${name} 类，快照可能过期`)
+  }
+  const videoSearch = await callTool('search', { query: '视频融合' })
+  assert.ok(videoSearch.text.includes('Video'), 'search 搜不到视频融合，索引可能过期')
+  console.log('✔ 索引新鲜度：Tiles / Video / TwinScene 可查')
+
   // 3. perf_report
   const perf = await callTool('perf_report', {
     report: {

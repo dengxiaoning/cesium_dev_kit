@@ -46,6 +46,14 @@ jobs:
             exit 1
           fi
 
+      # 脚手架的版本锚点也在这里守。必须放在任何 publish 之前：
+      # 之前这条检查写在 create-twin-app 的发布步骤里，而根包已经 publish 成功了，
+      # 一旦失败就是「库发出去了、脚手架没发」，只能再开一个版本号重发（v1.7.0 / v1.7.1 都踩过）。
+      # 现在提前到发布前失败，npm 上什么都没发生，改完重打 tag 即可。
+      # 判断口径也放宽了：只要求库版本落在 DEFAULT_KIT_RANGE 内，^1.6.0 遇上 1.7.1 不再误判。
+      - name: Check scaffold kit range
+        run: npm run kit:range:check
+
       - name: Unit tests
         run: npm test
 
@@ -89,29 +97,21 @@ jobs:
       # 顺序放在根包之后：模板里锁的是 cesium_dev_kit 的版本范围，主包先到位，
       # 用户 `npm install` 时才不会解析到旧版本。
       #
-      # 顺带守住版本锚点：DEFAULT_KIT_RANGE 是模板写死的一行，库升了版本却忘了改，
-      # 用户装出来的还是老库。用 satisfies 判断抓不住（^1.6.0 也满足 1.7.0），
-      # 所以剥掉 ^ / ~ / >= 前缀后比对起始版本。
+      # 版本锚点（DEFAULT_KIT_RANGE 是否覆盖本版库）已经在发布前的 "Check scaffold kit range"
+      # 里校验过了，这里不再硬失败 —— 发布链路一旦开始，任何一处失败都会留下半成品。
       #
-      # 这里不引 semver（它只是被别的包提上来的，不是直接依赖），也不用参数展开剥 ~：
-      # 那个 ~ 会先做波浪号展开导致匹配失败，踩过一次。
+      # 这一步的判断很简单：这个版本号在 npm 上存在就跳过。所以**发库不要求发脚手架** ——
+      # 模板锁的 ^1.x 本来就覆盖后续的 1.y，锚点不必每次跟着抬（`npm run kit:range`
+      # 也是「必要时才改」，正常发版零 diff）。只有真改了模板/脚手架、或者库跨大版本时，
+      # 才会升 packages/create-twin-app 的 version，那一次才会真的发出去。
       - name: Publish create-twin-app to npm
         run: |
           cd packages/create-twin-app
-          kit=$(node -p "require('../../package.json').version")
-          range=$(node --input-type=module -e "import { DEFAULT_KIT_RANGE } from './lib/cli.mjs'; console.log(DEFAULT_KIT_RANGE)")
-          echo "库版本 $kit / 模板锁定 $range"
-
-          # " >=1.6.0 <2.0.0" -> "1.6.0"：先剥前缀，再取第一个 token
-          anchor=$(printf '%s' "$range" | sed -E 's/^(\^|~|>=|=)//' | awk '{print $1}')
-          if [ "$anchor" != "$kit" ]; then
-            echo "::error::DEFAULT_KIT_RANGE ($range) 的起始版本是 $anchor，与库版本 $kit 不一致，先改 packages/create-twin-app/lib/cli.mjs 再发版"
-            exit 1
-          fi
-
           version=$(node -p "require('./package.json').version")
+          range=$(node --input-type=module -e "import { DEFAULT_KIT_RANGE } from './lib/cli.mjs'; console.log(DEFAULT_KIT_RANGE)")
+          echo "脚手架 $version / 模板锁定 $range"
           if npm view "create-twin-app@$version" version >/dev/null 2>&1; then
-            echo "create-twin-app@$version 已发布，跳过"
+            echo "create-twin-app@$version 已发布，跳过（改了模板要升 version 才会真正发出去）"
           else
             npm publish --provenance --access public
           fi

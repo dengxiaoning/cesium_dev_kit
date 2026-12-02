@@ -124,7 +124,7 @@ vite.config.ts           Cesium 静态资源接入
 - **场景文档不重建图层。** 上面说的「先建图层再 apply」。
 - **不预置真实模型。** 想要模型示例，走 `kit.tiles` 指南，里面有本地 buildings 瓦片集的做法。
 - **模板里的库版本是写死的。** `packages/create-twin-app/lib/cli.mjs` 的 `DEFAULT_KIT_RANGE`，
-  库发版后要同步；也可以用 `--kit` 覆盖成 `file:` / git 地址。
+  发版时由 `npm run kit:range` 同步；也可以用 `--kit` 覆盖成 `file:` / git 地址。
 - **底图有坐标偏移。** GCJ-02 与 WGS84，见上文。
 
 ---
