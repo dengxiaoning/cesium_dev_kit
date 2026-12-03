@@ -265,6 +265,10 @@ Draw.prototype = {
       // straightLine 分支会先回调一次（供通视分析直接使用 Cartesian3），
       // terminateShape 里不应再回调第二次
       callbackFired = false,
+      // 最后一次鼠标左键落下的顶点。鼠标移动时 activeShapePoints 的末位会被
+      // 悬停点替换（用来画橡皮筋），右键结束时必须换回来，否则右键那一刻的
+      // 光标位置会顶掉用户真正点下的最后一个顶点。
+      lastCommittedPoint: any | undefined,
       polygonObj = new Cesium.PolygonHierarchy(),
       _handlers = new Cesium.ScreenSpaceEventHandler(this._viewer.scene.canvas);
     // 获取全局handler
@@ -383,6 +387,7 @@ Draw.prototype = {
         // 这个很关键，否决多边形转换wgs84 高程会丢失
         polygonObj.positions.push(cartesian.clone());
         activeShapePoints.push(cartesianClone);
+        lastCommittedPoint = cartesianClone.clone();
         if (options!.measure) {
           _addInfoPoint(cartesianClone);
         }
@@ -423,6 +428,15 @@ Draw.prototype = {
 
     // right click
     _handlers.setInputAction(function (movement: any) {
+      // 把被悬停点顶掉的最后一个真实顶点换回来，再结束绘制
+      if (drawingMode === "polygon" && lastCommittedPoint) {
+        if (activeShapePoints.length > 0) {
+          activeShapePoints[activeShapePoints.length - 1] = lastCommittedPoint.clone();
+        }
+        if (polygonObj.positions.length > 0) {
+          polygonObj.positions[polygonObj.positions.length - 1] = lastCommittedPoint.clone();
+        }
+      }
       // 去除重复的cartesian3，因为在mouse 悬停后会获取到重复坐标
       activeShapePoints = $this._excludeDuplicatesCartesian(activeShapePoints);
       terminateShape();

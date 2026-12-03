@@ -1,0 +1,358 @@
+/* 深色浮层面板
+-------------------------------
+与 /terrain/terrainEdit 的编辑面板同一套视觉：
+半透明深蓝底 + 青色描边 + 浅青文字，压在卫星影像上不刺眼。
+
+用法：给容器（通常是 el-card）加 class="dark-panel"，
+内部的 Element Plus 组件会自动切成深色，不需要逐个改模板。
+el-select 的下拉浮层会被 teleport 到 body，需要额外加
+popper-class="dark-popper" 才会跟着变深。 */
+
+.dark-panel {
+  /* 面板本体 */
+  --dp-border: rgba(110, 226, 255, 0.35);
+  --dp-border-soft: rgba(110, 226, 255, 0.18);
+  --dp-bg-a: rgba(9, 24, 36, 0.94);
+  --dp-bg-b: rgba(6, 14, 24, 0.94);
+  /* 文字层级 */
+  --dp-text: #cfe9f5;
+  --dp-text-strong: #eaf8ff;
+  --dp-text-muted: #9cc2d2;
+  --dp-text-faint: #6f93a4;
+  --dp-accent: #8fe9ff;
+  --dp-accent-strong: #57e0ff;
+  /* 控件底色 */
+  --dp-fill: rgba(21, 48, 66, 0.7);
+  --dp-fill-hover: rgba(30, 72, 96, 0.85);
+  --dp-well: rgba(8, 24, 36, 0.75);
+  /* 语义色 */
+  --dp-cut: #ff8f6b;
+  --dp-positive: #7ddfa6;
+  --dp-warn: #ffb074;
+
+  /* 让内部的 el-input / el-textarea / el-select 直接吃到深色变量 */
+  --el-input-bg-color: var(--dp-well);
+  --el-input-text-color: var(--dp-text-strong);
+  --el-input-border-color: rgba(110, 226, 255, 0.22);
+  --el-input-hover-border-color: rgba(110, 226, 255, 0.5);
+  --el-input-focus-border-color: rgba(87, 224, 255, 0.75);
+  --el-input-placeholder-color: #5d7f90;
+
+  color: var(--dp-text);
+  font-size: 12px;
+  backdrop-filter: blur(6px);
+}
+
+/* el-card 作为面板载体时，抹掉浅色卡片自身的底、边、阴影 */
+.el-card.dark-panel,
+.el-card.dark-panel.is-always-shadow {
+  border: 1px solid var(--dp-border);
+  border-radius: 10px;
+  background: linear-gradient(160deg, var(--dp-bg-a), var(--dp-bg-b));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45),
+    inset 0 0 24px rgba(64, 196, 255, 0.06);
+  color: var(--dp-text);
+}
+.el-card.dark-panel .el-card__header {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--dp-border-soft);
+  color: var(--dp-text-strong);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+}
+.el-card.dark-panel .el-card__body {
+  padding: 12px 14px;
+}
+
+/* 细滚动条：深色底上默认的浅色滚动条太跳 */
+.dark-panel::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.dark-panel::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: rgba(110, 226, 255, 0.22);
+}
+.dark-panel::-webkit-scrollbar-thumb:hover {
+  background: rgba(110, 226, 255, 0.4);
+}
+.dark-panel::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ---------------- 按钮 ----------------
+   项目里的 element.scss 对按钮是按「直接属性」覆盖的（color/background/border-color），
+   只改 --el-* 变量压不住，所以这里同样写直接属性，并把选择器加深一层。 */
+.dark-panel .el-button {
+  --el-button-outline-color: rgba(87, 224, 255, 0.5);
+  color: var(--dp-text);
+  background: var(--dp-fill);
+  border-color: rgba(110, 226, 255, 0.28);
+  transition: all 0.15s;
+}
+.dark-panel .el-button:hover:not(.is-disabled),
+.dark-panel .el-button:focus:not(.is-disabled) {
+  color: #fff;
+  background: var(--dp-fill-hover);
+  border-color: rgba(110, 226, 255, 0.7);
+}
+.dark-panel .el-button.is-disabled,
+.dark-panel .el-button.is-disabled:hover {
+  color: rgba(207, 233, 245, 0.4);
+  background: rgba(21, 48, 66, 0.4);
+  border-color: rgba(110, 226, 255, 0.12);
+}
+/* 主按钮：青色渐变，对应 terrainEdit 的 .btn.primary */
+.dark-panel .el-button.el-button--primary {
+  color: #eafaff;
+  background: linear-gradient(
+    180deg,
+    rgba(32, 122, 158, 0.9),
+    rgba(20, 78, 104, 0.9)
+  );
+  border-color: rgba(87, 224, 255, 0.6);
+}
+.dark-panel .el-button.el-button--primary:hover:not(.is-disabled),
+.dark-panel .el-button.el-button--primary:focus:not(.is-disabled) {
+  color: #fff;
+  background: linear-gradient(
+    180deg,
+    rgba(38, 142, 182, 0.95),
+    rgba(24, 92, 122, 0.95)
+  );
+  border-color: rgba(87, 224, 255, 0.9);
+}
+.dark-panel .el-button.el-button--success {
+  color: #b8f2d0;
+  background: rgba(34, 104, 76, 0.55);
+  border-color: rgba(125, 223, 166, 0.45);
+}
+.dark-panel .el-button.el-button--success:hover:not(.is-disabled),
+.dark-panel .el-button.el-button--success:focus:not(.is-disabled) {
+  color: #eafff4;
+  background: rgba(44, 130, 96, 0.75);
+  border-color: rgba(125, 223, 166, 0.8);
+}
+.dark-panel .el-button.el-button--warning {
+  color: #ffd7b0;
+  background: rgba(120, 80, 30, 0.45);
+  border-color: rgba(255, 176, 116, 0.5);
+}
+.dark-panel .el-button.el-button--warning:hover:not(.is-disabled),
+.dark-panel .el-button.el-button--warning:focus:not(.is-disabled) {
+  color: #fff3e6;
+  background: rgba(150, 100, 40, 0.65);
+  border-color: rgba(255, 176, 116, 0.85);
+}
+.dark-panel .el-button.el-button--danger {
+  color: #ffc4c4;
+  background: rgba(120, 40, 40, 0.45);
+  border-color: rgba(255, 138, 138, 0.5);
+}
+.dark-panel .el-button.el-button--danger:hover:not(.is-disabled),
+.dark-panel .el-button.el-button--danger:focus:not(.is-disabled) {
+  color: #fff0f0;
+  background: rgba(150, 50, 50, 0.65);
+  border-color: rgba(255, 138, 138, 0.85);
+}
+.dark-panel .el-button.el-button--info {
+  color: var(--dp-text-muted);
+  background: rgba(60, 84, 100, 0.5);
+  border-color: rgba(156, 194, 210, 0.35);
+}
+/* 文字按钮（导入 / 收起 / 复制报告）：放在各类型之后，压住 primary 的底色 */
+.dark-panel .el-button.is-text {
+  color: var(--dp-accent);
+  background: transparent;
+  border-color: transparent;
+}
+.dark-panel .el-button.is-text:hover:not(.is-disabled),
+.dark-panel .el-button.is-text:focus:not(.is-disabled) {
+  color: var(--dp-text-strong);
+  background: rgba(87, 224, 255, 0.12);
+  border-color: transparent;
+}
+
+/* ---------------- 输入 / 下拉 ---------------- */
+.dark-panel .el-input__wrapper,
+.dark-panel .el-select__wrapper {
+  background-color: var(--dp-well);
+  box-shadow: 0 0 0 1px rgba(110, 226, 255, 0.22) inset;
+}
+.dark-panel .el-input__wrapper:hover,
+.dark-panel .el-select__wrapper:hover {
+  box-shadow: 0 0 0 1px rgba(110, 226, 255, 0.5) inset;
+}
+.dark-panel .el-input__wrapper.is-focus,
+.dark-panel .el-select__wrapper.is-focused {
+  box-shadow: 0 0 0 1px rgba(87, 224, 255, 0.75) inset;
+}
+.dark-panel .el-input__inner,
+.dark-panel .el-textarea__inner {
+  color: var(--dp-text-strong);
+}
+.dark-panel .el-input__inner::placeholder,
+.dark-panel .el-textarea__inner::placeholder {
+  color: #5d7f90;
+}
+.dark-panel .el-textarea__inner {
+  background-color: var(--dp-well);
+  box-shadow: 0 0 0 1px rgba(110, 226, 255, 0.22) inset;
+}
+.dark-panel .el-select__placeholder {
+  color: var(--dp-text);
+}
+.dark-panel .el-select__placeholder.is-transparent {
+  color: #5d7f90;
+}
+.dark-panel .el-select__caret,
+.dark-panel .el-select .el-input__suffix {
+  color: var(--dp-accent);
+}
+.dark-panel .el-input-group__append {
+  background-color: rgba(21, 48, 66, 0.85);
+  box-shadow: 0 0 0 1px rgba(110, 226, 255, 0.22) inset;
+  color: var(--dp-text);
+}
+.dark-panel .el-input-group__append .el-button {
+  --el-button-bg-color: transparent;
+  --el-button-border-color: transparent;
+}
+
+/* 下拉浮层：需要 popper-class="dark-popper"
+   Element Plus 的 .el-popper.is-light 会同时设底色和描边，
+   这里选择器要多带一层，才能压住它自带的浅色。 */
+.el-popper.dark-popper,
+.el-popper.dark-popper.el-select__popper,
+.el-popper.dark-popper.is-light {
+  border: 1px solid rgba(110, 226, 255, 0.35);
+  background: rgba(9, 24, 36, 0.97);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  color: #cfe9f5;
+}
+.el-popper.dark-popper .el-popper__arrow::before,
+.el-popper.dark-popper.is-light .el-popper__arrow::before {
+  border-color: rgba(110, 226, 255, 0.35);
+  background: rgba(9, 24, 36, 0.97);
+}
+/* 内层容器本身不画底和边，避免双层描边 */
+.el-select-dropdown.dark-popper {
+  border: none;
+  background: transparent;
+  color: #cfe9f5;
+}
+.dark-popper .el-select-dropdown__item {
+  color: #cfe9f5;
+}
+.dark-popper .el-select-dropdown__item.is-hovering {
+  background: rgba(35, 120, 152, 0.35);
+}
+.dark-popper .el-select-dropdown__item.is-selected {
+  color: #8fe9ff;
+  font-weight: 600;
+}
+.dark-popper .el-select-dropdown__empty {
+  color: #6f93a4;
+}
+
+/* ---------------- 表格 ---------------- */
+.dark-panel .el-table {
+  --el-table-bg-color: transparent;
+  --el-table-tr-bg-color: transparent;
+  --el-table-header-bg-color: rgba(10, 30, 44, 0.9);
+  --el-table-border-color: rgba(110, 226, 255, 0.14);
+  --el-table-text-color: var(--dp-text);
+  --el-table-header-text-color: var(--dp-accent);
+  --el-table-row-hover-bg-color: rgba(35, 120, 152, 0.25);
+  background-color: transparent;
+  font-size: 11px;
+}
+.dark-panel .el-table th.el-table__cell {
+  background-color: rgba(10, 30, 44, 0.9);
+  font-weight: 500;
+}
+.dark-panel .el-table td.el-table__cell {
+  border-bottom: 1px solid rgba(110, 226, 255, 0.1);
+}
+.dark-panel .el-table::before,
+.dark-panel .el-table__inner-wrapper::before {
+  background-color: transparent;
+}
+.dark-panel .el-table__empty-block {
+  background-color: transparent;
+}
+.dark-panel .el-table__empty-text {
+  color: var(--dp-text-faint);
+}
+
+/* ---------------- 标签 / 分割线 ---------------- */
+.dark-panel .el-tag {
+  color: var(--dp-accent);
+  background-color: rgba(87, 224, 255, 0.1);
+  border-color: rgba(87, 224, 255, 0.4);
+}
+.dark-panel .el-tag.el-tag--success {
+  color: #9defc0;
+  background-color: rgba(125, 223, 166, 0.12);
+  border-color: rgba(125, 223, 166, 0.45);
+}
+.dark-panel .el-tag.el-tag--warning {
+  color: #ffc48f;
+  background-color: rgba(255, 176, 116, 0.12);
+  border-color: rgba(255, 176, 116, 0.45);
+}
+.dark-panel .el-tag.el-tag--danger {
+  color: #ffb4b4;
+  background-color: rgba(255, 138, 138, 0.12);
+  border-color: rgba(255, 138, 138, 0.45);
+}
+.dark-panel .el-tag.el-tag--info {
+  color: #b7c9d6;
+  background-color: rgba(156, 194, 210, 0.12);
+  border-color: rgba(156, 194, 210, 0.4);
+}
+.dark-panel .el-divider {
+  --el-border-color: rgba(110, 226, 255, 0.16);
+  background-color: transparent;
+}
+.dark-panel .el-divider__text {
+  background-color: transparent;
+  color: var(--dp-text-muted);
+}
+
+/* 原生 range 控件跟随主题（示例页里的「边长」滑杆） */
+.dark-panel input[type='range'] {
+  height: 3px;
+  appearance: none;
+  -webkit-appearance: none;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #2b8fb4, #1b3b4c);
+  outline: none;
+  accent-color: #6ee6ff;
+}
+.dark-panel input[type='range']::-webkit-slider-thumb {
+  width: 12px;
+  height: 12px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 2px solid #0a1b26;
+  border-radius: 50%;
+  background: #6ee6ff;
+  box-shadow: 0 0 8px rgba(110, 230, 255, 0.7);
+  cursor: pointer;
+}
+.dark-panel input[type='range']::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border: 2px solid #0a1b26;
+  border-radius: 50%;
+  background: #6ee6ff;
+  box-shadow: 0 0 8px rgba(110, 230, 255, 0.7);
+  cursor: pointer;
+}
+.dark-panel input[type='range']::-moz-range-track {
+  height: 3px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #2b8fb4, #1b3b4c);
+}

@@ -260,42 +260,8 @@ TWIN_SCENE_MIGRATIONS[1] = (doc) => ({ ...doc, version: 2, nodes: patch(doc.node
 ```
 
 When no migration path exists it does not throw — it keeps the original version and warns.
-**Better to change less than to destroy data.**
 
-## Handing it to an AI
+## Full example
 
-The scene is already JSON, so an AI can read it, modify it and generate it. Two levels exist today:
-
-1. **Read** — `kit.twinScene.describe()` returns a one-line summary
-   (`Scene "Park A" v1, 4 nodes; layers 1 (imagery 1); annotations 1 (point 1); camera 104.090000, 30.650000 · height 5000m`),
-   far cheaper than the full JSON.
-2. **Write** — have the model emit a `nodes` array and call `apply`. Coordinates and types
-   are constrained by the schema, so hallucinated fields are rejected by validation.
-
-The MCP-side `scene_get` / `scene_apply` already build on these two capabilities: the first
-reads a document into a summary and flags hazards such as duplicate ids or unknown node types;
-the second takes a batch of structured edits (move camera, add annotations, tweak layers, adjust
-custom nodes such as video / tiles, drop nodes) and returns the edited document, ready to feed back into `importScene()`.
-
-## Boundaries of v0
-
-Stating the boundaries is more useful than overselling:
-
-- **It does not rebuild layers.** The document records the url, but v0 will not call
-  `addImageryProvider`. Provider constructors differ too much, and guessing wrong fails
-  silently. Layers that cannot be matched land in `skipped` with a reason. v0.2 will dispatch
-  on provider type.
-- **Only annotations created by this module are captured.** Entities added by your own
-  `viewer.entities.add` are not in the document. Use an adapter, or create them through `addNode`.
-- **Empty data sources are not captured** — see "layer filtering" above.
-- **Analysis is stored, not recomputed** — see above.
-- **No multi-user collaboration.** `diff` is the foundation; collaborative editing (CRDT /
-  operation log) is P2.
-
-## Next steps
-
-- **Layer rebuilding** (v0.2): dispatch `addImageryProvider` by provider type; today only layers
-  that already exist can be matched;
-- **Per-feature tiles styling**: the `tiles` adapter stores style overrides and `heightOffset`
-  only — selecting and highlighting individual features is not there yet;
-- **Templates**: freeze common views and configurations into `preset`s for one-click switching.
+[Live demo: scene documents](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/twinScene) ·
+[SceneDocuments API](https://dengxiaoning.github.io/cesium_dev_kit/classes/TwinScene.html)

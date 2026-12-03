@@ -246,37 +246,9 @@ result.issues    // [{ level: 'error' | 'warning', path: 'nodes[2].positions[0].
 TWIN_SCENE_MIGRATIONS[1] = (doc) => ({ ...doc, version: 2, nodes: patch(doc.nodes) })
 ```
 
-找不到迁移路径时不报错，保留原版本并给警告——**宁可少改，不要毁数据**。
+找不到迁移路径时不报错，保留原版本并给警告。
 
-## 交给 AI
+## 完整示例
 
-场景已经是 JSON，AI 就能读、能改、能生成。目前有两个层次：
-
-1. **读**：`kit.twinScene.describe()` 返回一行摘要
-   （`场景「园区 A」v1，共 4 个节点；图层 1（imagery 1）；标注 1（point 1）；相机 104.090000, 30.650000 · 高 5000m`），
-   比整份 JSON 便宜得多。
-2. **写**：让模型输出一份 `nodes` 数组，`apply` 即可落地。坐标、类型都由 schema 约束，
-   模型编错字段会被校验拦住。
-
-MCP 侧的 `scene_get` / `scene_apply` 已经建立在这两个能力上：前者把文档读成摘要并挑出重复 id、
-未知类型这类隐患；后者接受一批结构化改动（移相机、加标注、改图层、调自定义节点如视频 / tiles、删节点），返回改好的文档，
-可以直接喂回 `importScene()`。
-
-## v0 的边界
-
-写清楚边界比吹能力更有用：
-
-- **不重建图层**：文档里记录了 url，但 v0 不会自动 `addImageryProvider`。
-  原因：不同 provider 的构造参数差异大，猜错会静默加载失败。
-  找不到的图层会出现在 `skipped` 里并说明原因。v0.2 会按 provider 类型分派重建。
-- **只捕获本模块创建的标注**：业务自己用 `viewer.entities.add` 画的实体不在文档里。
-  要纳入，请用适配器或在 `addNode` 里创建。
-- **不捕获空数据源**：实体数为 0 的数据源不进文档，见上文「图层过滤」。
-- **分析只存不算**：见上文。
-- **无多人协作**：`diff` 是基础，协同编辑（CRDT / 操作日志）在 P2。
-
-## 下一步
-
-- **图层重建**（v0.2）：按 provider 类型分派 `addImageryProvider`，现在只能命中「已经存在」的图层；
-- **瓦片单体化**：`tiles` 适配器目前只存样式覆盖与 `heightOffset`，按构件选中、逐个高亮还没有；
-- **模板化**：把常用视角与配置固化成 `preset`，一键切换。
+[在线 Demo：场景文档](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/twinScene) ·
+[TwinScene API](https://dengxiaoning.github.io/cesium_dev_kit/classes/TwinScene.html)

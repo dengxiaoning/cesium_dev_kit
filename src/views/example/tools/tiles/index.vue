@@ -2,7 +2,7 @@
   <div class="tiles-demo">
     <div id="cesiumContainer" class="map3d-contaner"></div>
 
-    <el-card class="panel">
+    <el-card class="panel dark-panel">
       <template #header>
         <div class="card-header">
           <span>3D Tiles 管家</span>
@@ -389,7 +389,7 @@ export default defineComponent({
   margin: 0 0 10px;
   font-size: 12px;
   line-height: 1.7;
-  color: #94a3b8;
+  color: #9cc2d2;
 }
 .btn-row {
   display: flex;
@@ -407,22 +407,23 @@ export default defineComponent({
   margin: 12px 0 6px;
   font-size: 12px;
   font-weight: 500;
-  color: #334155;
+  color: #eaf8ff;
 }
 .sub {
   font-size: 11px;
   font-weight: 400;
-  color: #94a3b8;
+  color: #7fa5b6;
 }
 .metrics {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 4px 8px;
   font-size: 12px;
-  color: #475569;
+  color: #9cc2d2;
 }
 .metrics b {
-  color: #0f172a;
+  color: #d9f4ff;
+  font-weight: 500;
 }
 .row {
   display: flex;
@@ -432,31 +433,32 @@ export default defineComponent({
 }
 .label {
   font-size: 12px;
-  color: #64748b;
+  color: #7fa5b6;
 }
 .code {
   margin-top: 4px;
   padding: 6px 8px;
+  border: 1px solid rgba(110, 226, 255, 0.15);
   border-radius: 4px;
-  background: #f1f5f9;
+  background: rgba(8, 28, 40, 0.6);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
   line-height: 1.6;
-  color: #475569;
+  color: #8fe9ff;
   word-break: break-all;
 }
 .pick {
   margin-top: 8px;
   padding: 8px;
   border-radius: 4px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: rgba(8, 28, 40, 0.6);
+  border: 1px solid rgba(110, 226, 255, 0.15);
 }
 .pick-title {
   margin-bottom: 4px;
   font-size: 12px;
   font-weight: 500;
-  color: #0f172a;
+  color: #eaf8ff;
 }
 .pair {
   display: flex;
@@ -466,10 +468,10 @@ export default defineComponent({
 }
 .key {
   min-width: 84px;
-  color: #64748b;
+  color: #7fa5b6;
 }
 .value {
-  color: #0f172a;
+  color: #d9f4ff;
   word-break: break-all;
 }
 .issue {
@@ -477,7 +479,7 @@ export default defineComponent({
   gap: 6px;
   font-size: 12px;
   line-height: 1.7;
-  color: #475569;
+  color: #9cc2d2;
 }
 .badge {
   flex: none;
@@ -486,25 +488,25 @@ export default defineComponent({
   padding: 0 4px;
   border-radius: 3px;
   font-size: 10px;
-  background: #e2e8f0;
-  color: #475569;
+  background: rgba(156, 194, 210, 0.18);
+  color: #c3d5e0;
 }
 .issue.warn .badge {
-  background: #fef3c7;
-  color: #b45309;
+  background: rgba(255, 176, 116, 0.16);
+  color: #ffb074;
 }
 .issue.error .badge {
-  background: #fee2e2;
-  color: #b91c1c;
+  background: rgba(255, 120, 120, 0.16);
+  color: #ff9a76;
 }
 .log {
   font-size: 12px;
   line-height: 1.6;
 }
 .log.info {
-  color: #16a34a;
+  color: #7ddfa6;
 }
 .log.warn {
-  color: #d97706;
+  color: #ffb074;
 }
 </style>

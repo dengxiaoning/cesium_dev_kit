@@ -21,9 +21,11 @@ import {
   TwinScene,
   Tiles,
   Video,
+  Earthwork,
   createTerrainAdapter,
   createTilesAdapter,
-  createVideoAdapter
+  createVideoAdapter,
+  createEarthworkAdapter
 } from './libs'
 import type { BaseInstance } from './libs/Base'
 import { disposeModule, resolveScopedConstructor, transferCleanups, disposeViewer } from './libs/Base'
@@ -48,6 +50,7 @@ import type { PerfInstance } from './libs/Perf'
 import type { TwinSceneInstance } from './libs/TwinScene'
 import type { TilesInstance } from './libs/Tiles'
 import type { VideoInstance } from './libs/Video'
+import type { EarthworkInstance } from './libs/Earthwork'
 import { createContext, disposeContext } from './libs/context'
 import type { CesiumContext, CesiumContextOptions } from './libs/context'
 import { reportError } from './libs/errors'
@@ -134,6 +137,13 @@ export interface ResModulesType {
    * 因此建筑会自然挡住视频；相机位姿可通过 4 个以上控制点反算。
    */
   video: VideoInstance
+  /**
+   * 土方模块：圈定范围 + 设计参数 + 土层，算出分层方量、运距与报表。
+   *
+   * 设计面可直接 `job.preview()` 推到地形编辑模块，看到挖开的坑；
+   * 任务参数会随场景文档一起保存，还原时按当前地形重算。
+   */
+  earthwork: EarthworkInstance
 }
 
 /**
@@ -253,12 +263,16 @@ export function createKit(options: CreateKitOptions): ResModulesType {
   const _tiles = new Tiles(_viewer, cesiumGlobal)
   // 视频融合：相机位姿与地址随场景文档保存（通过内置适配器）
   const _video = new Video(_viewer, cesiumGlobal)
+  // 土方：把设计面推给地形编辑模块预览，任务参数进入场景文档
+  const _earthwork = new Earthwork(_viewer, cesiumGlobal)
+  _earthwork.bindTerrainEdit(_terrainEdit)
   // 场景文档：把地形编辑的结果接成 custom 节点，场景导出时一并保存
   const _twinScene = new TwinScene(_viewer, cesiumGlobal)
   try {
     _twinScene.registerAdapter(createTerrainAdapter(_terrainEdit))
     _twinScene.registerAdapter(createTilesAdapter(_tiles))
     _twinScene.registerAdapter(createVideoAdapter(_video))
+    _twinScene.registerAdapter(createEarthworkAdapter(_earthwork))
   } catch (err) {
     reportError(err, { scope: 'createKit.twinSceneAdapter' })
   }
@@ -267,6 +281,7 @@ export function createKit(options: CreateKitOptions): ResModulesType {
   const moduleInstances: any[] = [
     _twinScene,
     _perf,
+    _earthwork,
     _video,
     _tiles,
     _terrainEdit,
@@ -335,6 +350,7 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     twinScene: _twinScene,
     tiles: _tiles,
     video: _video,
+    earthwork: _earthwork,
     dispose,
     isDisposed: () => disposed
   }

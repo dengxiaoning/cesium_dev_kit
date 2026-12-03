@@ -2,7 +2,7 @@
   <div class="perf-demo">
     <div id="cesiumContainer" class="map3d-contaner"></div>
 
-    <el-card class="panel">
+    <el-card class="panel dark-panel">
       <template #header>
         <div class="card-header">
           <span>性能体检</span>
@@ -210,7 +210,7 @@ export default defineComponent({
   margin: 0 0 12px;
   font-size: 12px;
   line-height: 1.7;
-  color: #94a3b8;
+  color: #9cc2d2;
 }
 .btn-row {
   display: flex;
@@ -232,13 +232,17 @@ export default defineComponent({
   justify-content: space-between;
 }
 .metrics span {
-  color: #94a3b8;
+  color: #7fa5b6;
+}
+.metrics b {
+  color: #d9f4ff;
+  font-weight: 500;
 }
 .section-title {
   margin: 10px 0 6px;
   font-size: 12px;
   font-weight: 500;
-  color: #334155;
+  color: #eaf8ff;
 }
 .suspect {
   display: flex;
@@ -246,29 +250,32 @@ export default defineComponent({
   gap: 2px;
   padding: 6px 8px;
   margin-bottom: 6px;
+  border: 1px solid rgba(110, 226, 255, 0.15);
   border-radius: 6px;
-  background: #f1f5f9;
+  background: rgba(8, 28, 40, 0.6);
   font-size: 12px;
+  color: #cfe9f5;
 }
 .suspect span {
-  color: #64748b;
+  color: #7fa5b6;
 }
 .suspect.high b {
-  color: #dc2626;
+  color: #ff8f6b;
 }
 .suspect.medium b {
-  color: #d97706;
+  color: #ffb074;
 }
 .bench {
   display: flex;
   flex-direction: column;
   gap: 4px;
   font-size: 12px;
+  color: #cfe9f5;
 }
 .up {
-  color: #16a34a;
+  color: #7ddfa6;
 }
 .down {
-  color: #dc2626;
+  color: #ff8f6b;
 }
 </style>

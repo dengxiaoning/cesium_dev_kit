@@ -2,7 +2,7 @@
   <div class="kit-features">
     <div id="cesiumContainer" class="map3d-contaner"></div>
 
-    <el-card class="panel">
+    <el-card class="panel dark-panel">
       <template #header>
         <div class="card-header">
           <span>套件能力演示</span>
@@ -298,7 +298,7 @@ export default {
       .section-title {
         font-size: 13px;
         font-weight: 600;
-        color: #dfe8f5;
+        color: #eaf8ff;
         margin-bottom: 8px;
       }
       .toolbar-host {
@@ -315,10 +315,10 @@ export default {
       }
       .hint {
         font-size: 12px;
-        color: #9fb0c3;
+        color: #9cc2d2;
         line-height: 1.5;
         &.stats {
-          color: #b9f6ca;
+          color: #7ddfa6;
         }
       }
     }
@@ -330,9 +330,10 @@ export default {
       max-height: 160px;
       overflow: auto;
       padding: 8px;
+      border: 1px solid rgba(110, 226, 255, 0.15);
       border-radius: 6px;
-      background: rgba(0, 0, 0, 0.35);
-      color: #b9f6ca;
+      background: rgba(8, 28, 40, 0.6);
+      color: #9defc0;
       font-size: 11px;
       line-height: 1.4;
     }

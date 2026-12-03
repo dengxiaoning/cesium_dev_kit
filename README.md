@@ -492,6 +492,47 @@ if (result.ok) session.apply('cam-01')
 
 > 完整用法与排查见 [视频融合：把摄像头画面贴到地形上，并把机位标定准](./guides/video.zh.md)。
 
+## 土方计算：分层、放坡与报表
+
+地形编辑能挖，但工程上真正要的是「量」：挖多少方、填多少方、土和岩各多少、平不平衡、运距多远。
+`kit.earthwork` 与地形编辑共用一张格网，先采样真实地形，再按「到边界的距离」把地面拉向设计标高，
+逐单元积分并按土层拆分：
+
+```ts
+const job = await kit.earthwork.plan({
+  // 范围可以写死，也可以直接用用户在地图上圈出的多边形（顶点顺序不限）
+  polygon: [[113.62, 34.75], [113.66, 34.75], [113.66, 34.78], [113.62, 34.78]],
+  design: { type: 'pit', depth: 60, slope: 1.5, bench: 6 },
+  strata: [
+    { name: '素填土', type: 'soil', top: 0 },
+    { name: '中风化岩', type: 'rock', top: -8 }
+  ]
+})
+
+job.report()       // cut / fill / net / balance / byStrata / haulDistanceAvg / warnings
+job.preview()      // 设计面推给地形编辑，直接看到挖开的坑
+job.render()       // 挖填分布色块贴到范围上（挖暖色、填冷色），给图不留白
+job.toMarkdown()   // 分层报表，可贴进方案或工单
+```
+
+| 能力 | 说明 |
+| --- | --- |
+| 分层积分 | 按埋深把挖方切成土 / 岩，给出各层方量、重量、松散方与占比 |
+| 放坡与台阶 | 坡比按每个顶点的实际落差算，起伏地形上也是准的 1:n；台阶量化成平台 + 陡壁 |
+| 两期对比 | `compareWith()` 给出方量差、变化面积、最大下沉与变化土方 |
+| 挖填分布图 | `job.render()` 贴地色块（挖暖 / 填冷，浓淡随落差），`deltaTexture()` 取原始像素自己出图 |
+| 报表导出 | Markdown / CSV / JSON，另有 `exportGeoTIFF({ source: 'delta' })` 输出挖填差量 |
+| 离线算量 | `planEarthwork()` 是纯函数，Node 服务里给了格网就能算 |
+
+精度：直壁基坑误差 < 1%，放坡基坑对四棱台解析解误差 < 2%（2000 米见方、128 分段）。
+设计面与任务参数会随 `kit.twinScene` 保存，还原时按当前地形重算。
+
+和 `analysis.createCutVolumeAnalysis()` 的分工：那个是「画一块地、立刻出一个挖填总量」的轻量分析；
+要分层方量、边坡面积、运距、平衡判定和可归档报表，用 `kit.earthwork`。
+示例页 `#/tools/earthwork` 里可以手绘范围、切真实地形、切挖填分布视图。
+
+> 完整用法见 [土方计算：把「能挖」变成「能算账」](./guides/earthwork.zh.md)。
+
 ## 空间分析
 
 `kit.analysis` 提供一组开箱即用的三维分析，调用后在地图上交互（画线 / 画面 / 点击），结果通过 `callback` 返回，多数结果对象带 `remove()` 可移除：
@@ -763,6 +804,7 @@ kit.twinScene.importScene(sceneJson)
 - [快速上手：10 分钟画出第一个三维场景](./guides/getting-started.zh.md)
 - [5 分钟搭一个能跑的数字孪生：create-twin-app](./guides/create-twin-app.zh.md)
 - [地形编辑实战：开挖基坑并导出 / 载入](./guides/terrain-editing.zh.md)
+- [土方计算：把「能挖」变成「能算账」](./guides/earthwork.zh.md)
 - [性能体检实战：从「感觉卡」到「知道改哪」](./guides/performance-diagnosis.zh.md)
 - [场景文档：把「看到的」变成「存得下的」](./guides/scene-document.zh.md)
 - [3D Tiles 管家：从「加载不出来」到「知道哪里不对」](./guides/3d-tiles.zh.md)

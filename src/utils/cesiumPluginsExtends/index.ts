@@ -23,6 +23,7 @@ import {
   TwinScene,
   Tiles,
   Video,
+  Earthwork,
 } from './singleImport/index'
 
 export type { CreateKitOptions, ResModulesType } from './indexOld'
@@ -168,6 +169,57 @@ export type {
   ProjectionMeshOptions,
   VideoPose
 } from './libs/videoCore'
+export { createEarthworkAdapter, earthworkTextureToDataUrl } from './libs/Earthwork'
+export type {
+  EarthworkInstance,
+  EarthworkConstructor,
+  EarthworkJob,
+  EarthworkPlanOptions,
+  EarthworkRender,
+  EarthworkRenderOptions,
+  EarthworkState,
+  EarthworkRestoreResult
+} from './libs/Earthwork'
+export {
+  compareEarthwork,
+  deltaTexture,
+  designSurface,
+  distanceMeters,
+  formatNumber,
+  integrateEarthwork,
+  normalizeArea,
+  normalizePolygon,
+  normalizeStrata,
+  planEarthwork,
+  polygonPerimeter,
+  reportToCsv,
+  reportToMarkdown,
+  squarePolygon,
+  toLngLat
+} from './libs/earthworkCore'
+export type {
+  EarthworkAreaInput,
+  EarthworkAreaSummary,
+  EarthworkBalanceState,
+  EarthworkCalculation,
+  EarthworkComparison,
+  EarthworkDesign,
+  EarthworkDesignSummary,
+  EarthworkDesignSurface,
+  EarthworkDesignType,
+  EarthworkHaul,
+  EarthworkIntegrateOptions,
+  EarthworkLngLat,
+  EarthworkPoint,
+  EarthworkReport,
+  EarthworkSnapshot,
+  EarthworkSnapshotSummary,
+  EarthworkStrata,
+  EarthworkStrataVolume,
+  EarthworkSurfaceDiff,
+  EarthworkTexture,
+  EarthworkTextureOptions
+} from './libs/earthworkCore'
 export type {
   TwinSceneDoc,
   TwinSceneIssue,
@@ -229,4 +281,5 @@ export {
   TwinScene,
   Tiles,
   Video,
+  Earthwork,
 };

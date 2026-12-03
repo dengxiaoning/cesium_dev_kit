@@ -2,7 +2,7 @@
   <div class="twin-scene-demo">
     <div id="cesiumContainer" class="map3d-contaner"></div>
 
-    <el-card class="panel">
+    <el-card class="panel dark-panel">
       <template #header>
         <div class="card-header">
           <span>场景文档</span>
@@ -469,12 +469,13 @@ export default defineComponent({
   margin: 0 0 12px;
   font-size: 12px;
   line-height: 1.7;
-  color: #94a3b8;
+  color: #9cc2d2;
 }
 .hint code {
   padding: 1px 4px;
   border-radius: 3px;
-  background: #f1f5f9;
+  background: rgba(87, 224, 255, 0.12);
+  color: #8fe9ff;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
 }
@@ -494,12 +495,12 @@ export default defineComponent({
   margin: 10px 0 6px;
   font-size: 12px;
   font-weight: 500;
-  color: #334155;
+  color: #eaf8ff;
 }
 .summary {
   font-size: 12px;
   line-height: 1.7;
-  color: #475569;
+  color: #9cc2d2;
 }
 .nodes {
   display: flex;
@@ -514,17 +515,17 @@ export default defineComponent({
 }
 .more {
   font-size: 12px;
-  color: #94a3b8;
+  color: #6f93a4;
 }
 .node-name {
-  color: #64748b;
+  color: #7fa5b6;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .diff {
   font-size: 12px;
-  color: #d97706;
+  color: #ffb074;
   line-height: 1.6;
 }
 .log {
@@ -532,9 +533,9 @@ export default defineComponent({
   line-height: 1.6;
 }
 .log.info {
-  color: #16a34a;
+  color: #7ddfa6;
 }
 .log.warn {
-  color: #d97706;
+  color: #ffb074;
 }
 </style>

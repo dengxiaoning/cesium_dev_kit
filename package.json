@@ -1,6 +1,6 @@
 {
   "name": "cesium_dev_kit",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "description": "A Cesium development kit: plotting, measurement, analysis, custom materials/primitives, sensors, heatmap, effects and more.",
   "keywords": [
     "cesium",
@@ -270,6 +270,16 @@
         "default": "./dist/video.cjs"
       }
     },
+    "./earthwork": {
+      "import": {
+        "types": "./dist/earthwork.d.mts",
+        "default": "./dist/earthwork.mjs"
+      },
+      "require": {
+        "types": "./dist/earthwork.d.ts",
+        "default": "./dist/earthwork.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "typesVersions": {
@@ -339,6 +349,9 @@
       ],
       "video": [
         "dist/video.d.ts"
+      ],
+      "earthwork": [
+        "dist/earthwork.d.ts"
       ]
     }
   },

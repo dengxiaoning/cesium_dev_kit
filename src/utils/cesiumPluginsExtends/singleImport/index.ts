@@ -14,6 +14,7 @@ import { Perf } from './Perf'
 import { TwinScene } from './TwinScene'
 import { Tiles } from './Tiles'
 import { Video } from './Video'
+import { Earthwork } from './Earthwork'
 
 export type { SingleImportOptions, SingleImportConstructor } from './Base'
 export {
@@ -36,5 +37,6 @@ export {
   Perf,
   TwinScene,
   Tiles,
-  Video
+  Video,
+  Earthwork
 }

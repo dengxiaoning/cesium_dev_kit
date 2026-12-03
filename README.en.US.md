@@ -516,6 +516,50 @@ Pixels whose terrain sits above the camera are cut away (the camera is buried in
 Full walkthrough and troubleshooting:
 [Video fusion](./guides/video.en.md).
 
+## Earthwork: layers, slopes and reports
+
+Terrain editing can dig, but projects need the numbers: how much cut, how much fill, soil versus
+rock, whether the site balances, and how far material must move. `kit.earthwork` shares one grid
+with terrain editing, samples the real ground, pulls it toward the design elevation by
+distance-to-boundary, then integrates cell by cell and splits by stratum:
+
+```ts
+const job = await kit.earthwork.plan({
+  // a fixed area, or the polygon the user drew on the map (vertex order does not matter)
+  polygon: [[113.62, 34.75], [113.66, 34.75], [113.66, 34.78], [113.62, 34.78]],
+  design: { type: 'pit', depth: 60, slope: 1.5, bench: 6 },
+  strata: [
+    { name: 'Fill', type: 'soil', top: 0 },
+    { name: 'Weathered rock', type: 'rock', top: -8 }
+  ]
+})
+
+job.report()       // cut / fill / net / balance / byStrata / haulDistanceAvg / warnings
+job.preview()      // push the design surface into terrain editing
+job.render()       // cut/fill colour map clamped to the area (warm cuts, cool fills)
+job.toMarkdown()   // layered report ready for a proposal or a ticket
+```
+
+| Capability | Detail |
+| --- | --- |
+| Layered volumes | Split cut by depth into soil / rock, with per-layer volume, weight, loose volume and share |
+| Slopes and benches | Slope ratio derived from each vertex's real drop; benches become berms plus risers |
+| Two-period diff | `compareWith()` returns volume deltas, changed area, max drop and moved volume |
+| Cut/fill map | `job.render()` paints a ground-clamped colour map; `deltaTexture()` hands you raw pixels |
+| Exports | Markdown / CSV / JSON, plus `exportGeoTIFF({ source: 'delta' })` for a cut/fill raster |
+| Offline | `planEarthwork()` is pure and runs in Node when you supply a grid |
+
+Accuracy: under 1% for a vertical-wall pit and under 2% against the analytic frustum for a sloped
+pit (2000 m square, 128 segments). Design parameters travel with `kit.twinScene` and are recomputed
+against the current terrain on restore.
+
+How it relates to `analysis.createCutVolumeAnalysis()`: that one is a quick "draw an area, get one
+total" analysis. For layered volumes, slope area, haul distance, balance and an archivable report,
+use `kit.earthwork`. The demo at `#/tools/earthwork` lets you draw the area, switch to real terrain
+and toggle the cut/fill map.
+
+> Full guide: [Earthwork: from "it can dig" to "it can settle the bill"](./guides/earthwork.en.md).
+
 ## Spatial analysis
 
 `kit.analysis` ships a set of ready-to-use 3D analyses. After calling one, you interact on the map (draw a line / polygon, or click); results are delivered through `callback`, and most result objects expose `remove()`:
@@ -796,6 +840,7 @@ sample and it does not mutate a running scene — it produces documents, and you
 - [Scene documents: turning "what you see" into "what you can save"](./guides/scene-document.en.md)
 - [The 3D Tiles keeper: from "it will not load" to "I know what is wrong"](./guides/3d-tiles.en.md)
 - [Video fusion: draping camera footage onto terrain and calibrating the pose](./guides/video.en.md)
+- [Earthwork: from "it can dig" to "it can settle the bill"](./guides/earthwork.en.md)
 - [Cesium + Three.js single-context fusion: make ground objects really sink into terrain](./guides/cesium-three-fusion.en.md)
 
 (Chinese versions: [`guides/*.zh.md`](./guides/))

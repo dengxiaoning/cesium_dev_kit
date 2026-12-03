@@ -6,6 +6,27 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.8.0 - 2026-12-03
+
+### 新增 / 变更（Added / Changed）
+
+- 新增 `kit.earthwork` 土方模块：分层方量 + 放坡台阶 + 两期对比 + 报表导出
+  
+  - `kit.earthwork.plan()`：按范围采样真实地形，生成基坑 / 堆土 / 平台设计面，逐单元积分并按土层拆分
+  - 范围支持正方形、包围盒、任意多边形（`polygon`），顶点顺序不限，闭合点自动去掉，可直接接地图手绘结果
+  - 设计面按边界的距离放坡（坡比 `1:n` 逐顶点计算），支持台阶量化；范围外保留原地形，坑口与周边无缝
+  - 报表含 `cut` / `fill` / `net` / `balance` / `byStrata` / `slopeArea` / `flatArea` / `haulDistanceAvg` 与质量提示
+  - 导出：`toMarkdown()` / `toCsv()` / `toJSON()` / `exportGeoTIFF({ source: 'delta' })`
+  - 新增 `job.render()`：把挖填分布渲成贴地色块 + 范围边框（`mode: 'delta' | 'range' | 'both'`），
+    `earthwork.clearRenders()` 一次收掉；配 `deltaTexture()`（纯函数，返回 RGBA）可自行出图
+  - `job.preview()` 把设计面推进 `terrainEdit.importHeightField()`，算完即可看到挖开的坑
+  - 新增子路径 `cesium_dev_kit/earthwork`，同时导出土方纯计算 API（`planEarthwork` / `designSurface` / `integrateEarthwork` / `deltaTexture`），可在 Node 端离线算量
+  - 任务参数随 `kit.twinScene` 场景文档保存，还原时按当前地形重算
+  - 新增「土方计算」示例页（手绘圈定范围、点选中心、平地/真实地形切换、开挖地形与挖填分布双视图）与中英文实战指南
+  
+  修复：`draw.drawPolygonGraphics()` 右键结束时，鼠标悬停点会顶掉最后一个真实点击的顶点，
+  导致画出的多边形少一个角、多一个偏移点；现在右键会换回最后落下的顶点。
+
 ## 1.7.2 - 2026-12-03
 
 ### 修复（Fixed）

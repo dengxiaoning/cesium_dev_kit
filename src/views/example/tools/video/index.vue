@@ -2,7 +2,7 @@
   <div class="video-demo">
     <div id="cesiumContainer" class="map3d-contaner"></div>
 
-    <el-card class="panel">
+    <el-card class="panel dark-panel">
       <template #header>
         <div class="card-header">
           <span>视频融合</span>
@@ -726,16 +726,17 @@ export default {
   margin: 0 0 10px;
   font-size: 12px;
   line-height: 1.7;
-  color: #94a3b8;
+  color: #9cc2d2;
 }
 .sub-hint {
   margin: 0 0 8px;
   font-size: 12px;
   line-height: 1.6;
-  color: #94a3b8;
+  color: #9cc2d2;
 }
 .hint code {
-  background: rgba(148, 163, 184, 0.15);
+  background: rgba(87, 224, 255, 0.12);
+  color: #8fe9ff;
   padding: 0 4px;
   border-radius: 3px;
 }
@@ -751,30 +752,32 @@ export default {
 }
 .copy-hint {
   font-size: 12px;
-  color: #64748b;
+  color: #7fa5b6;
 }
 .section-title {
   margin: 14px 0 6px;
   font-size: 12px;
   font-weight: 600;
-  color: #cbd5e1;
+  color: #eaf8ff;
 }
 .metrics {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
   font-size: 12px;
-  color: #94a3b8;
+  color: #7fa5b6;
 }
 .metrics b {
-  color: #e2e8f0;
+  color: #d9f4ff;
+  font-weight: 500;
 }
 .code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
   line-height: 1.7;
-  color: #7dd3fc;
-  background: rgba(15, 23, 42, 0.5);
+  color: #8fe9ff;
+  background: rgba(8, 28, 40, 0.7);
+  border: 1px solid rgba(110, 226, 255, 0.15);
   border-radius: 6px;
   padding: 8px 10px;
   white-space: pre-wrap;
@@ -782,7 +785,7 @@ export default {
 }
 .log-line {
   font-size: 12px;
-  color: #94a3b8;
+  color: #9cc2d2;
   line-height: 1.7;
 }
 </style>

@@ -1072,6 +1072,22 @@
         }
       },
       {
+        "name": "earthwork",
+        "path": "earthwork",
+        "component": "example/tools/earthwork/index",
+        "meta": {
+          "auth": [
+            "admin",
+            "test"
+          ],
+          "title": "土方计算",
+          "icon": "mdi:excavator",
+          "isAffix": false,
+          "isHide": false,
+          "isKeepAlive": true
+        }
+      },
+      {
         "name": "drag",
         "path": "drag",
         "component": "example/tools/drag/index",

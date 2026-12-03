@@ -20,6 +20,7 @@ import { Perf } from './Perf'
 import { TwinScene, createTerrainAdapter } from './TwinScene'
 import { Tiles, createTilesAdapter } from './Tiles'
 import { Video, createVideoAdapter } from './Video'
+import { Earthwork, createEarthworkAdapter } from './Earthwork'
 
 
 export {
@@ -47,5 +48,7 @@ export {
   Tiles,
   createTilesAdapter,
   Video,
-  createVideoAdapter
+  createVideoAdapter,
+  Earthwork,
+  createEarthworkAdapter
 }
