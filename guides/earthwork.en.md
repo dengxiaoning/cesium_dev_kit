@@ -313,6 +313,10 @@ differently, in numbers that hold up in a construction plan:
 
 ## Summary
 
-
 Terrain editing digs so people can see it; `kit.earthwork` settles the account before digging.
 One area, one grid, one layered report you can paste into a proposal.
+
+## Full example
+
+[Live demo: earth work](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/earthwork) ·
+[Earthwork API](https://dengxiaoning.github.io/cesium_dev_kit/classes/Earthwork.html)

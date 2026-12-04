@@ -210,6 +210,7 @@
 <script>
 import * as Cesium from 'cesium'
 import * as THREE from 'three'
+import { markRaw } from 'vue'
 import { createKit, formatNumber } from '@/utils/cesiumPluginsExtends/index'
 
 /** 默认站点（郑州附近），只是初始镜头，随时可以在场景里重新圈 */
@@ -347,7 +348,10 @@ export default {
       return `${value >= 0 ? '+' : ''}${formatNumber(value)}`
     },
     async initMap () {
-      const kit = createKit({
+      // kit 内部是 Cesium Viewer / TerrainProvider 等不透明对象：
+      // 不加 markRaw 会被 Vue 深度代理，切换地形时 Cesium 内部按引用比较
+      // 四叉树节点（node !== stopNode）会失效，报 `reading 'rectangles'` 并停渲染。
+      const kit = markRaw(createKit({
         Cesium,
         three: THREE,
         containerId: 'cesiumContainer',
@@ -381,7 +385,7 @@ export default {
             maximumLevel: 18
           }
         }
-      })
+      }))
       this.kit = kit
       if (typeof window !== 'undefined') {
         window.__earthworkDemo = this
@@ -407,15 +411,12 @@ export default {
       this._clickHandler = new Cesium.ScreenSpaceEventHandler(kit.viewer.scene.canvas)
       this._clickHandler.setInputAction((movement) => {
         if (!this.pickMode) return
-        const picked = kit.viewer.camera.pickEllipsoid(
-          movement.position,
-          kit.viewer.scene.globe.ellipsoid
-        )
-        if (!picked) return
-        const carto = Cesium.Cartographic.fromCartesian(picked)
+        // 与手绘共用同一套拾取：有地形时打地表，避免中心点落到远处的椭球面上
+        const point = this.pickLngLat(movement.position)
+        if (!point) return
         this.center = [
-          Number(Cesium.Math.toDegrees(carto.longitude).toFixed(6)),
-          Number(Cesium.Math.toDegrees(carto.latitude).toFixed(6))
+          Number(point[0].toFixed(6)),
+          Number(point[1].toFixed(6))
         ]
         this.polygon = null
         this.pickMode = false
@@ -492,18 +493,35 @@ export default {
       }
       return ring
     },
-    /** 屏幕坐标 -> [经度, 纬度, 地面高程]；椭球拾取，不依赖地形瓦片是否就绪 */
+    /**
+     * 屏幕坐标 -> [经度, 纬度, 地面高程]。
+     *
+     * 有真实地形时必须让射线打到地表（`globe.pick`）。`pickEllipsoid` 只和
+     * 0 m 的椭球面求交，斜视角下同一个屏幕点会在椭球上落到比地表远很多的地方，
+     * 手绘点就会「飞」到远处的山坡上。
+     */
     pickLngLat (screenPosition) {
       const viewer = this.kit.viewer
       const scene = viewer.scene
-      const picked = viewer.camera.pickEllipsoid(screenPosition, scene.globe.ellipsoid)
-      if (!picked) return null
+      const hasTerrain = this.terrain === 'world'
+      let picked = null
+      if (hasTerrain) {
+        const ray = viewer.camera.getPickRay(screenPosition)
+        if (ray) picked = scene.globe.pick(ray, scene)
+        // 该处地形瓦片还没加载好时宁可不落点，也不要退化成椭球上的远点
+        if (!picked) return null
+      } else {
+        // 平地：椭球面就是地面
+        picked = viewer.camera.pickEllipsoid(screenPosition, scene.globe.ellipsoid)
+        if (!picked) return null
+      }
       const carto = Cesium.Cartographic.fromCartesian(picked)
+      if (!carto) return null
       const lng = Cesium.Math.toDegrees(carto.longitude)
       const lat = Cesium.Math.toDegrees(carto.latitude)
-      // 已知地形时取地表高程，没有地形（椭球）就是 0
-      const ground = scene.globe.getHeight(Cesium.Cartographic.fromRadians(carto.longitude, carto.latitude))
-      return [lng, lat, Number.isFinite(ground) ? ground : 0]
+      // globe.pick 得到的就是地表高程；平地则取 0
+      const height = Number.isFinite(carto.height) ? carto.height : 0
+      return [lng, lat, height]
     },
     /** 把当前草稿点连成贴地折线（含鼠标跟随的橡皮筋） */
     sketchPositions () {
@@ -557,7 +575,11 @@ export default {
       const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas)
       handler.setInputAction((movement) => {
         const point = this.pickLngLat(movement.position)
-        if (!point) return
+        if (!point) {
+          // 世界地形下瓦片没就绪时 globe.pick 会打空，提示一下而不是静默丢点
+          if (this.terrain === 'world') this.tip = '该处地形还没加载完，稍后再点一次'
+          return
+        }
         const list = this._sketch || []
         const last = list[list.length - 1]
         if (last && Math.abs(last[0] - point[0]) < 1e-9 && Math.abs(last[1] - point[1]) < 1e-9) return
@@ -643,7 +665,8 @@ export default {
         })
 
         this.previous = this.job
-        this.job = job
+        // 任务对象里带 Float32Array / 高度场，同样不要被 Vue 深度代理
+        this.job = markRaw(job)
         this.diff = null
         this.formSnapshot = JSON.stringify(this.form)
         this.dirty = false

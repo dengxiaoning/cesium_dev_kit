@@ -299,6 +299,10 @@ A：`preview()` 依赖地形编辑模块，需要 `createKit({ three })` + `init
 
 ## 一句话总结
 
-
 地形编辑负责「挖给人看」，`kit.earthwork` 负责「挖之前先把账算清楚」：
 同一个范围、同一套格网，一份能贴进方案的分层报表。
+
+## 完整示例
+
+[在线 Demo：土方计算](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/earthwork) ·
+[Earthwork API](https://dengxiaoning.github.io/cesium_dev_kit/classes/Earthwork.html)
