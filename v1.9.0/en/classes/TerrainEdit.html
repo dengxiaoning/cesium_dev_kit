@@ -1,0 +1,888 @@
+<!DOCTYPE html><html class="default" lang="en" data-base="../"><head><meta charset="utf-8"/><meta http-equiv="x-ua-compatible" content="IE=edge"/><title>TerrainEdit | cesium_dev_kit - v1.9.0</title><link rel="icon" href="../assets/favicon.ico"/><meta name="description" content="Documentation for cesium_dev_kit"/><meta name="viewport" content="width=device-width, initial-scale=1"/><link rel="stylesheet" href="../assets/style.css"/><link rel="stylesheet" href="../assets/highlight.css"/><link rel="stylesheet" href="../assets/custom.css"/><script defer src="../assets/main.js"></script><script defer src="../assets/custom.js"></script><script async src="../assets/icons.js" id="tsd-icons-script"></script><script async src="../assets/search.js" id="tsd-search-script"></script><script async src="../assets/navigation.js" id="tsd-nav-script"></script></head><body><script>document.documentElement.dataset.theme = localStorage.getItem("tsd-theme") || "os";document.body.style.display="none";setTimeout(() => window.app?app.showPage():document.body.style.removeProperty("display"),500)</script><header class="tsd-page-toolbar">
+<div class="tsd-toolbar-contents container"><a href="../index.html" class="title">cesium_dev_kit - v1.9.0</a>
+<div id="tsd-toolbar-links"><a href="https://github.com/dengxiaoning/cesium_dev_kit">GitHub</a><a href="/cesium_dev_kit/examples/">Examples</a><a href="/cesium_dev_kit/demo/?auto=1">Live Demo</a><a href="/cesium_dev_kit/">中文</a></div><button id="tsd-search-trigger" class="tsd-widget" aria-label="Search"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-search"></use></svg></button><dialog id="tsd-search" aria-label="Search"><input role="combobox" id="tsd-search-input" aria-controls="tsd-search-results" aria-autocomplete="list" aria-expanded="true" autocapitalize="off" autocomplete="off" placeholder="Search the docs" maxLength="100"/>
+<ul role="listbox" id="tsd-search-results"></ul>
+<div id="tsd-search-status" aria-live="polite" aria-atomic="true">
+<div>Preparing search index...</div></div></dialog><a href="#" class="tsd-widget menu" id="tsd-toolbar-menu-trigger" data-toggle="menu" aria-label="Menu"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-menu"></use></svg></a></div></header>
+<div class="container container-main">
+<div class="col-content">
+<div class="tsd-page-title">
+<ul class="tsd-breadcrumb" aria-label="Breadcrumb">
+<li><a href="" aria-current="page">TerrainEdit</a></li></ul>
+<h1>Class TerrainEdit</h1></div>
+<section class="tsd-panel tsd-comment">
+<div class="tsd-comment tsd-typography"><p>Terrain editing: define an extent on the Cesium globe, then lower / raise / flatten / smooth it, with water surface and steps on top.</p>
+<h2 id="implementation-approach" class="tsd-anchor-link">Implementation approach<a href="#implementation-approach" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h2>
+<p>Cesium exposes no &quot;write terrain&quot; API (<code>terrainProvider</code> is read-only), so the approach here is
+<strong>sample the real terrain + overlay a local Three.js mesh</strong>:</p>
+<ol>
+<li>After the polygon is drawn, generate a regular grid inside its bounding box and use <code>sampleTerrainMostDetailed</code>
+Sample the real terrain height as the reference surface;</li>
+<li>Deformation only applies inside the polygon, weighted by &quot;distance to the boundary&quot;, with zero weight at the boundary,
+so the overlay grid and the original terrain fit exactly at the pit mouth, with no floating edges or cracks;</li>
+<li>Render this vertex-coloured mesh with Three.js, and use <code>stepHeight</code> to generate steps,
+Water surface and contours, so it visually reads as an excavated pit / piled-up earthwork.</li>
+</ol>
+<p>If the deformation is later written back to the Cesium terrain, a <code>CustomHeightmapTerrainProvider</code> heightmap can be generated from the same <code>TerrainGrid</code>;
+the deformation algorithm does not need to change.</p>
+</div>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-see">
+<h4 class="tsd-anchor-link" id="see">See<a href="#see" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><p><a href="https://github.com/dengxiaoning/cesium_dev_kit/blob/main/src/utils/cesiumPluginsExtends/libs/TerrainEdit.ts">Source code</a></p>
+</div></div></section>
+<section class="tsd-panel-group tsd-index-group">
+<section class="tsd-panel tsd-index-panel">
+<details class="tsd-index-content tsd-accordion" open><summary class="tsd-accordion-summary tsd-index-summary"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>
+<h5 class="tsd-index-heading uppercase">Index</h5></summary>
+<div class="tsd-accordion-details">
+<section class="tsd-index-section">
+<h3 class="tsd-index-heading tsd-anchor-link" id="methods">Methods<a href="#methods" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<div class="tsd-index-list"><a href="#addsurfacepatch" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>add<wbr/>Surface<wbr/>Patch</span></a>
+<a href="#apply" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>apply</span></a>
+<a href="#applytemplate" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>apply<wbr/>Template</span></a>
+<a href="#begindraw" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>begin<wbr/>Draw</span></a>
+<a href="#beginstroke" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>begin<wbr/>Stroke</span></a>
+<a href="#canceldraw" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>cancel<wbr/>Draw</span></a>
+<a href="#clear" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>clear</span></a>
+<a href="#clearsurfacematerials" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>clear<wbr/>Surface<wbr/>Materials</span></a>
+<a href="#clearsurfacepatches" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>clear<wbr/>Surface<wbr/>Patches</span></a>
+<a href="#destroy" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>destroy</span></a>
+<a href="#dispose" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>dispose</span></a>
+<a href="#enablebrush" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>enable<wbr/>Brush</span></a>
+<a href="#endstroke" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>end<wbr/>Stroke</span></a>
+<a href="#exportdata" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>export<wbr/>Data</span></a>
+<a href="#finishdraw" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>finish<wbr/>Draw</span></a>
+<a href="#getbrush" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>get<wbr/>Brush</span></a>
+<a href="#getheightfield" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>get<wbr/>Height<wbr/>Field</span></a>
+<a href="#getpolygon" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>get<wbr/>Polygon</span></a>
+<a href="#getstats" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>get<wbr/>Stats</span></a>
+<a href="#getsurfacepatches" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>get<wbr/>Surface<wbr/>Patches</span></a>
+<a href="#importdata" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>import<wbr/>Data</span></a>
+<a href="#importheightfield" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>import<wbr/>Height<wbr/>Field</span></a>
+<a href="#picksurface" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>pick<wbr/>Surface</span></a>
+<a href="#placeonsurface" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>place<wbr/>On<wbr/>Surface</span></a>
+<a href="#refreshtexture" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>refresh<wbr/>Texture</span></a>
+<a href="#removesurfacepatch" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>remove<wbr/>Surface<wbr/>Patch</span></a>
+<a href="#runplan" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>run<wbr/>Plan</span></a>
+<a href="#sampleheight" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>sample<wbr/>Height</span></a>
+<a href="#setarea" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Area</span></a>
+<a href="#setbrush" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Brush</span></a>
+<a href="#setcontourvisible" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Contour<wbr/>Visible</span></a>
+<a href="#setcutsurfaceenabled" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Cut<wbr/>Surface<wbr/>Enabled</span></a>
+<a href="#setfloormaterial" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Floor<wbr/>Material</span></a>
+<a href="#setpolygon" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Polygon</span></a>
+<a href="#settextureenabled" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Texture<wbr/>Enabled</span></a>
+<a href="#setwallmaterial" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Wall<wbr/>Material</span></a>
+<a href="#setwaterlevel" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Water<wbr/>Level</span></a>
+<a href="#strokeat" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>stroke<wbr/>At</span></a>
+<a href="#undo" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>undo</span></a>
+<a href="#unplaceonsurface" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>unplace<wbr/>On<wbr/>Surface</span></a>
+</div></section></div></details></section></section>
+<details class="tsd-panel-group tsd-member-group tsd-accordion" open><summary class="tsd-accordion-summary" data-key="section-Methods"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>
+<h2 class="tsd-anchor-link" id="methods-1">Methods<a href="#methods-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h2></summary>
+<section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="addsurfacepatch"><span>add<wbr/>Surface<wbr/>Patch</span><a href="#addsurfacepatch" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="addsurfacepatch-1"><span class="tsd-kind-call-signature">addSurfacePatch</span><span class="tsd-signature-symbol">(</span><br/>    <span class="tsd-kind-parameter">options</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainSurfacePatchOptions</span><span class="tsd-signature-symbol">,</span><br/><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span><a href="#addsurfacepatch-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Paint a region and pave it with a material (baked into the surface imagery; stack as many as you like).</p>
+<p>Pairs with <code>beginDraw({ purpose: 'patch' })</code>: pass the polygon from the draw callback straight in.
+Region edges are hard; for a transition raise <code>tileSize</code> or stack a semi-transparent patch on top.</p>
+<ul>
+<li><code>positions</code>(<code>TerrainEditPosition[]</code>): Polygon vertices (lng/lat), at least 3</li>
+<li><code>map</code>(<code>TerrainTextureSource</code>): Material map</li>
+<li><code>tileSize</code>(<code>number</code>): Tile size (m per repeat), default <code>0</code>: one image across the polygon's bounding box.</li>
+<li><code>opacity</code>(<code>number</code>): Opacity from 0 to 1, default 1</li>
+</ul>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">options</span>: <span class="tsd-signature-type">TerrainSurfacePatchOptions</span></span></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example">Example<a href="#example" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">beginDraw</span><span class="hl-1">({ </span><span class="hl-6">purpose:</span><span class="hl-1"> </span><span class="hl-2">&#39;patch&#39;</span><span class="hl-1"> }, (</span><span class="hl-6">polygon</span><span class="hl-1">) </span><span class="hl-5">=&gt;</span><span class="hl-1"> {</span><br/><span class="hl-1">  </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">addSurfacePatch</span><span class="hl-1">({ </span><span class="hl-6">positions:</span><span class="hl-1"> </span><span class="hl-6">polygon</span><span class="hl-1">, </span><span class="hl-6">map:</span><span class="hl-1"> </span><span class="hl-2">&#39;/textures/gravel.jpg&#39;</span><span class="hl-1">, </span><span class="hl-6">tileSize:</span><span class="hl-1"> </span><span class="hl-8">4</span><span class="hl-1"> })</span><br/><span class="hl-1">})</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="apply"><span>apply</span><a href="#apply" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="apply-1"><span class="tsd-kind-call-signature">apply</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">options</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">TerrainEditApplyOptions</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#apply-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Apply one deformation to the current extent.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <span class="tsd-signature-type">TerrainEditApplyOptions</span></span>
+<div class="tsd-comment tsd-typography"><p>Deformation options</p>
+<ul>
+<li><code>waterLevel</code>(<code>number | 'auto' | null</code>): Water level:</li>
+<li><code>rebuildWater</code>(<code>boolean</code>): Whether to rebuild the water surface (default true)</li>
+</ul>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-1">Example<a href="#example-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-3">// Lower it by 60m with 6m steps; the water level is automatic</span><br/><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">apply</span><span class="hl-1">({ </span><span class="hl-6">mode:</span><span class="hl-1"> </span><span class="hl-2">&#39;sink&#39;</span><span class="hl-1">, </span><span class="hl-6">depth:</span><span class="hl-1"> </span><span class="hl-8">60</span><span class="hl-1">, </span><span class="hl-6">stepHeight:</span><span class="hl-1"> </span><span class="hl-8">6</span><span class="hl-1">, </span><span class="hl-6">waterLevel:</span><span class="hl-1"> </span><span class="hl-2">&#39;auto&#39;</span><span class="hl-1"> })</span><br/><span class="hl-3">// then pile another 20m on top</span><br/><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">apply</span><span class="hl-1">({ </span><span class="hl-6">mode:</span><span class="hl-1"> </span><span class="hl-2">&#39;raise&#39;</span><span class="hl-1">, </span><span class="hl-6">depth:</span><span class="hl-1"> </span><span class="hl-8">20</span><span class="hl-1"> })</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="applytemplate"><span>apply<wbr/>Template</span><a href="#applytemplate" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="applytemplate-1"><span class="tsd-kind-call-signature">applyTemplate</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">options</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainTemplateOptions</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#applytemplate-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Apply a terrain template in one call (pit / mound / platform / ramp).</p>
+<p>A semantic wrapper around <code>apply()</code>: pit ≈ lower, mound ≈ raise, platform ≈ flatten, and ramp slopes up linearly along a direction.
+Changes are recorded in the undo history automatically.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">options</span>: <span class="tsd-signature-type">TerrainTemplateOptions</span></span>
+<div class="tsd-comment tsd-typography"><p>Template type and options</p>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-2">Example<a href="#example-2" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">applyTemplate</span><span class="hl-1">({ </span><span class="hl-6">type:</span><span class="hl-1"> </span><span class="hl-2">&#39;pit&#39;</span><span class="hl-1">, </span><span class="hl-6">depth:</span><span class="hl-1"> </span><span class="hl-8">60</span><span class="hl-1">, </span><span class="hl-6">stepHeight:</span><span class="hl-1"> </span><span class="hl-8">6</span><span class="hl-1"> })</span><br/><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">applyTemplate</span><span class="hl-1">({ </span><span class="hl-6">type:</span><span class="hl-1"> </span><span class="hl-2">&#39;ramp&#39;</span><span class="hl-1">, </span><span class="hl-6">direction:</span><span class="hl-1"> </span><span class="hl-8">90</span><span class="hl-1">, </span><span class="hl-6">startHeight:</span><span class="hl-1"> </span><span class="hl-8">500</span><span class="hl-1">, </span><span class="hl-6">endHeight:</span><span class="hl-1"> </span><span class="hl-8">540</span><span class="hl-1"> })</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="begindraw"><span>begin<wbr/>Draw</span><a href="#begindraw" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="begindraw-1"><span class="tsd-kind-call-signature">beginDraw</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">options</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">TerrainEditDrawOptions</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#begindraw-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Starts drawing the edit extent on the terrain.</p>
+<p>Left click adds a point, moving the mouse previews in real time, double click or right click finishes; at least 3 points are required to create a terrain patch.
+Drawing relies on <code>scene.pickPosition</code> / <code>globe.pick</code> to follow the real terrain, so <code>viewer.terrainProvider</code> must already be set
+(real terrain) and <code>depthTestAgainstTerrain</code> enabled.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <span class="tsd-signature-type">TerrainEditDrawOptions</span></span>
+<div class="tsd-comment tsd-typography"><p>Drawing style and callback</p>
+<ul>
+<li><code>color</code>(<code>string</code>): Line colour, default <code>#7defff</code> (<code>#ffb300</code> for <code>purpose: 'patch'</code>, so it stays readable on a dark pit floor)</li>
+<li><code>width</code>(<code>number</code>): Line width in pixels, default 4 (6 for <code>purpose: 'patch'</code>)</li>
+<li><code>callback</code>(<code>(polygon: TerrainLngLatHeight[]) =&gt; void</code>): Called after drawing; receives the polygon vertices (degrees)</li>
+<li><code>segments</code>(<code>number</code>): Grid resolution (partitions per side), default 64</li>
+<li><code>purpose</code>(<code>'region' | 'patch'</code>): Drawing purpose, default <code>region</code>.</li>
+</ul>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-3">Example<a href="#example-3" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-3">// Start drawing: double click to finish and an editable terrain patch is created automatically</span><br/><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">beginDraw</span><span class="hl-1">({</span><br/><span class="hl-1">  </span><span class="hl-6">color:</span><span class="hl-1"> </span><span class="hl-2">&#39;#7defff&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">  </span><span class="hl-0">callback</span><span class="hl-6">:</span><span class="hl-1"> (</span><span class="hl-6">polygon</span><span class="hl-1">) </span><span class="hl-5">=&gt;</span><span class="hl-1"> </span><span class="hl-6">console</span><span class="hl-1">.</span><span class="hl-0">log</span><span class="hl-1">(</span><span class="hl-2">&#39;Drawing finished&#39;</span><span class="hl-1">, </span><span class="hl-6">polygon</span><span class="hl-1">)</span><br/><span class="hl-1">})</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="beginstroke"><span>begin<wbr/>Stroke</span><a href="#beginstroke" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="beginstroke-1"><span class="tsd-kind-call-signature">beginStroke</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#beginstroke-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Start a stroke (records an undo snapshot)</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="canceldraw"><span>cancel<wbr/>Draw</span><a href="#canceldraw" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="canceldraw-1"><span class="tsd-kind-call-signature">cancelDraw</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#canceldraw-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Cancel drawing and clear the draft line.</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="clear"><span>clear</span><a href="#clear" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="clear-1"><span class="tsd-kind-call-signature">clear</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#clear-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Clear the terrain patch, water surface and drawing state.</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="clearsurfacematerials"><span>clear<wbr/>Surface<wbr/>Materials</span><a href="#clearsurfacematerials" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="clearsurfacematerials-1"><span class="tsd-kind-call-signature">clearSurfaceMaterials</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#clearsurfacematerials-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Clears floor / wall materials and returns to the built-in look (procedural rock / imagery)</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="clearsurfacepatches"><span>clear<wbr/>Surface<wbr/>Patches</span><a href="#clearsurfacepatches" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="clearsurfacepatches-1"><span class="tsd-kind-call-signature">clearSurfacePatches</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#clearsurfacepatches-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Clears every hand-painted region (back to the original imagery)</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="destroy"><span>destroy</span><a href="#destroy" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="destroy-1"><span class="tsd-kind-call-signature">destroy</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">void</span><a href="#destroy-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Unified destroy entry compatible with the kit</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">void</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="dispose"><span>dispose</span><a href="#dispose" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="dispose-1"><span class="tsd-kind-call-signature">dispose</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">void</span><a href="#dispose-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Release all resources (three mesh, drawn entities, event listeners).</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">void</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="enablebrush"><span>enable<wbr/>Brush</span><a href="#enablebrush" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="enablebrush-1"><span class="tsd-kind-call-signature">enableBrush</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">enabled</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">boolean</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#enablebrush-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Enable / disable mouse painting.</p>
+<p>When enabled it takes over left-button dragging (Cesium's camera rotation is temporarily disabled; wheel zoom still works),
+and shows a circular brush cursor hugging the terrain; disabling it restores camera interaction.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">enabled</span>: <span class="tsd-signature-type">boolean</span></span>
+<div class="tsd-comment tsd-typography"><p>true to enable, false to disable</p>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="endstroke"><span>end<wbr/>Stroke</span><a href="#endstroke" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="endstroke-1"><span class="tsd-kind-call-signature">endStroke</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#endstroke-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>End a stroke (finalizes contours and statistics)</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="exportdata"><span>export<wbr/>Data</span><a href="#exportdata" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="exportdata-1"><span class="tsd-kind-call-signature">exportData</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditSnapshot</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span><a href="#exportdata-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Export the current editing result as a payload that can be passed straight to <code>JSON.stringify</code>.</p>
+<p><strong>Why &quot;return data&quot; instead of &quot;save a file&quot;</strong>: this module runs inside the caller's page,
+so where the data ends up (a backend API, localStorage, object storage, a GIS file, the clipboard) is a business decision
+that the library should not make for the user. It therefore only produces a <strong>complete, self-contained, serializable</strong> snapshot;
+where and how long to store it, and whether to encrypt or compress it, is up to the caller. The &quot;save data&quot; button
+in the examples simply builds a download from this return value; the library ships no storage of its own.</p>
+<p>A snapshot carries more than heights: further editing needs the original terrain plus the geometry parameters to recompute cut/fill correctly,
+re-bake the slope shading and keep using the brush, so both <code>grid.base</code> and <code>grid.current</code> height fields are included
+(raw Float32, base64-encoded, bit-exact round trip), along with the polygon, area options, water / contour / texture state and brush settings.</p>
+<p>Size: with <code>segments = 160</code> a snapshot is about 277KB (two 161×161 Float32 grids after base64), roughly 180KB gzipped.
+That cost buys a lossless round trip: if you need a smaller payload, lower <code>setArea({ segments })</code>
+or use <code>getHeightField()</code> and quantize / convert to GeoTIFF yourself.</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditSnapshot</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span></h4><p>payload; null when no edit extent has been defined yet</p>
+
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-4">Example<a href="#example-4" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-3">// Store it in your own backend</span><br/><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-7">data</span><span class="hl-1"> = </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">exportData</span><span class="hl-1">()</span><br/><span class="hl-4">await</span><span class="hl-1"> </span><span class="hl-0">fetch</span><span class="hl-1">(</span><span class="hl-2">&#39;/api/terrain/1&#39;</span><span class="hl-1">, { </span><span class="hl-6">method:</span><span class="hl-1"> </span><span class="hl-2">&#39;POST&#39;</span><span class="hl-1">, </span><span class="hl-6">body:</span><span class="hl-1"> </span><span class="hl-7">JSON</span><span class="hl-1">.</span><span class="hl-0">stringify</span><span class="hl-1">(</span><span class="hl-6">data</span><span class="hl-1">) })</span><br/><br/><span class="hl-3">// or turn it into a file for the user to download (downloading is a business concern, not part of the library)</span><br/><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-7">blob</span><span class="hl-1"> = </span><span class="hl-5">new</span><span class="hl-1"> </span><span class="hl-0">Blob</span><span class="hl-1">([</span><span class="hl-7">JSON</span><span class="hl-1">.</span><span class="hl-0">stringify</span><span class="hl-1">(</span><span class="hl-6">data</span><span class="hl-1">)], { </span><span class="hl-6">type:</span><span class="hl-1"> </span><span class="hl-2">&#39;application/json&#39;</span><span class="hl-1"> })</span><br/><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-7">a</span><span class="hl-1"> = </span><span class="hl-6">document</span><span class="hl-1">.</span><span class="hl-0">createElement</span><span class="hl-1">(</span><span class="hl-2">&#39;a&#39;</span><span class="hl-1">)</span><br/><span class="hl-6">a</span><span class="hl-1">.</span><span class="hl-6">href</span><span class="hl-1"> = </span><span class="hl-7">URL</span><span class="hl-1">.</span><span class="hl-0">createObjectURL</span><span class="hl-1">(</span><span class="hl-6">blob</span><span class="hl-1">)</span><br/><span class="hl-6">a</span><span class="hl-1">.</span><span class="hl-6">download</span><span class="hl-1"> = </span><span class="hl-2">&#39;terrain.json&#39;</span><br/><span class="hl-6">a</span><span class="hl-1">.</span><span class="hl-0">click</span><span class="hl-1">()</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="finishdraw"><span>finish<wbr/>Draw</span><a href="#finishdraw" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="finishdraw-1"><span class="tsd-kind-call-signature">finishDraw</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#finishdraw-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Finish drawing manually (equivalent to double click / right click).</p>
+<p>Cancelled automatically when fewer than 3 points are placed, and <code>onError</code> is triggered.</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="getbrush"><span>get<wbr/>Brush</span><a href="#getbrush" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="getbrush-1"><span class="tsd-kind-call-signature">getBrush</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">Required</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">Omit</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditBrushOptions</span><span class="tsd-signature-symbol">,</span> <span class="tsd-signature-type">&quot;targetHeight&quot;</span><span class="tsd-signature-symbol">&gt;</span><span class="tsd-signature-symbol">&gt;</span> <span class="tsd-signature-symbol">&amp;</span> <span class="tsd-signature-symbol">{</span><br/>    <span class="tsd-kind-property">targetHeight</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span><span class="tsd-signature-symbol">;</span><br/><span class="tsd-signature-symbol">}</span><a href="#getbrush-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Read the current brush parameters</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Required</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">Omit</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditBrushOptions</span><span class="tsd-signature-symbol">,</span> <span class="tsd-signature-type">&quot;targetHeight&quot;</span><span class="tsd-signature-symbol">&gt;</span><span class="tsd-signature-symbol">&gt;</span> <span class="tsd-signature-symbol">&amp;</span> <span class="tsd-signature-symbol">{</span><br/>    <span class="tsd-kind-property">targetHeight</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span><span class="tsd-signature-symbol">;</span><br/><span class="tsd-signature-symbol">}</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="getheightfield"><span>get<wbr/>Height<wbr/>Field</span><a href="#getheightfield" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="getheightfield-1"><span class="tsd-kind-call-signature">getHeightField</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainHeightField</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span><a href="#getheightfield-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Get the current height field (Float32Array copy), for further computation in memory.</p>
+<p>Use this when you need numbers rather than serialization: it skips base64 and hands you <code>base</code> / <code>current</code> directly.
+Their difference is the cut/fill amount per vertex (negative = cut, positive = fill), which can feed contours,
+slope analysis, GeoTIFF export or your own grid format. The arrays are copies; mutating them does not affect the scene.</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainHeightField</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span></h4><p>height field; null when no edit extent has been defined yet</p>
+
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-5">Example<a href="#example-5" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-7">field</span><span class="hl-1"> = </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">getHeightField</span><span class="hl-1">()</span><br/><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-7">delta</span><span class="hl-1"> = </span><span class="hl-6">field</span><span class="hl-1">.</span><span class="hl-6">current</span><span class="hl-1">.</span><span class="hl-0">map</span><span class="hl-1">((</span><span class="hl-6">h</span><span class="hl-1">, </span><span class="hl-6">i</span><span class="hl-1">) </span><span class="hl-5">=&gt;</span><span class="hl-1"> </span><span class="hl-6">h</span><span class="hl-1"> - </span><span class="hl-6">field</span><span class="hl-1">.</span><span class="hl-6">base</span><span class="hl-1">[</span><span class="hl-6">i</span><span class="hl-1">])</span><br/><span class="hl-6">console</span><span class="hl-1">.</span><span class="hl-0">log</span><span class="hl-1">(</span><span class="hl-2">&#39;Maximum dig depth&#39;</span><span class="hl-1">, </span><span class="hl-6">Math</span><span class="hl-1">.</span><span class="hl-0">min</span><span class="hl-1">(...</span><span class="hl-6">delta</span><span class="hl-1">))</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="getpolygon"><span>get<wbr/>Polygon</span><a href="#getpolygon" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="getpolygon-1"><span class="tsd-kind-call-signature">getPolygon</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainLngLatHeight</span><span class="tsd-signature-symbol">[]</span><a href="#getpolygon-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Get the current polygon (degrees).</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainLngLatHeight</span><span class="tsd-signature-symbol">[]</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="getstats"><span>get<wbr/>Stats</span><a href="#getstats" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="getstats-1"><span class="tsd-kind-call-signature">getStats</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditStatsResult</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span><a href="#getstats-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Read the terrain statistics of the current extent: area, highest and lowest point, cut/fill volume, water elevation.</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditStatsResult</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span></h4><p>Statistics result; null when no range is set</p>
+</div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="getsurfacepatches"><span>get<wbr/>Surface<wbr/>Patches</span><a href="#getsurfacepatches" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="getsurfacepatches-1"><span class="tsd-kind-call-signature">getSurfacePatches</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-symbol">{</span><br/>    <span class="tsd-kind-property">opacity</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span><br/>    <span class="tsd-kind-property">positions</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainLngLat</span><span class="tsd-signature-symbol">[]</span><span class="tsd-signature-symbol">;</span><br/>    <span class="tsd-kind-property">tileSize</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span><br/><span class="tsd-signature-symbol">}</span><span class="tsd-signature-symbol">[]</span><a href="#getsurfacepatches-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Returns the region list (read-only copy, textures excluded)</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-symbol">{</span> <span class="tsd-kind-property">opacity</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span> <span class="tsd-kind-property">positions</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainLngLat</span><span class="tsd-signature-symbol">[]</span><span class="tsd-signature-symbol">;</span> <span class="tsd-kind-property">tileSize</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span> <span class="tsd-signature-symbol">}</span><span class="tsd-signature-symbol">[]</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="importdata"><span>import<wbr/>Data</span><a href="#importdata" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="importdata-1"><span class="tsd-kind-call-signature">importData</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">snapshot</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">string</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">TerrainEditSnapshot</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#importdata-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Load data exported by <code>exportData()</code> and restore it to an editable state.</p>
+<p>Key difference from <code>setPolygon()</code>: <strong>terrain is not sampled again</strong>. Heights are restored directly from the payload,
+so the pit is reproduced exactly even if no terrain service is configured at the moment or the original terrain has changed;
+after loading, the brush, undo, statistics, water and contours keep working, and the ground texture is re-fetched for the new extent in the background.</p>
+<p>A malformed payload (not exported by this module, version mismatch, corrupted base64, length mismatch,
+bounds not matching the polygon) throws <code>INVALID_ARGUMENT</code> instead of rendering a misplaced patch.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">snapshot</span>: <span class="tsd-signature-type">string</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">TerrainEditSnapshot</span></span>
+<div class="tsd-comment tsd-typography"><p>return value of <code>exportData()</code>, or the object obtained by <code>JSON.parse</code> on it;
+A JSON string is also accepted (e.g. the return value of <code>localStorage.getItem()</code>); it is parsed internally</p>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-6">Example<a href="#example-6" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-7">data</span><span class="hl-1"> = </span><span class="hl-4">await</span><span class="hl-1"> (</span><span class="hl-4">await</span><span class="hl-1"> </span><span class="hl-0">fetch</span><span class="hl-1">(</span><span class="hl-2">&#39;/api/terrain/1&#39;</span><span class="hl-1">)).</span><span class="hl-0">json</span><span class="hl-1">()</span><br/><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">importData</span><span class="hl-1">(</span><span class="hl-6">data</span><span class="hl-1">).</span><span class="hl-0">enableBrush</span><span class="hl-1">(</span><span class="hl-5">true</span><span class="hl-1">)</span><br/><br/><span class="hl-3">// Reading it back from localStorage works the same way</span><br/><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">importData</span><span class="hl-1">(</span><span class="hl-6">localStorage</span><span class="hl-1">.</span><span class="hl-0">getItem</span><span class="hl-1">(</span><span class="hl-2">&#39;terrain-1&#39;</span><span class="hl-1">) || </span><span class="hl-2">&#39;&#39;</span><span class="hl-1">)</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="importheightfield"><span>import<wbr/>Height<wbr/>Field</span><a href="#importheightfield" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="importheightfield-1"><span class="tsd-kind-call-signature">importHeightField</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">field</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">HeightField</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#importheightfield-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Load a height field (DEM / GeoTIFF / XYZ, etc.) as a terrain patch that can be edited further.</p>
+<p>Unlike <a href="#importdata" class="tsd-kind-method">importData</a> (which loads a snapshot produced by this library), this does not require a polygon or a snapshot structure:
+you lay a grid over the height field's <code>bounds</code> and fill in <code>base</code> / <code>current</code>.
+It is the right entry point for decoded results such as <code>geoTIFFToHeightField()</code> from <code>cesium_dev_kit/terrain</code>.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">field</span>: <span class="tsd-signature-type">HeightField</span></span>
+<div class="tsd-comment tsd-typography"><p><code>{ segments, bounds, base, current }</code> (same shape as the <code>getHeightField()</code> return value)</p>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-7">Example<a href="#example-7" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-4">import</span><span class="hl-1"> { </span><span class="hl-6">geoTIFFToHeightField</span><span class="hl-1"> } </span><span class="hl-4">from</span><span class="hl-1"> </span><span class="hl-2">&#39;cesium_dev_kit/terrain&#39;</span><br/><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-7">field</span><span class="hl-1"> = </span><span class="hl-0">geoTIFFToHeightField</span><span class="hl-1">(</span><span class="hl-6">bytes</span><span class="hl-1">)</span><br/><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">importHeightField</span><span class="hl-1">(</span><span class="hl-6">field</span><span class="hl-1">).</span><span class="hl-0">enableBrush</span><span class="hl-1">(</span><span class="hl-5">true</span><span class="hl-1">)</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="picksurface"><span>pick<wbr/>Surface</span><a href="#picksurface" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="picksurface-1"><span class="tsd-kind-call-signature">pickSurface</span><span class="tsd-signature-symbol">(</span><br/>    <span class="tsd-kind-parameter">windowPosition</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-symbol">{</span> <span class="tsd-kind-property">x</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span> <span class="tsd-kind-property">y</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span> <span class="tsd-signature-symbol">}</span><span class="tsd-signature-symbol">,</span><br/><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainSurfacePickResult</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span><a href="#picksurface-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Screen position → lng/lat and height on the edited surface (use it as the drop point for models).</p>
+<p>Differs from <code>viewer.scene.pickPosition()</code> / <code>globe.pick()</code> inside the pit:
+the original terrain under the edit area is cut away by <code>globe.clippingPolygons</code>, so those two APIs either miss inside the pit
+or hit the pit rim, missing by tens to hundreds of metres. This intersects the edit block first (ray marching + bisection),
+and only falls back to the real terrain on a miss, so pit floors and bench faces return correct points.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">windowPosition</span>: <span class="tsd-signature-symbol">{</span> <span class="tsd-kind-property">x</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span> <span class="tsd-kind-property">y</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span> <span class="tsd-signature-symbol">}</span></span>
+<div class="tsd-comment tsd-typography"><p>Screen position <code>{ x, y }</code> (e.g. <code>movement.position</code> / <code>movement.endPosition</code>)</p>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainSurfacePickResult</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span></h4><p>Landing point, or null when the ray hits no surface</p>
+
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-8">Example<a href="#example-8" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-5">new</span><span class="hl-1"> </span><span class="hl-6">Cesium</span><span class="hl-1">.</span><span class="hl-0">ScreenSpaceEventHandler</span><span class="hl-1">(</span><span class="hl-6">viewer</span><span class="hl-1">.</span><span class="hl-6">scene</span><span class="hl-1">.</span><span class="hl-6">canvas</span><span class="hl-1">).</span><span class="hl-0">setInputAction</span><span class="hl-1">((</span><span class="hl-6">m</span><span class="hl-1">) </span><span class="hl-5">=&gt;</span><span class="hl-1"> {</span><br/><span class="hl-1">  </span><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-7">hit</span><span class="hl-1"> = </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">pickSurface</span><span class="hl-1">(</span><span class="hl-6">m</span><span class="hl-1">.</span><span class="hl-6">position</span><span class="hl-1">)</span><br/><span class="hl-1">  </span><span class="hl-4">if</span><span class="hl-1"> (!</span><span class="hl-6">hit</span><span class="hl-1">) </span><span class="hl-4">return</span><br/><span class="hl-1">  </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">placeOnSurface</span><span class="hl-1">(</span><span class="hl-6">model</span><span class="hl-1">, </span><span class="hl-6">hit</span><span class="hl-1">.</span><span class="hl-6">lng</span><span class="hl-1">, </span><span class="hl-6">hit</span><span class="hl-1">.</span><span class="hl-6">lat</span><span class="hl-1">, </span><span class="hl-8">0.1</span><span class="hl-1">)</span><br/><span class="hl-1">}, </span><span class="hl-6">Cesium</span><span class="hl-1">.</span><span class="hl-6">ScreenSpaceEventType</span><span class="hl-1">.</span><span class="hl-7">LEFT_CLICK</span><span class="hl-1">)</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="placeonsurface"><span>place<wbr/>On<wbr/>Surface</span><a href="#placeonsurface" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="placeonsurface-1"><span class="tsd-kind-call-signature">placeOnSurface</span><span class="tsd-signature-symbol">(</span><br/>    <span class="tsd-kind-parameter">object3D</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">any</span><span class="tsd-signature-symbol">,</span><br/>    <span class="tsd-kind-parameter">lng</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">,</span><br/>    <span class="tsd-kind-parameter">lat</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">,</span><br/>    <span class="tsd-kind-parameter">offset</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">,</span><br/>    <span class="tsd-kind-parameter">options</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">TerrainSampleHeightOptions</span><span class="tsd-signature-symbol">,</span><br/><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#placeonsurface-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Pins a three object onto the edited terrain surface and re-clamps it whenever the terrain changes.</p>
+<p>Solves the problem of a model still floating at the pit rim after digging, or buried after filling:
+After a single call, <code>apply()</code>, <code>applyTemplate()</code>, brush painting, <code>importData()</code>,
+<code>importHeightField()</code>, <code>undo()</code> and <code>clear()</code> all re-seat the bound objects on the new surface,
+and when the camera settles and the edge stitch changes, it follows.</p>
+<p>Three usage constraints (miss one and it looks like nothing happened, not a bug):</p>
+<ol>
+<li>The object must already be in the same three scene via <code>scene.add(obj)</code>; this method only writes its <code>position</code>;</li>
+<li>three objects only. Cesium <code>Entity</code> / 3D Tiles are not part of this mesh,
+they still float over cut areas and get buried under fill (attach a clipping polygon to the tileset instead);</li>
+<li>Requires shared depth between three and Cesium (<code>fusion: 'single-context'</code> + <code>depth: 'canvas-blit'</code>),
+otherwise the edit surface hides the model entirely and no amount of accuracy shows.</li>
+</ol>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">object3D</span>: <span class="tsd-signature-type">any</span></span>
+<div class="tsd-comment tsd-typography"><p>three object to clamp to the surface (<code>THREE.Object3D</code>)</p>
+</div></li>
+<li><span><span class="tsd-kind-parameter">lng</span>: <span class="tsd-signature-type">number</span></span>
+<div class="tsd-comment tsd-typography"><p>Placement longitude (degrees)</p>
+</div></li>
+<li><span><span class="tsd-kind-parameter">lat</span>: <span class="tsd-signature-type">number</span></span>
+<div class="tsd-comment tsd-typography"><p>Placement latitude (degrees)</p>
+</div></li>
+<li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">offset</span>: <span class="tsd-signature-type">number</span></span>
+<div class="tsd-comment tsd-typography"><p>Vertical offset from the surface in metres, default 0; use 0.05~0.2 when the model origin sits on its base to avoid z-fighting</p>
+</div></li>
+<li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <span class="tsd-signature-type">TerrainSampleHeightOptions</span></span>
+<div class="tsd-comment tsd-typography"><p>Sampling mode and radius (use <code>footprint</code> + <code>mode: 'max'</code> on steps and slopes)</p>
+<ul>
+<li><code>mode</code>(<code>TerrainSurfaceSampleMode</code>): Sampling mode, default <code>bilinear</code> (matches the interpolated mesh surface)</li>
+<li><code>footprint</code>(<code>number</code>): Sampling radius in metres, default 0 (centre point only).</li>
+</ul>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-9">Example<a href="#example-9" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-6">scene</span><span class="hl-1">.</span><span class="hl-0">add</span><span class="hl-1">(</span><span class="hl-6">model</span><span class="hl-1">)</span><br/><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">placeOnSurface</span><span class="hl-1">(</span><span class="hl-6">model</span><span class="hl-1">, </span><span class="hl-8">117.1</span><span class="hl-1">, </span><span class="hl-8">36.25</span><span class="hl-1">, </span><span class="hl-8">0.1</span><span class="hl-1">, { </span><span class="hl-6">footprint:</span><span class="hl-1"> </span><span class="hl-8">6</span><span class="hl-1">, </span><span class="hl-6">mode:</span><span class="hl-1"> </span><span class="hl-2">&#39;max&#39;</span><span class="hl-1"> })</span><br/><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">apply</span><span class="hl-1">({ </span><span class="hl-6">mode:</span><span class="hl-1"> </span><span class="hl-2">&#39;sink&#39;</span><span class="hl-1">, </span><span class="hl-6">depth:</span><span class="hl-1"> </span><span class="hl-8">60</span><span class="hl-1">, </span><span class="hl-6">stepHeight:</span><span class="hl-1"> </span><span class="hl-8">6</span><span class="hl-1"> }) </span><span class="hl-3">// the model drops with the pit floor</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="refreshtexture"><span>refresh<wbr/>Texture</span><a href="#refreshtexture" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="refreshtexture-1"><span class="tsd-kind-call-signature">refreshTexture</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span><a href="#refreshtexture-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Rebuild the ground texture (e.g. after switching the imagery layer or changing the extent).</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="removesurfacepatch"><span>remove<wbr/>Surface<wbr/>Patch</span><a href="#removesurfacepatch" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="removesurfacepatch-1"><span class="tsd-kind-call-signature">removeSurfacePatch</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">index</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#removesurfacepatch-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Removes region #index (insertion order, 0-based)</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">index</span>: <span class="tsd-signature-type">number</span></span></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="runplan"><span>run<wbr/>Plan</span><a href="#runplan" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="runplan-1"><span class="tsd-kind-call-signature">runPlan</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">plan</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">any</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span><a href="#runplan-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Runs a terrain plan (a serialisable step list).</p>
+<p>Each step maps to an instance method: <code>polygon</code> → <code>setPolygon()</code>, <code>apply</code> → <code>apply()</code>,
+<code>template</code> → <code>applyTemplate()</code>、<code>water</code> / <code>contour</code> / <code>floor</code> / <code>wall</code> / <code>patch</code> /
+<code>clearPatches</code> / <code>clearMaterials</code> / <code>undo</code> / <code>clear</code> map to the methods of the same name.
+Returns a Promise because the first <code>polygon</code> step samples terrain.</p>
+<p><strong>Why this entry point exists</strong>: the deformation math exists once (<code>deformTerrain()</code> / <code>applyTerrainTemplate()</code>).
+Letting an AI, a backend or a low-code config compute the height field itself means re-implementing benched excavation in a second place;
+sooner or later you get two different pits. External callers only produce the step list; execution still goes through the single code path in the library.</p>
+<p>Plans are validated in <code>terrain/terrainPlan.ts</code>: unknown <code>op</code>, missing fields, out-of-range coordinates,
+or a deformation before any area: all throw <code>INVALID_ARGUMENT</code> before execution, naming the step.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">plan</span>: <span class="tsd-signature-type">any</span></span>
+<div class="tsd-comment tsd-typography"><p>Plan object, step array, or their JSON string</p>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-10">Example<a href="#example-10" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-3">// One command from an AI: outline a plot, dig 60 m, pave the floor with gravel</span><br/><span class="hl-4">await</span><span class="hl-1"> </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">runPlan</span><span class="hl-1">({</span><br/><span class="hl-1">  </span><span class="hl-6">kind:</span><span class="hl-1"> </span><span class="hl-2">&#39;cesium-dev-kit/terrain-plan&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">  </span><span class="hl-6">version:</span><span class="hl-1"> </span><span class="hl-8">1</span><span class="hl-1">,</span><br/><span class="hl-1">  </span><span class="hl-6">steps:</span><span class="hl-1"> [</span><br/><span class="hl-1">    { </span><span class="hl-6">op:</span><span class="hl-1"> </span><span class="hl-2">&#39;polygon&#39;</span><span class="hl-1">, </span><span class="hl-6">positions:</span><span class="hl-1"> [[</span><span class="hl-8">117.095</span><span class="hl-1">, </span><span class="hl-8">36.245</span><span class="hl-1">], [</span><span class="hl-8">117.105</span><span class="hl-1">, </span><span class="hl-8">36.245</span><span class="hl-1">], [</span><span class="hl-8">117.105</span><span class="hl-1">, </span><span class="hl-8">36.255</span><span class="hl-1">]] },</span><br/><span class="hl-1">    { </span><span class="hl-6">op:</span><span class="hl-1"> </span><span class="hl-2">&#39;apply&#39;</span><span class="hl-1">, </span><span class="hl-6">mode:</span><span class="hl-1"> </span><span class="hl-2">&#39;sink&#39;</span><span class="hl-1">, </span><span class="hl-6">depth:</span><span class="hl-1"> </span><span class="hl-8">60</span><span class="hl-1">, </span><span class="hl-6">stepHeight:</span><span class="hl-1"> </span><span class="hl-8">6</span><span class="hl-1">, </span><span class="hl-6">waterLevel:</span><span class="hl-1"> </span><span class="hl-2">&#39;auto&#39;</span><span class="hl-1"> },</span><br/><span class="hl-1">    { </span><span class="hl-6">op:</span><span class="hl-1"> </span><span class="hl-2">&#39;floor&#39;</span><span class="hl-1">, </span><span class="hl-6">source:</span><span class="hl-1"> </span><span class="hl-2">&#39;/tex/gravel.jpg&#39;</span><span class="hl-1">, </span><span class="hl-6">tileSize:</span><span class="hl-1"> </span><span class="hl-8">30</span><span class="hl-1"> }</span><br/><span class="hl-1">  ]</span><br/><span class="hl-1">})</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="sampleheight"><span>sample<wbr/>Height</span><a href="#sampleheight" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="sampleheight-1"><span class="tsd-kind-call-signature">sampleHeight</span><span class="tsd-signature-symbol">(</span><br/>    <span class="tsd-kind-parameter">lng</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">,</span><br/>    <span class="tsd-kind-parameter">lat</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">,</span><br/>    <span class="tsd-kind-parameter">options</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">TerrainSampleHeightOptions</span><span class="tsd-signature-symbol">,</span><br/><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span><a href="#sampleheight-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Returns the height of the edited surface at a lng/lat (metres, ellipsoidal).</p>
+<p>This is the only height entry point external code should use; pit floors, slopes and benches all follow <strong>the surface actually drawn on screen</strong>
+Computed by bilinear grid interpolation minus the global <code>settle</code> offset and the edge <code>_stitch</code> correction,
+so placing models with it never leaves them hovering at the pit rim the way raw-terrain heights would.</p>
+<p>Three return cases matter:</p>
+<ul>
+<li>inside the edit grid: the edited height;</li>
+<li>outside the grid (or no area defined yet): falls back to the real terrain height (<code>globe.getHeight</code>),
+it varies with LOD (the same hill can be a metre or two lower at coarse LOD), so use it as a fallback only;</li>
+<li>terrain tiles not ready and no value outside the grid: returns <code>null</code>. <strong>Never treat <code>null</code> as 0</strong>.</li>
+</ul>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">lng</span>: <span class="tsd-signature-type">number</span></span>
+<div class="tsd-comment tsd-typography"><p>Longitude (degrees)</p>
+</div></li>
+<li><span><span class="tsd-kind-parameter">lat</span>: <span class="tsd-signature-type">number</span></span>
+<div class="tsd-comment tsd-typography"><p>Latitude (degrees)</p>
+</div></li>
+<li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <span class="tsd-signature-type">TerrainSampleHeightOptions</span></span>
+<div class="tsd-comment tsd-typography"><p>Sampling mode and radius</p>
+<ul>
+<li><code>mode</code>(<code>TerrainSurfaceSampleMode</code>): Sampling mode, default <code>bilinear</code> (matches the interpolated mesh surface)</li>
+<li><code>footprint</code>(<code>number</code>): Sampling radius in metres, default 0 (centre point only).</li>
+</ul>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">number</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span></h4><p>Surface height in metres, or null when unavailable</p>
+
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-11">Example<a href="#example-11" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-7">h</span><span class="hl-1"> = </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">sampleHeight</span><span class="hl-1">(</span><span class="hl-8">117.1</span><span class="hl-1">, </span><span class="hl-8">36.25</span><span class="hl-1">)</span><br/><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-7">wide</span><span class="hl-1"> = </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">sampleHeight</span><span class="hl-1">(</span><span class="hl-8">117.1</span><span class="hl-1">, </span><span class="hl-8">36.25</span><span class="hl-1">, { </span><span class="hl-6">footprint:</span><span class="hl-1"> </span><span class="hl-8">8</span><span class="hl-1">, </span><span class="hl-6">mode:</span><span class="hl-1"> </span><span class="hl-2">&#39;max&#39;</span><span class="hl-1"> })</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="setarea"><span>set<wbr/>Area</span><a href="#setarea" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="setarea-1"><span class="tsd-kind-call-signature">setArea</span><span class="tsd-signature-symbol">(</span><br/>    <span class="tsd-kind-parameter">center</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">any</span><span class="tsd-signature-symbol">,</span><br/>    <span class="tsd-kind-parameter">options</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">TerrainEditAreaOptions</span><span class="tsd-signature-symbol">,</span><br/><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span><a href="#setarea-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Open a terrain editing area in place that can be painted continuously (without drawing a polygon first).</p>
+<p>The area is a square of <code>size</code> metres, subdivided into a regular grid of <code>segments</code>,
+with <code>feather</code> metres of feathering along the edge, so brushing at the boundary never produces a cliff.
+Once created, <code>enableBrush()</code> plus mouse dragging paints continuously just like a terrain brush.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">center</span>: <span class="tsd-signature-type">any</span></span>
+<div class="tsd-comment tsd-typography"><p>area center: <code>[lng, lat]</code> / <code>{lng, lat}</code> / <code>Cartesian3</code></p>
+</div></li>
+<li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <span class="tsd-signature-type">TerrainEditAreaOptions</span></span>
+<div class="tsd-comment tsd-typography"><p>area size and grid resolution</p>
+<ul>
+<li><code>size</code>(<code>number</code>): Area side length (m), default 2000</li>
+<li><code>segments</code>(<code>number</code>): Subdivisions per side, default 160</li>
+<li><code>feather</code>(<code>number</code>): Edge transition width (m), default 80</li>
+<li><code>texture</code>(<code>boolean</code>): Whether to use imagery as the ground texture, default true</li>
+<li><code>fillHoles</code>(<code>boolean</code>): Whether to fill inner holes enclosed by the area, default true (see setPolygon)</li>
+<li><code>cutSurface</code>(<code>boolean</code>): Whether to enable the procedural rock and soil material, default true.</li>
+</ul>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-12">Example<a href="#example-12" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-3">// Lay out a 2km, 160x160 editable patch centred on the current view</span><br/><span class="hl-4">await</span><span class="hl-1"> </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">setArea</span><span class="hl-1">([</span><span class="hl-8">117.1</span><span class="hl-1">, </span><span class="hl-8">36.25</span><span class="hl-1">], { </span><span class="hl-6">size:</span><span class="hl-1"> </span><span class="hl-8">2000</span><span class="hl-1">, </span><span class="hl-6">segments:</span><span class="hl-1"> </span><span class="hl-8">160</span><span class="hl-1"> })</span><br/><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">setBrush</span><span class="hl-1">({ </span><span class="hl-6">mode:</span><span class="hl-1"> </span><span class="hl-2">&#39;lower&#39;</span><span class="hl-1">, </span><span class="hl-6">radius:</span><span class="hl-1"> </span><span class="hl-8">150</span><span class="hl-1">, </span><span class="hl-6">maxDelta:</span><span class="hl-1"> </span><span class="hl-8">3</span><span class="hl-1"> }).</span><span class="hl-0">enableBrush</span><span class="hl-1">(</span><span class="hl-5">true</span><span class="hl-1">)</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="setbrush"><span>set<wbr/>Brush</span><a href="#setbrush" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="setbrush-1"><span class="tsd-kind-call-signature">setBrush</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">options</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">TerrainEditBrushOptions</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#setbrush-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Set the brush options (without affecting terrain already painted).</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <span class="tsd-signature-type">TerrainEditBrushOptions</span></span>
+<div class="tsd-comment tsd-typography"><p>mode, radius, step drop, target height</p>
+<ul>
+<li><code>mode</code>(<code>TerrainBrushMode</code>): Brush mode, default <code>lower</code> (sink)</li>
+<li><code>radius</code>(<code>number</code>): Brush radius (m), default 110</li>
+<li><code>strength</code>(<code>number</code>): Fraction of the way towards the target elevation, 0~1, default 1 (flatten in one step).</li>
+<li><code>hardness</code>(<code>number</code>): Fraction of the radius taken by the flatten core, 0~1, default 0.9: the platform almost fills the brush, leaving only a narrow face at the edge</li>
+<li><code>roughness</code>(<code>number</code>): Pit mouth irregularity 0~1, default 0.28.</li>
+<li><code>maxDelta</code>(<code>number</code>): Drop of one step (m), default 3.</li>
+<li><code>strokeLimit</code>(<code>number</code>): Cumulative cap within one stroke (<code>maxDelta × strokeLimit</code>).</li>
+<li><code>targetHeight</code>(<code>number | null</code>): Target elevation for <code>level</code> mode (m); defaults to the original terrain height where the stroke started</li>
+</ul>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-13">Example<a href="#example-13" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">setBrush</span><span class="hl-1">({ </span><span class="hl-6">mode:</span><span class="hl-1"> </span><span class="hl-2">&#39;level&#39;</span><span class="hl-1">, </span><span class="hl-6">radius:</span><span class="hl-1"> </span><span class="hl-8">200</span><span class="hl-1">, </span><span class="hl-6">targetHeight:</span><span class="hl-1"> </span><span class="hl-8">900</span><span class="hl-1"> })</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="setcontourvisible"><span>set<wbr/>Contour<wbr/>Visible</span><a href="#setcontourvisible" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="setcontourvisible-1"><span class="tsd-kind-call-signature">setContourVisible</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">visible</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">boolean</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#setcontourvisible-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Show / hide the step contours (cyan grid lines).</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">visible</span>: <span class="tsd-signature-type">boolean</span></span>
+<div class="tsd-comment tsd-typography"><p>true to show, false to hide</p>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="setcutsurfaceenabled"><span>set<wbr/>Cut<wbr/>Surface<wbr/>Enabled</span><a href="#setcutsurfaceenabled" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="setcutsurfaceenabled-1"><span class="tsd-kind-call-signature">setCutSurfaceEnabled</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">enabled</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">boolean</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#setcutsurfaceenabled-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Whether to overlay the procedural rock and soil material on cut/fill faces (default true).</p>
+<p>Satellite imagery on steep walls is a top-down orthophoto, so near-vertical faces are blurred; when enabled, a 3D noise rock/soil layer is blended over the imagery according to slope + cut/fill depth, which looks more like a real excavation face. Gentle slopes keep the imagery.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">enabled</span>: <span class="tsd-signature-type">boolean</span></span></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-14">Example<a href="#example-14" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">setCutSurfaceEnabled</span><span class="hl-1">(</span><span class="hl-5">false</span><span class="hl-1">)</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="setfloormaterial"><span>set<wbr/>Floor<wbr/>Material</span><a href="#setfloormaterial" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="setfloormaterial-1"><span class="tsd-kind-call-signature">setFloorMaterial</span><span class="tsd-signature-symbol">(</span><br/>    <span class="tsd-kind-parameter">source</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">any</span><span class="tsd-signature-symbol">,</span><br/>    <span class="tsd-kind-parameter">options</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">TerrainMaterialOptions</span><span class="tsd-signature-symbol">,</span><br/><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span><a href="#setfloormaterial-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Replaces the material of <strong>near-horizontal faces</strong> (pit floor, terrace top, flat ground).</p>
+<p>Compared with <code>setCutSurface()</code>: that one is the built-in procedural rock and only toggles on/off and colour;
+Accepts any texture: both the sunk pit floor and the raised block top get replaced.
+Vertical faces (pit walls, bench sides) are untouched; use <code>setWallMaterial()</code> for those.</p>
+<p>Applied only where the ground was <strong>actually cut or filled</strong> (delta &gt; 2m): untouched flat ground inside the area keeps its imagery;
+Flat vs. vertical is decided by the height field's real slope (below ~12° counts as flat, above ~24° as vertical),
+Does not rely on vertex normals: normals are averaged with the neighbouring gentle slopes, which makes steep walls read as flat.</p>
+<p>Independent of the imagery texture: it also works in the vertex-colour mode of <code>setTextureEnabled(false)</code>.</p>
+<p><code>tileSize</code> is how many metres one repeat covers, not a repeat count: a 2.4km site at 8m is 300 repeats,
+each screen pixel spans dozens of repeats and blurs into a regular grid. Use 30m or more to see the texture itself;
+fades to the texture's average colour in the distance, so moiré never weaves a grid.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">source</span>: <span class="tsd-signature-type">any</span></span>
+<div class="tsd-comment tsd-typography"><p>Texture: URL / <code>Blob</code> / <code>File</code> / <code>HTMLImageElement</code> / <code>Canvas</code> / <code>THREE.Texture</code>; pass <code>null</code> to restore</p>
+</div></li>
+<li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <span class="tsd-signature-type">TerrainMaterialOptions</span></span>
+<div class="tsd-comment tsd-typography"><p><code>tileSize</code> (m per repeat, default 8), <code>strength</code>, <code>projection</code>, <code>respectPatches</code></p>
+<ul>
+<li><code>tileSize</code>(<code>number</code>): Tile size: how many metres one texture repeat covers, default 8.</li>
+<li><code>strength</code>(<code>number</code>): Blend strength 0~1, default 1 (fully replaces the original material)</li>
+<li><code>projection</code>(<code>'planar' | 'triplanar'</code>): Projection, default <code>planar</code> for <code>floor</code> and <code>triplanar</code> for <code>wall</code>.</li>
+<li><code>respectPatches</code>(<code>boolean</code>): Whether hand-painted regions override it, default true.</li>
+</ul>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-15">Example<a href="#example-15" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-4">await</span><span class="hl-1"> </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">setFloorMaterial</span><span class="hl-1">(</span><span class="hl-2">&#39;/textures/grass.jpg&#39;</span><span class="hl-1">, { </span><span class="hl-6">tileSize:</span><span class="hl-1"> </span><span class="hl-8">30</span><span class="hl-1"> })</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="setpolygon"><span>set<wbr/>Polygon</span><a href="#setpolygon" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="setpolygon-1"><span class="tsd-kind-call-signature">setPolygon</span><span class="tsd-signature-symbol">(</span><br/>    <span class="tsd-kind-parameter">positions</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">any</span><span class="tsd-signature-symbol">[]</span><span class="tsd-signature-symbol">,</span><br/>    <span class="tsd-kind-parameter">options</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-symbol">{</span> <span class="tsd-kind-property">fillHoles</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">boolean</span><span class="tsd-signature-symbol">;</span> <span class="tsd-kind-property">segments</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span> <span class="tsd-kind-property">slopeWidth</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span> <span class="tsd-signature-symbol">}</span><span class="tsd-signature-symbol">,</span><br/><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span><a href="#setpolygon-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Specify the polygon extent directly (without drawing it with the mouse).</p>
+<p>Creation samples the real terrain height over the grid, hence the Promise;
+when sampling fails (e.g. no terrain configured) it degrades to a flat plane at elevation 0.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">positions</span>: <span class="tsd-signature-type">any</span><span class="tsd-signature-symbol">[]</span></span>
+<div class="tsd-comment tsd-typography"><p>Polygon vertices; accepts <code>[lng, lat]</code> / <code>{lng, lat}</code> / Cartesian3</p>
+</div></li>
+<li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <span class="tsd-signature-symbol">{</span> <span class="tsd-kind-property">fillHoles</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">boolean</span><span class="tsd-signature-symbol">;</span> <span class="tsd-kind-property">segments</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span> <span class="tsd-kind-property">slopeWidth</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span> <span class="tsd-signature-symbol">}</span></span>
+<div class="tsd-comment tsd-typography"><p>Grid resolution and related options</p>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-16">Example<a href="#example-16" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-4">await</span><span class="hl-1"> </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">setPolygon</span><span class="hl-1">([</span><br/><span class="hl-1">  [</span><span class="hl-8">117.095</span><span class="hl-1">, </span><span class="hl-8">36.245</span><span class="hl-1">],</span><br/><span class="hl-1">  [</span><span class="hl-8">117.105</span><span class="hl-1">, </span><span class="hl-8">36.245</span><span class="hl-1">],</span><br/><span class="hl-1">  [</span><span class="hl-8">117.105</span><span class="hl-1">, </span><span class="hl-8">36.255</span><span class="hl-1">],</span><br/><span class="hl-1">  [</span><span class="hl-8">117.095</span><span class="hl-1">, </span><span class="hl-8">36.255</span><span class="hl-1">]</span><br/><span class="hl-1">])</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="settextureenabled"><span>set<wbr/>Texture<wbr/>Enabled</span><a href="#settextureenabled" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="settextureenabled-1"><span class="tsd-kind-call-signature">setTextureEnabled</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">enabled</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">boolean</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#settextureenabled-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Whether to show the edit area with imagery texture (default true).</p>
+<p>When enabled it requests tiles from the current imagery layer and drapes the ground texture over the edit area,
+so excavated ground keeps its natural colour instead of being a solid-colour mesh.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">enabled</span>: <span class="tsd-signature-type">boolean</span></span></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="setwallmaterial"><span>set<wbr/>Wall<wbr/>Material</span><a href="#setwallmaterial" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="setwallmaterial-1"><span class="tsd-kind-call-signature">setWallMaterial</span><span class="tsd-signature-symbol">(</span><br/>    <span class="tsd-kind-parameter">source</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">any</span><span class="tsd-signature-symbol">,</span><br/>    <span class="tsd-kind-parameter">options</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">TerrainMaterialOptions</span><span class="tsd-signature-symbol">,</span><br/><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span><a href="#setwallmaterial-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Replaces the material of <strong>steep faces</strong> (pit walls, bench sides, terrace sides).</p>
+<p>Uses triplanar projection by default so vertical faces are not stretched into stripes.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">source</span>: <span class="tsd-signature-type">any</span></span>
+<div class="tsd-comment tsd-typography"><p>Texture source; pass <code>null</code> to restore</p>
+</div></li>
+<li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <span class="tsd-signature-type">TerrainMaterialOptions</span></span>
+<div class="tsd-comment tsd-typography"><p><code>tileSize</code> default 8, <code>projection</code> default <code>triplanar</code></p>
+<ul>
+<li><code>tileSize</code>(<code>number</code>): Tile size: how many metres one texture repeat covers, default 8.</li>
+<li><code>strength</code>(<code>number</code>): Blend strength 0~1, default 1 (fully replaces the original material)</li>
+<li><code>projection</code>(<code>'planar' | 'triplanar'</code>): Projection, default <code>planar</code> for <code>floor</code> and <code>triplanar</code> for <code>wall</code>.</li>
+<li><code>respectPatches</code>(<code>boolean</code>): Whether hand-painted regions override it, default true.</li>
+</ul>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">TerrainEditInstance</span><span class="tsd-signature-symbol">&gt;</span></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-example">
+<h4 class="tsd-anchor-link" id="example-17">Example<a href="#example-17" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><pre><code class="ts"><span class="hl-4">await</span><span class="hl-1"> </span><span class="hl-6">terrainEdit</span><span class="hl-1">.</span><span class="hl-0">setWallMaterial</span><span class="hl-1">(</span><span class="hl-2">&#39;/textures/rock.jpg&#39;</span><span class="hl-1">, { </span><span class="hl-6">tileSize:</span><span class="hl-1"> </span><span class="hl-8">12</span><span class="hl-1"> })</span>
+</code><button type="button">Copy</button></pre>
+
+</div></div></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="setwaterlevel"><span>set<wbr/>Water<wbr/>Level</span><a href="#setwaterlevel" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="setwaterlevel-1"><span class="tsd-kind-call-signature">setWaterLevel</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">level</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;auto&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#setwaterlevel-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Set the water level and redraw immediately.</p>
+<p>0~1 is a fraction of the pit depth, measured by how much was actually cut away this time
+so a large area on a mountainside with hundreds of metres of relief won't lift the water to
+mid-slope; <code>'auto'</code> equals 0.6. Values above 1 are taken as an absolute elevation in metres.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">level</span>: <span class="tsd-signature-type">number</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;auto&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">null</span></span>
+<div class="tsd-comment tsd-typography"><p>Relative water level (0-1) / absolute elevation (m) / 'auto' / null</p>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="strokeat"><span>stroke<wbr/>At</span><a href="#strokeat" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="strokeat-1"><span class="tsd-kind-call-signature">strokeAt</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">lng</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">,</span> <span class="tsd-kind-parameter">lat</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#strokeat-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Paint manually: calling it repeatedly within one stroke draws a continuous track (equivalent to holding and dragging).</p>
+<p>It is only merged into a single undo step when called between <code>beginStroke()</code> and <code>endStroke()</code>.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">lng</span>: <span class="tsd-signature-type">number</span></span>
+<div class="tsd-comment tsd-typography"><p>Longitude</p>
+</div></li>
+<li><span><span class="tsd-kind-parameter">lat</span>: <span class="tsd-signature-type">number</span></span>
+<div class="tsd-comment tsd-typography"><p>Latitude</p>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="undo"><span>undo</span><a href="#undo" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="undo-1"><span class="tsd-kind-call-signature">undo</span><span class="tsd-signature-symbol">()</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#undo-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Undo the last deformation (up to 20 steps are kept).</p>
+</div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="unplaceonsurface"><span>unplace<wbr/>On<wbr/>Surface</span><a href="#unplaceonsurface" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="unplaceonsurface-1"><span class="tsd-kind-call-signature">unplaceOnSurface</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">object3D</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">any</span><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">TerrainEditInstance</span><a href="#unplaceonsurface-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Removes an object's surface binding (it stays in the scene and its position is left alone).</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">object3D</span>: <span class="tsd-signature-type">any</span></span>
+<div class="tsd-comment tsd-typography"><p>the three object previously passed to <code>placeOnSurface()</code></p>
+</div></li></ul></div>
+<h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">TerrainEditInstance</span></h4></div></li></ul></section></section></details></div>
+<div class="col-sidebar">
+<div class="page-menu">
+<div class="tsd-navigation settings">
+<details class="tsd-accordion"><summary class="tsd-accordion-summary"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>
+<h3>Settings</h3></summary>
+<div class="tsd-accordion-details">
+<div class="tsd-filter-visibility"><span class="settings-label">Member Visibility</span>
+<ul id="tsd-filter-options">
+<li class="tsd-filter-item"><label class="tsd-filter-input"><input type="checkbox" id="tsd-filter-protected" name="protected"/><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect class="tsd-checkbox-background" width="30" height="30" x="1" y="1" rx="6" fill="none"></rect><path class="tsd-checkbox-checkmark" d="M8.35422 16.8214L13.2143 21.75L24.6458 10.25" stroke="none" stroke-width="3.5" stroke-linejoin="round" fill="none"></path></svg><span>Protected</span></label></li>
+<li class="tsd-filter-item"><label class="tsd-filter-input"><input type="checkbox" id="tsd-filter-inherited" name="inherited" checked/><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect class="tsd-checkbox-background" width="30" height="30" x="1" y="1" rx="6" fill="none"></rect><path class="tsd-checkbox-checkmark" d="M8.35422 16.8214L13.2143 21.75L24.6458 10.25" stroke="none" stroke-width="3.5" stroke-linejoin="round" fill="none"></path></svg><span>Inherited</span></label></li></ul></div>
+<div class="tsd-theme-toggle"><label class="settings-label" for="tsd-theme">Theme</label><select id="tsd-theme"><option value="os">OS</option><option value="light">Light</option><option value="dark">Dark</option></select></div></div></details></div>
+<details open class="tsd-accordion tsd-page-navigation"><summary class="tsd-accordion-summary"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>
+<h3>On This Page</h3></summary>
+<div class="tsd-accordion-details"><a href="#implementation-approach"><span>Implementation approach</span></a>
+<details open class="tsd-accordion tsd-page-navigation-section"><summary class="tsd-accordion-summary" data-key="section-Methods"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>Methods</summary>
+<div><a href="#addsurfacepatch"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>add<wbr/>Surface<wbr/>Patch</span></a><a href="#apply"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>apply</span></a><a href="#applytemplate"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>apply<wbr/>Template</span></a><a href="#begindraw"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>begin<wbr/>Draw</span></a><a href="#beginstroke"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>begin<wbr/>Stroke</span></a><a href="#canceldraw"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>cancel<wbr/>Draw</span></a><a href="#clear"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>clear</span></a><a href="#clearsurfacematerials"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>clear<wbr/>Surface<wbr/>Materials</span></a><a href="#clearsurfacepatches"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>clear<wbr/>Surface<wbr/>Patches</span></a><a href="#destroy"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>destroy</span></a><a href="#dispose"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>dispose</span></a><a href="#enablebrush"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>enable<wbr/>Brush</span></a><a href="#endstroke"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>end<wbr/>Stroke</span></a><a href="#exportdata"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>export<wbr/>Data</span></a><a href="#finishdraw"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>finish<wbr/>Draw</span></a><a href="#getbrush"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>get<wbr/>Brush</span></a><a href="#getheightfield"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>get<wbr/>Height<wbr/>Field</span></a><a href="#getpolygon"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>get<wbr/>Polygon</span></a><a href="#getstats"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>get<wbr/>Stats</span></a><a href="#getsurfacepatches"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>get<wbr/>Surface<wbr/>Patches</span></a><a href="#importdata"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>import<wbr/>Data</span></a><a href="#importheightfield"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>import<wbr/>Height<wbr/>Field</span></a><a href="#picksurface"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>pick<wbr/>Surface</span></a><a href="#placeonsurface"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>place<wbr/>On<wbr/>Surface</span></a><a href="#refreshtexture"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>refresh<wbr/>Texture</span></a><a href="#removesurfacepatch"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>remove<wbr/>Surface<wbr/>Patch</span></a><a href="#runplan"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>run<wbr/>Plan</span></a><a href="#sampleheight"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>sample<wbr/>Height</span></a><a href="#setarea"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Area</span></a><a href="#setbrush"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Brush</span></a><a href="#setcontourvisible"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Contour<wbr/>Visible</span></a><a href="#setcutsurfaceenabled"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Cut<wbr/>Surface<wbr/>Enabled</span></a><a href="#setfloormaterial"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Floor<wbr/>Material</span></a><a href="#setpolygon"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Polygon</span></a><a href="#settextureenabled"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Texture<wbr/>Enabled</span></a><a href="#setwallmaterial"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Wall<wbr/>Material</span></a><a href="#setwaterlevel"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>set<wbr/>Water<wbr/>Level</span></a><a href="#strokeat"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>stroke<wbr/>At</span></a><a href="#undo"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>undo</span></a><a href="#unplaceonsurface"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>unplace<wbr/>On<wbr/>Surface</span></a></div></details></div></details></div>
+<div class="site-menu">
+<nav id="tsd-sidebar-links" class="tsd-navigation"><a href="https://github.com/dengxiaoning/cesium_dev_kit" class="tsd-nav-link">GitHub</a><a href="/cesium_dev_kit/examples/" class="tsd-nav-link">Examples</a><a href="/cesium_dev_kit/demo/?auto=1" class="tsd-nav-link">Live Demo</a><a href="/cesium_dev_kit/" class="tsd-nav-link">中文</a></nav>
+<nav class="tsd-navigation"><a href="../modules.html">cesium_dev_kit - v1.9.0</a>
+<ul class="tsd-small-nested-navigation" id="tsd-nav-container">
+<li>Loading...</li></ul></nav></div></div></div><footer>
+<p class="tsd-generator">Generated using <a href="https://typedoc.org/" target="_blank">TypeDoc</a></p></footer>
+<div class="overlay"></div></body></html>
