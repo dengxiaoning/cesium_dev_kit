@@ -76,6 +76,71 @@
         开挖面岩土（陡壁更自然）
       </label>
 
+      <div class="group-title">材质替换</div>
+      <div class="row material-row">
+        <span class="material-label">坑底 / 平顶</span>
+        <button class="btn mini" :disabled="!ready" @click="pickMaterial('floor')">上传</button>
+        <button class="btn ghost mini" :disabled="!floorFile" @click="clearMaterial('floor')">清除</button>
+        <span class="material-name" :title="floorName">{{ floorName || '用影像' }}</span>
+      </div>
+      <div class="row material-row">
+        <span class="material-label">坑壁 / 立面</span>
+        <button class="btn mini" :disabled="!ready" @click="pickMaterial('wall')">上传</button>
+        <button class="btn ghost mini" :disabled="!wallFile" @click="clearMaterial('wall')">清除</button>
+        <span class="material-name" :title="wallName">{{ wallName || '用岩土' }}</span>
+      </div>
+      <div class="row material-row">
+        <span class="material-label">手绘区域</span>
+        <button class="btn mini" :disabled="!ready" @click="pickMaterial('patch')">选贴图</button>
+        <button class="btn mini" :class="{ active: drawingPatch }" :disabled="!ready || !patchFile" @click="togglePatchDraw">
+          {{ drawingPatch ? '绘制中' : '画区域' }}
+        </button>
+        <button class="btn ghost mini" :disabled="!patchCount" @click="clearPatches">清空</button>
+        <span class="material-name" :title="patchName">{{ patchName || '未选贴图' }}</span>
+      </div>
+
+      <div class="slider">
+        <label>材质平铺尺寸 <b>{{ materialTileSize }} m</b></label>
+        <input type="range" min="4" max="200" step="2" v-model.number="materialTileSize" @change="reapplyMaterials" />
+        <span class="hint">一块贴图覆盖多少米。2.4km 的场地建议 30m 以上；数值太小时远景会糊成一片小格子</span>
+      </div>
+
+      <div class="group-title">模型拖拽测试</div>
+      <div class="row">
+        <button class="btn" :disabled="!ready" @click="toggleTestBox">{{ boxAdded ? '移除盒子' : '放置盒子' }}</button>
+        <button class="btn ghost" :disabled="!boxAdded" @click="resetBoxToCenter">回中心</button>
+        <button class="btn mini" :class="{ active: boxDragMode }" :disabled="!boxAdded" @click="setBoxDragMode(!boxDragMode)">
+          {{ boxDragMode ? '拖拽中' : '拖拽' }}
+        </button>
+      </div>
+      <div class="slider" v-if="boxAdded">
+        <label>盒子边长 <b>{{ boxSize }} m</b></label>
+        <input type="range" min="20" max="300" step="10" v-model.number="boxSize" @change="resizeBox" />
+        <span class="hint">拖拽开启后左键点哪贴哪（不必点中盒子）；右键转视角</span>
+      </div>
+      <div class="box-readout" v-if="boxInfo">
+        <span :class="boxInfo.edited ? 'tag-edit' : 'tag-real'">{{ boxInfo.edited ? '编辑面' : '真实地形' }}</span>
+        <b>{{ boxInfo.lng.toFixed(6) }}, {{ boxInfo.lat.toFixed(6) }}</b>
+        <b>底面 {{ boxInfo.height.toFixed(1) }} m</b>
+      </div>
+
+      <div class="group-title">计划回放</div>
+      <div class="row">
+        <button class="btn ghost" :disabled="!ready" @click="fillDemoPlan">填示例</button>
+        <button class="btn" :disabled="!ready" @click="runPlanText">执行计划</button>
+      </div>
+      <textarea
+        class="plan-text"
+        v-model="planText"
+        spellcheck="false"
+        placeholder='粘贴 AI 产出的计划 JSON：{ "kind": "cesium-dev-kit/terrain-plan", "steps": [{ "op": "apply", "mode": "sink", "depth": 40 }] }'
+      ></textarea>
+      <span class="hint">走 runPlan()：步骤单只描述做什么，形变仍由库里的 deformTerrain 算</span>
+
+      <input ref="floorMaterialInput" class="file" type="file" accept="image/*" @change="onMaterialFile('floor', $event)" />
+      <input ref="wallMaterialInput" class="file" type="file" accept="image/*" @change="onMaterialFile('wall', $event)" />
+      <input ref="patchMaterialInput" class="file" type="file" accept="image/*" @change="onPatchFile" />
+
       <div class="stats" v-if="stats">
         <div><span>范围面积</span><b>{{ stats.area }} 万㎡</b></div>
         <div><span>最大高差</span><b>{{ stats.relief }} m</b></div>
@@ -120,6 +185,24 @@ export default {
       activeTemplate: null,
       brush: { mode: 'lower', radius: 110, maxDelta: 3 },
       stats: null,
+      /* 材质替换：贴图直接从本地选，不内置素材，避免仓库里塞几 MB 的图 */
+      materialTileSize: 30,
+      floorFile: null,
+      wallFile: null,
+      patchFile: null,
+      floorName: '',
+      wallName: '',
+      patchName: '',
+      drawingPatch: false,
+      patchCount: 0,
+      /* 拖拽测试：一个 three 盒子，用 placeOnSurface 钉在编辑后的地表上 */
+      boxAdded: false,
+      boxDragMode: false,
+      boxDragging: false,
+      boxSize: 80,
+      boxInfo: null,
+      /* 计划回放：把 AI / 后端产出的步骤单粘进来，走 runPlan() 执行 */
+      planText: '',
       tip: '按住左键逐级下挖，拖动沿轨迹刷出平底平台；右键转视角，滚轮缩放',
       error: '',
       modes: [
@@ -249,6 +332,8 @@ export default {
     },
     /** 在当前视野中心铺一块可涂抹的地形区域 */
     async buildArea (fixedCenter) {
+      // 重建区域会重开笔刷（左键归笔刷），先把盒子拖拽让出去，免得两边抢左键
+      if (this.boxDragMode) this.setBoxDragMode(false)
       const center = fixedCenter || this.pickCenter() || { lng: DEFAULT_CENTER[0], lat: DEFAULT_CENTER[1] }
       this.areaCenter = center
       this.loading = true
@@ -274,14 +359,23 @@ export default {
       }
     },
     async resetArea () {
+      if (this.boxDragMode) this.setBoxDragMode(false)
       this.terrainEdit.clear()
       this.painting = false
       this.activeTemplate = null
+      // clear() 会一并清掉材质与手绘区域，界面跟着复位
+      this.floorFile = null
+      this.wallFile = null
+      this.floorName = ''
+      this.wallName = ''
+      this.patchCount = 0
       await this.buildArea()
       this.focusArea()
     },
     toggleBrush () {
       this.painting = !this.painting
+      // 笔刷要拿回左键：和盒子拖拽二选一
+      if (this.painting && this.boxDragMode) this.setBoxDragMode(false)
       this.terrainEdit.enableBrush(this.painting)
       this.tip = this.painting
         ? '按住左键逐级下挖，拖动刷出平底平台；右键拖动转视角，滚轮缩放'
@@ -319,6 +413,350 @@ export default {
       this.activeTemplate = null
       this.updateStats()
       this.tip = '已撤销上一步'
+    },
+    /* ---------- 材质替换 ---------- */
+    pickMaterial (role) {
+      const refs = {
+        floor: 'floorMaterialInput',
+        wall: 'wallMaterialInput',
+        patch: 'patchMaterialInput'
+      }
+      const input = this.$refs[refs[role]]
+      if (input) input.click()
+    },
+    /** 坑底 / 坑壁贴图：File 直接交给插件，走本地 blob，不占内存两次 */
+    async onMaterialFile (role, event) {
+      const file = event.target.files && event.target.files[0]
+      event.target.value = ''
+      if (!file || !this.terrainEdit) return
+      try {
+        const options = { tileSize: this.materialTileSize }
+        if (role === 'floor') {
+          await this.terrainEdit.setFloorMaterial(file, options)
+          this.floorFile = file
+          this.floorName = file.name
+          this.tip = '坑底 / 平顶材质已替换：只铺在被挖填过的近水平面上，没动过的平地保持影像'
+        } else {
+          await this.terrainEdit.setWallMaterial(file, options)
+          this.wallFile = file
+          this.wallName = file.name
+          this.tip = '坑壁材质已替换：只铺在被挖填过的陡面上（坡度 > 24°），三向投影不会拉花'
+        }
+        this.error = ''
+      } catch (err) {
+        this.error = '设置材质失败：' + (err && err.message ? err.message : err)
+      }
+    },
+    onPatchFile (event) {
+      const file = event.target.files && event.target.files[0]
+      event.target.value = ''
+      if (!file) return
+      this.patchFile = file
+      this.patchName = file.name
+      this.tip = '已选贴图：点「画区域」在地表上依次单击圈出范围，双击或右键结束'
+    },
+    /** 平铺尺寸变化后按当前文件重新套一遍（只有 URL/File 能重放） */
+    async reapplyMaterials () {
+      if (!this.terrainEdit) return
+      const options = { tileSize: this.materialTileSize }
+      try {
+        if (this.floorFile) await this.terrainEdit.setFloorMaterial(this.floorFile, options)
+        if (this.wallFile) await this.terrainEdit.setWallMaterial(this.wallFile, options)
+        this.error = ''
+        this.tip = `材质平铺改为 ${this.materialTileSize} m`
+      } catch (err) {
+        this.error = '更新平铺尺寸失败：' + (err && err.message ? err.message : err)
+      }
+    },
+    clearMaterial (role) {
+      if (!this.terrainEdit) return
+      if (role === 'floor') {
+        this.terrainEdit.setFloorMaterial(null)
+        this.floorFile = null
+        this.floorName = ''
+        this.tip = '已清除坑底材质，回到影像表现'
+      } else {
+        this.terrainEdit.setWallMaterial(null)
+        this.wallFile = null
+        this.wallName = ''
+        this.tip = '已清除坑壁材质，回到程序化岩土'
+      }
+    },
+    togglePatchDraw () {
+      if (!this.terrainEdit) return
+      if (this.drawingPatch) {
+        this.terrainEdit.cancelDraw()
+        this.drawingPatch = false
+        this.terrainEdit.enableBrush(true)
+        this.painting = true
+        return
+      }
+      if (!this.patchFile) {
+        this.tip = '先点「选贴图」挑一张材质图'
+        return
+      }
+      if (!this.useTexture) {
+        this.tip = '手绘材质依赖影像贴图，请先勾上「影像贴图」'
+        return
+      }
+      // 笔刷会抢走左键拖动：画区域期间先关掉
+      this.terrainEdit.enableBrush(false)
+      this.painting = false
+      this.drawingPatch = true
+      this.tip = '在地表上依次单击顶点，双击或右键结束；Esc 取消'
+      this.terrainEdit.beginDraw({
+        purpose: 'patch',
+        // 坑底是深褐岩土或影像，浅色线看不清；给饱和金黄 + 6px
+        color: '#ffb300',
+        width: 6,
+        callback: (polygon) => {
+          this.drawingPatch = false
+          this.terrainEdit.enableBrush(true)
+          this.painting = true
+          if (!polygon || polygon.length < 3) return
+          this.terrainEdit
+            .addSurfacePatch({
+              positions: polygon,
+              map: this.patchFile,
+              tileSize: this.materialTileSize
+            })
+            .then(() => {
+              this.patchCount = this.terrainEdit.getSurfacePatches().length
+              this.error = ''
+              this.tip = `已铺上材质区域（共 ${this.patchCount} 块），可继续画或点「清空」`
+            })
+            .catch((err) => {
+              this.error = '铺设材质失败：' + (err && err.message ? err.message : err)
+            })
+        }
+      })
+    },
+    clearPatches () {
+      if (!this.terrainEdit) return
+      this.terrainEdit.clearSurfacePatches()
+      this.patchCount = 0
+      this.tip = '已清空全部手绘材质区域'
+    },
+
+    /* ---------- 拖拽测试：盒子贴到编辑后的地形上 ---------- */
+    toggleTestBox () {
+      try {
+        if (this.boxAdded) this.removeTestBox()
+        else this.addTestBox()
+      } catch (err) {
+        // 别静默失败：面板上直接显示原因（例如没拿到 three 场景）
+        this.error = '盒子操作失败：' + (err && err.message ? err.message : err)
+      }
+    },
+    /**
+     * 造一个 three 盒子放进融合场景。
+     *
+     * 为什么用 three 而不是 Cesium 实体：`placeOnSurface` 要的就是 THREE.Object3D，
+     * 只有它才能吃到「编辑块」的高度（Cesium 的 clampToGround 读的还是原始地形）。
+     * 几何体向下平移半个高度，这样 position 就是盒子**底面中心**，
+     * 贴地时底面正好坐在画出来的表面上，有没有穿模一眼能看出来。
+     */
+    addTestBox () {
+      if (!this.terrainEdit || !this.scene || this.testBox) return
+      const geo = new THREE.BoxGeometry(this.boxSize, this.boxSize, this.boxSize)
+      geo.translate(0, this.boxSize / 2, 0)
+      const mesh = new THREE.Mesh(
+        geo,
+        // 半透明 + 不写深度：地形把盒子「切」开的那条线能直接看见，
+        // 判断是浮在空中还是陷进去了比实心盒子直观
+        new THREE.MeshBasicMaterial({
+          color: 0x39c5ff,
+          transparent: true,
+          opacity: 0.35,
+          depthWrite: false
+        })
+      )
+      mesh.add(
+        new THREE.LineSegments(
+          new THREE.EdgesGeometry(geo),
+          new THREE.LineBasicMaterial({ color: 0xaef4ff, transparent: true, opacity: 0.9 })
+        )
+      )
+      mesh.name = 'terrain-test-box'
+      this.scene.childrenGroup.add(mesh)
+      this.testBox = mesh
+      this.boxAdded = true
+
+      const center = this.areaCenter || { lng: DEFAULT_CENTER[0], lat: DEFAULT_CENTER[1] }
+      this.placeBoxAt(center.lng, center.lat, true)
+      this.setBoxDragMode(true)
+      this.tip = '盒子已放进场景：按住它左键拖到坑里 / 平台上，地形再被挖填它会自动跟着走'
+    },
+    removeTestBox () {
+      if (!this.testBox) return
+      this.setBoxDragMode(false)
+      if (this.terrainEdit) this.terrainEdit.unplaceOnSurface(this.testBox)
+      const parent = this.testBox.parent
+      if (parent) parent.remove(this.testBox)
+      this.testBox.traverse((node) => {
+        if (node.geometry) node.geometry.dispose()
+        if (node.material) node.material.dispose()
+      })
+      this.testBox = null
+      this.boxAdded = false
+      this.boxInfo = null
+      this.tip = '盒子已移除；需要再测点「放置盒子」'
+    },
+    resetBoxToCenter () {
+      if (!this.testBox) return
+      const center = this.areaCenter || { lng: DEFAULT_CENTER[0], lat: DEFAULT_CENTER[1] }
+      this.placeBoxAt(center.lng, center.lat, true)
+    },
+    /** 落位：走公共 API，高度与「画出来的面」严格同一套采样 */
+    placeBoxAt (lng, lat, edited) {
+      if (!this.testBox || !this.terrainEdit) return
+      this.terrainEdit.placeOnSurface(this.testBox, lng, lat, 0)
+      const height = this.terrainEdit.sampleHeight(lng, lat)
+      this.boxInfo = { lng, lat, height: height == null ? 0 : height, edited: !!edited }
+    },
+    resizeBox () {
+      if (!this.testBox) return
+      const info = this.boxInfo
+      const drag = this.boxDragMode
+      this.removeTestBox()
+      this.addTestBox()
+      if (!this.testBox) return
+      if (info) this.placeBoxAt(info.lng, info.lat, info.edited)
+      if (!drag) this.setBoxDragMode(false)
+    },
+    /**
+     * 开 / 关拖拽。
+     *
+     * 左键要让给盒子，所以照搬笔刷的做法：旋转改右键、倾斜改中键，
+     * 而不是直接 `enableRotate = false`（那样用户就转不了视角了）。
+     */
+    setBoxDragMode (on) {
+      if (!this.testBox) return
+      if (!on) {
+        this.boxDragging = false
+        this.unbindBoxHandler()
+        this.restoreBoxController()
+        this.boxDragMode = false
+        return
+      }
+      if (this.boxDragMode) return
+      // 笔刷和盒子抢同一个左键，先进盒子模式就把笔刷关掉
+      if (this.painting) {
+        this.painting = false
+        this.terrainEdit.enableBrush(false)
+      }
+      const controller = this.viewer.scene.screenSpaceCameraController
+      if (!this.prevBoxController) {
+        this.prevBoxController = {
+          rotate: controller.rotateEventTypes,
+          tilt: controller.tiltEventTypes
+        }
+      }
+      controller.rotateEventTypes = [Cesium.ScreenSpaceEventType.RIGHT_DOWN]
+      controller.tiltEventTypes = [Cesium.ScreenSpaceEventType.MIDDLE_DOWN]
+      this.bindBoxHandler()
+      this.boxDragMode = true
+      this.tip = '拖拽中：在地形上按住左键拖动，盒子跟着走；右键旋转视角、滚轮缩放'
+    },
+    restoreBoxController () {
+      const controller = this.viewer.scene.screenSpaceCameraController
+      if (!this.prevBoxController) return
+      controller.rotateEventTypes = this.prevBoxController.rotate
+      controller.tiltEventTypes = this.prevBoxController.tilt
+      this.prevBoxController = null
+    },
+    bindBoxHandler () {
+      if (this.boxHandler) return
+      const canvas = this.viewer.scene.canvas
+      const handler = new Cesium.ScreenSpaceEventHandler(canvas)
+      handler.setInputAction((movement) => {
+        if (!this.boxDragMode || this.painting || this.drawingPatch) return
+        this.boxDragging = true
+        canvas.style.cursor = 'grabbing'
+        // 左键一落就把盒子挪到指针处：**不要求射线打中盒子**。
+        // 盒子只有 80m、镜头又常在 2km 外，半透明 + 线框的射线命中点很挑，
+        // 之前用「必须先点中盒子」的门槛，结果就是按下去毫无反应（看着像拖不动）。
+        this.moveBoxTo(movement.position)
+      }, Cesium.ScreenSpaceEventType.LEFT_DOWN)
+      handler.setInputAction((movement) => {
+        if (this.boxDragging) {
+          this.moveBoxTo(movement.endPosition)
+          return
+        }
+        // 没在拖的时候只改鼠标样式：指到盒子上给 grab 提示
+        if (!this.boxDragMode) return
+        canvas.style.cursor = this.hitTestBox(movement.endPosition) ? 'grab' : ''
+      }, Cesium.ScreenSpaceEventType.MOUSE_MOVE)
+      handler.setInputAction(() => {
+        if (!this.boxDragging) return
+        this.boxDragging = false
+        canvas.style.cursor = ''
+      }, Cesium.ScreenSpaceEventType.LEFT_UP)
+      this.boxHandler = handler
+    },
+    /** 把盒子挪到屏幕点对应的地表上；拾取不到就明确报出来，别静默失败 */
+    moveBoxTo (windowPosition) {
+      if (!this.terrainEdit || !windowPosition) return
+      const hit = this.terrainEdit.pickSurface(windowPosition)
+      if (!hit) {
+        this.tip = '这里拾取不到地表：把镜头对准编辑区、避开天空再拖'
+        return
+      }
+      this.placeBoxAt(hit.lng, hit.lat, hit.edited)
+    },
+    unbindBoxHandler () {
+      if (!this.boxHandler) return
+      this.boxHandler.destroy()
+      this.boxHandler = null
+      if (this.viewer) this.viewer.scene.canvas.style.cursor = ''
+    },
+    /** 屏幕坐标是否打在盒子上（three 侧射线，Cesium 的 scene.pick 看不到 three 对象） */
+    hitTestBox (position) {
+      if (!this.testBox || !this.scene || !this.scene.camera) return false
+      const rect = this.viewer.scene.canvas.getBoundingClientRect()
+      if (!rect.width || !rect.height) return false
+      const ndc = new THREE.Vector2(
+        ((position.x - rect.left) / rect.width) * 2 - 1,
+        -((position.y - rect.top) / rect.height) * 2 + 1
+      )
+      const raycaster = new THREE.Raycaster()
+      this.testBox.updateMatrixWorld(true)
+      raycaster.setFromCamera(ndc, this.scene.camera)
+      return raycaster.intersectObject(this.testBox, true).length > 0
+    },
+    /** 填一份可直接跑的计划：只动高度场，不依赖外部贴图 */
+    fillDemoPlan () {
+      this.planText = JSON.stringify(
+        {
+          kind: 'cesium-dev-kit/terrain-plan',
+          version: 1,
+          steps: [
+            { op: 'apply', mode: 'sink', depth: 40, stepHeight: 5, waterLevel: 'auto' },
+            { op: 'water', level: 'auto' },
+            { op: 'contour', visible: true }
+          ]
+        },
+        null,
+        2
+      )
+      this.tip = '示例计划已填入：在当前范围下沉 40m、台阶 5m、自动水位。点「执行计划」试试'
+    },
+    /** 执行粘贴的步骤单（等价于页面外直接调用 terrainEdit.runPlan） */
+    async runPlanText () {
+      const text = (this.planText || '').trim()
+      if (!this.ready || !this.terrainEdit) return
+      if (!text) {
+        this.tip = '先粘贴一份计划 JSON，或点「填示例」'
+        return
+      }
+      try {
+        const plan = JSON.parse(text)
+        await this.terrainEdit.runPlan(plan)
+        this.updateStats()
+        this.tip = `计划已执行：${Array.isArray(plan.steps) ? plan.steps.length : 0} 步（可 undo 回退）`
+      } catch (err) {
+        this.error = '计划执行失败：' + (err && err.message ? err.message : err)
+      }
     },
     /** 一键应用地形模板：基坑 / 土堆 / 平台 / 坡道；再次点击同一模板 = 撤销并取消选中 */
     applyTemplate (type) {
@@ -531,6 +969,11 @@ export default {
       clearInterval(this.statsTimer)
       this.statsTimer = null
     }
+    // 拖拽手柄 / 贴地绑定都要在 kit.dispose 之前摘掉
+    this.unbindBoxHandler()
+    if (this.testBox && this.terrainEdit) this.terrainEdit.unplaceOnSurface(this.testBox)
+    this.testBox = null
+    this.prevBoxController = null
     if (this.kit) {
       this.kit.dispose()
       this.kit = null
@@ -545,6 +988,9 @@ export default {
 
 <style scoped>
 .terrain-edit-page {
+  /* 面板、地图都按 absolute 定位，必须给页面自己一个定位上下文，
+     否则会挂到外层 app-wrapper 上，跟着整窗口高度算，顶到固定 Header 上去了 */
+  position: relative;
   width: 100%;
   height: 100vh;
   overflow: hidden;
@@ -570,6 +1016,10 @@ export default {
   bottom: 16px;
   z-index: 20;
   width: 300px;
+  /* 顶部 50px 是全局固定 Header（layout/component/header.vue），
+     再留上下各 16px，面板最高只能到这里，内容多了自己滚，绝不压到导航栏上 */
+  max-height: calc(100vh - 82px);
+  overflow-y: auto;
   padding: 14px 16px 12px;
   border: 1px solid rgba(110, 226, 255, 0.35);
   border-radius: 10px;
@@ -651,6 +1101,11 @@ export default {
 .btn.primary.active {
   box-shadow: 0 0 12px rgba(87, 224, 255, 0.5);
 }
+.btn.active {
+  border-color: rgba(87, 224, 255, 0.8);
+  background: rgba(35, 120, 152, 0.5);
+  color: #eafaff;
+}
 .btn.ghost {
   flex: 0 0 60px;
   background: transparent;
@@ -698,6 +1153,40 @@ export default {
 }
 .file {
   display: none;
+}
+.group-title {
+  margin: 12px 0 8px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(110, 226, 255, 0.14);
+  font-size: 11px;
+  letter-spacing: 0.5px;
+  color: #8fe9ff;
+}
+.material-row {
+  align-items: center;
+  gap: 6px;
+}
+.material-label {
+  flex: 0 0 58px;
+  font-size: 11px;
+  color: #9cc2d2;
+}
+.btn.mini {
+  flex: 0 0 48px;
+  height: 24px;
+  font-size: 11px;
+}
+.btn.ghost.mini {
+  flex: 0 0 40px;
+}
+.material-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 10px;
+  color: #6f93a4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .modes {
   gap: 6px;
@@ -758,6 +1247,25 @@ export default {
   font-size: 10px;
   color: #6f93a4;
 }
+.plan-text {
+  width: 100%;
+  height: 76px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  box-sizing: border-box;
+  resize: vertical;
+  border: 1px solid rgba(80, 160, 190, 0.35);
+  border-radius: 4px;
+  background: rgba(8, 24, 32, 0.75);
+  color: #bfe3f2;
+  font-family: Consolas, Monaco, monospace;
+  font-size: 10px;
+  line-height: 1.5;
+  outline: none;
+}
+.plan-text:focus {
+  border-color: rgba(90, 200, 235, 0.7);
+}
 .check {
   display: flex;
   align-items: center;
@@ -791,9 +1299,48 @@ export default {
 .stats b.fill {
   color: #7ddfa6;
 }
+/* 盒子当前落点：一眼看出读的是编辑面还是真实地形 */
+.box-readout {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border: 1px dashed rgba(110, 226, 255, 0.25);
+  border-radius: 6px;
+  background: rgba(8, 28, 40, 0.5);
+  font-size: 10px;
+  color: #9cc2d2;
+}
+.box-readout b {
+  color: #d9f4ff;
+  font-weight: 500;
+}
+.box-readout .tag-edit {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(87, 224, 255, 0.18);
+  color: #8fe9ff;
+}
+.box-readout .tag-real {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(255, 176, 116, 0.16);
+  color: #ffb074;
+}
 .tip {
+  /* 面板内容变长以后这段操作提示会被滚出视野，
+     贴住面板底部，绘制时「单击落点 / 双击结束」始终看得见 */
+  position: sticky;
+  bottom: -12px;
   margin-top: 10px;
+  padding: 6px 0;
   min-height: 28px;
+  background: linear-gradient(
+    180deg,
+    rgba(6, 14, 24, 0) 0%,
+    rgba(6, 14, 24, 0.96) 22%
+  );
   font-size: 11px;
   line-height: 1.4;
   color: #6f93a4;

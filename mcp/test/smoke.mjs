@@ -97,7 +97,16 @@ try {
   const names = tools.map((tool) => tool.name).sort()
   assert.deepEqual(
     names,
-    ['get_class_doc', 'get_example', 'get_quickstart', 'perf_report', 'scene_apply', 'scene_get', 'search'],
+    [
+      'get_class_doc',
+      'get_example',
+      'get_quickstart',
+      'perf_report',
+      'scene_apply',
+      'scene_get',
+      'search',
+      'terrain_plan'
+    ],
     `工具清单不符合预期：${names.join(', ')}`
   )
   console.log(`✔ tools/list：${names.length} 个工具 —`, names.join(', '))
@@ -115,7 +124,28 @@ try {
   }
   const videoSearch = await callTool('search', { query: '视频融合' })
   assert.ok(videoSearch.text.includes('Video'), 'search 搜不到视频融合，索引可能过期')
-  console.log('✔ 索引新鲜度：Tiles / Video / TwinScene 可查')
+  // 1.8 起地形编辑补了贴地与材质替换：索引里搜不到说明快照没跟着源码更新
+  for (const api of ['placeOnSurface', 'pickSurface', 'setFloorMaterial', 'runPlan']) {
+    const hit = await callTool('search', { query: api })
+    assert.ok(hit.text.includes(api), `API 索引缺 ${api}，快照可能过期（跑 npm run docs:all）`)
+  }
+  console.log('✔ 索引新鲜度：Tiles / Video / TwinScene / 地形贴地与材质 可查')
+
+  // 2.5 地形计划：不给范围也要能提示清楚，给了范围要产出可执行 JSON
+  const planBad = await callTool('terrain_plan', {
+    steps: [{ op: 'apply', mode: 'sink', depth: 60 }]
+  })
+  assert.ok(planBad.text.includes('范围'), 'terrain_plan 缺范围时没有说明')
+  const planOk = await callTool('terrain_plan', {
+    area: { center: [117.1, 36.25], size: [400, 300] },
+    steps: [
+      { op: 'apply', mode: 'sink', depth: 60, stepHeight: 6 },
+      { op: 'floor', source: '/tex/gravel.jpg', tileSize: 30 }
+    ]
+  })
+  assert.ok(planOk.text.includes('cesium-dev-kit/terrain-plan'), 'terrain_plan 没产出计划')
+  assert.ok(planOk.text.includes('runPlan'), 'terrain_plan 没给出执行代码')
+  console.log('✔ terrain_plan：缺范围会拦截，给了范围能出可执行计划')
 
   // 3. perf_report
   const perf = await callTool('perf_report', {

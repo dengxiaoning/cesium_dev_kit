@@ -431,6 +431,61 @@ export function gridLngLat(grid: TerrainGrid, index: number): TerrainLngLat {
   }
 }
 
+/**
+ * 取格网上任意一点的地表高度（双线性插值）。
+ *
+ * 是 `TerrainEdit.sampleHeight()` 的计算内核，抽成纯函数是为了能在 Node 里单测，
+ * 不必拉起 Cesium / three。语义上一个关键点：**落在格网外返回 `null`**，
+ * 而不是把边界值向外延伸——调用方需要区分「这里没被编辑过」和「这里被挖到 0 米」。
+ *
+ * 显示修正量的处理顺序与网格顶点一致（见 `TerrainEdit._updateSurfacePositions`）：
+ * `顶点位置 = 水平位置 + up * (height - sink - stitch)`，
+ * 所以这里也先把 `stitch` 和 `sink` 从高度里扣掉，取到的才是屏幕上看到的那层地表。
+ *
+ * @param grid - 编辑格网
+ * @param lng - 经度（度）
+ * @param lat - 纬度（度）
+ * @param options.height - 高度数组，默认 `grid.current`
+ * @param options.sink - 整体下沉量（米），默认 0
+ * @param options.stitch - 边缘对齐的显示修正量，长度需等于 `grid.vertexCount`
+ * @returns 地表高度（米）；落在格网外返回 `null`
+ */
+export function sampleGridHeight(
+  grid: TerrainGrid,
+  lng: number,
+  lat: number,
+  options: { height?: Float32Array; sink?: number; stitch?: Float32Array | null } = {}
+): number | null {
+  const b = grid.bounds
+  if (!(lng >= b.minLng && lng <= b.maxLng && lat >= b.minLat && lat <= b.maxLat)) return null
+  const segments = grid.segments
+  if (segments < 1) return null
+  const stride = grid.stride
+  const heights = options.height || grid.current
+  const fx = ((lng - b.minLng) / (b.maxLng - b.minLng)) * segments
+  const fy = ((lat - b.minLat) / (b.maxLat - b.minLat)) * segments
+  const col = Math.max(0, Math.min(segments - 1, Math.floor(fx)))
+  const row = Math.max(0, Math.min(segments - 1, Math.floor(fy)))
+  const tx = Math.max(0, Math.min(1, fx - col))
+  const ty = Math.max(0, Math.min(1, fy - row))
+  const i00 = row * stride + col
+  const i01 = i00 + 1
+  const i10 = i00 + stride
+  const i11 = i10 + 1
+  const a = heights[i00] * (1 - tx) + heights[i01] * tx
+  const c = heights[i10] * (1 - tx) + heights[i11] * tx
+  let h = a * (1 - ty) + c * ty
+  const stitch = options.stitch
+  if (stitch && stitch.length === grid.vertexCount) {
+    const sa = stitch[i00] * (1 - tx) + stitch[i01] * tx
+    const sc = stitch[i10] * (1 - tx) + stitch[i11] * tx
+    h -= sa * (1 - ty) + sc * ty
+  }
+  const sink = options.sink
+  if (sink) h -= sink
+  return h
+}
+
 /** 内圈平均高度，作为「平整」的默认目标高度 */
 export function innerAverageHeight(grid: TerrainGrid, heights: Float32Array): number {
   let sum = 0
@@ -476,6 +531,34 @@ export function innerHeightRange(
   }
   if (!count) return { min: 0, max: 0, average: 0 }
   return { min, max, average: sum / count }
+}
+
+/**
+ * 由高度场解析水面高程（绝对高程）。
+ *
+ * `level` 大于 1 视为绝对高程，原样返回；`'auto'` 等于 60%；0~1 表示
+ * 「坑深的百分比」，坑深按**这次实际挖掉了多少**算（原平均高度 − 现平均高度）。
+ *
+ * 早先直接拿「原始地表平均高度」当坑口：在起伏几百米的山区选一大块范围，
+ * 那个平均值被山脊拉得很高，水面会被算到山腰上，看上去像一块悬空的蓝板。
+ * 只抬升 / 只平滑（没往下挖）时，水面就贴住坑底最低点。
+ *
+ * @param grid - 高度场（读 `current` 与 `base`）
+ * @param level - 水位参数
+ * @returns 水面高程；无高度场或参数非法时返回 `null`
+ */
+export function resolveWaterLevel(
+  grid: TerrainGrid,
+  level: number | 'auto' | null | undefined
+): number | null {
+  if (level === null || level === undefined) return null
+  const value = level === 'auto' ? 0.6 : Number(level)
+  if (!Number.isFinite(value)) return null
+  if (value > 1) return value
+  const floor = innerHeightRange(grid, grid.current).min
+  const dug = innerHeightRange(grid, grid.base).average - innerHeightRange(grid, grid.current).average
+  if (!(dug > 0)) return floor
+  return floor + dug * Math.max(0, value)
 }
 
 /** 3x3 均值模糊（只在内部顶点间扩散），用于「平滑」模式 */

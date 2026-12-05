@@ -62,6 +62,7 @@ await kit.terrainEdit.setPolygon([
 ])
 
 // sink = 开挖，depth 60 米，6 米一级台阶，waterLevel 0.3 叠一层水面
+// 0~1 是「坑深的百分比」，坑深＝这次实际挖掉了多少，山区大范围也不会把水抬到山腰
 kit.terrainEdit.apply({ mode: 'sink', depth: 60, stepHeight: 6, waterLevel: 0.3 })
 
 // 土方统计
@@ -94,10 +95,122 @@ const field = kit.terrainEdit.getHeightField()
 const delta = field.current.map((h, i) => h - field.base[i]) // 负数挖、正数填
 ```
 
-## 体积参考
+## 让模型站到编辑后的地形上
+
+地形块是一张盖在地球上的网格，`globe.getHeight()`、`heightReference: CLAMP_TO_GROUND`
+读的仍是原始地形。要把 three 模型放到编辑后的地表上，用 `placeOnSurface()`：
+调用一次，之后每次形变都会自动重新落位。
+
+```ts
+scene.add(truck) // 先加进同一个 three 场景
+kit.terrainEdit.placeOnSurface(truck, 117.1005, 36.2502, 0.1)
+kit.terrainEdit.apply({ mode: 'sink', depth: 60, stepHeight: 6 }) // truck 自动落到坑底
+kit.terrainEdit.unplaceOnSurface(truck) // 解除绑定，不再跟着动
+```
+
+只要高度、自己摆位置时用 `sampleHeight()`（取不到返回 `null`，不要当 0 用）：
+
+```ts
+const h = kit.terrainEdit.sampleHeight(117.1005, 36.2502)
+```
+
+拖放 / 点选模型时别用 `scene.pickPosition()` 或 `globe.pick()`：编辑区底下的原地形被裁掉了，
+坑内要么打空、要么命中坑口。用 `pickSurface()`，它先与编辑块求交，命中不到才退回真实地形：
+
+```ts
+const hit = kit.terrainEdit.pickSurface(movement.position)
+if (hit) kit.terrainEdit.placeOnSurface(truck, hit.lng, hit.lat, 0.1)
+```
+
+台阶和坑壁上高度是突变的，单点采样会让宽底座模型半个身子陷进立面里。给一个接近底座半径的
+`footprint`，再用 `mode: 'max'`（宁可微悬也不埋）：
+
+```ts
+kit.terrainEdit.placeOnSurface(excavator, 117.1005, 36.2502, 0.1, { footprint: 6, mode: 'max' })
+```
+
+三条边界得说清楚：只对 three 对象有效；Cesium 的 `Entity` / 3D Tiles 不归这张网格管，
+挖方区照样悬空、填方区照样被埋（3D Tiles 要给 tileset 单独挂裁剪多边形）；three 与 Cesium
+必须共享深度（`fusion: 'single-context'` + `depth: 'canvas-blit'`），否则编辑面会整片盖住模型。
+
+## 替换坑底 / 坑壁的材质
+
+影像贴图模式下，挖出来的坑可以单独换材质：近水平面（坑底、平台、缓坡）和陡立面（坑壁、台阶侧壁）
+分开控制，互不影响。
+
+```ts
+// 坑底换成砾石，8m 平铺一次
+await kit.terrainEdit.setFloorMaterial('/textures/gravel.jpg', { tileSize: 8 })
+// 坑壁换成岩石，默认走三向投影，竖直面不会被拉成条纹
+await kit.terrainEdit.setWallMaterial('/textures/rock.jpg', { tileSize: 12 })
+kit.terrainEdit.setFloorMaterial(null) // 传 null 复原
+```
+
+分界线按**高度场的真实坡度**（相邻顶点高差 / 格距，约等于 tan 倾角）算，不用顶点法线：
+法线是相邻三角面平均出来的，一整面陡壁的法线会被上下缓坡拉平，`|n·up|` 依然接近 1，
+拿它判定会让整面墙都进不了「立面」。具体阈值：坡度小于约 12° 算平面、大于约 24° 算立面。
+
+另一条门控是「这块地方到底动过没有」：只有被挖填过的顶点（高差 > 2m，8m 以上全量）才铺材质。
+所以编辑区里没动过的平地保持影像原样，抬升出来的平台顶面算「坑底」、坑两侧的斜坡算「立面」，
+红色那种坑底和蓝色那一圈坑壁各归各位，不会把周边一起贴上。
+
+手绘区域可以只给某一块铺材质。用 `purpose: 'patch'` 画多边形，回调里直接铺：
+
+```ts
+kit.terrainEdit.beginDraw({
+  purpose: 'patch',
+  callback: (polygon) => {
+    kit.terrainEdit.addSurfacePatch({ positions: polygon, map: '/textures/sand.jpg', tileSize: 4 })
+  }
+})
+kit.terrainEdit.removeSurfacePatch(0) // 按加入顺序删除
+kit.terrainEdit.clearSurfacePatches() // 全部清掉，回到原始影像
+```
+
+`tileSize` 是「一块贴图盖多少米」，不是重复次数：2.4km 的场地按 8m 铺就是 300 次重复，
+屏幕上每个像素跨几十块贴图，再好的贴图也会糊成一片规则小格子。给 30m 以上才看得出纹理本身。
+远处的淡出是自动的——一像素跨过的贴图块小于 2 块时，颜色会渐变到这张图的平均色，
+避免摩尔纹织出一层「网格布」；近处纹理保持清晰。
+
+`tileSize: 0` 表示把整张图拉伸铺满区域外接矩形，适合一张航拍图盖住整片开挖区。
+手绘是烘焙进地表贴图的硬边，要过渡就在边缘再叠一块 `opacity: 0.5` 的。
+
+几个边界得说清楚：底部 / 边坑材质只用到顶点位置和法线，**关掉影像贴图（顶点着色模式）也照样生效**；
+但手绘区域是画进影像画布的，`setTextureEnabled(false)` 时 `addSurfacePatch()` 会报错；
+手绘区域画完后重新刷地形也会保留（重新采样影像后自动重烘焙），但 `clear()` 会一起清掉；
+快照只记 URL 来源的贴图，本地 `File` 来源的在 `importData()` 后需要重新上传。
 
 `segments = 160` 的导出数据约 277KB（两份 161×161 Float32 base64），gzip 约 180KB。
 要更小就降 `segments`，或自己把 `grid.current` 量化成 Int16 / GeoTIFF。
+
+## 让外部下发地形改动（`runPlan`）
+
+形变数学只有库里一份，所以「AI 说挖 60 米」这件事不该让外部自己算高度场。
+写成步骤单，页面侧一次回放：
+
+```ts
+await kit.terrainEdit.runPlan({
+  kind: 'cesium-dev-kit/terrain-plan',
+  version: 1,
+  steps: [
+    { op: 'polygon', positions: [[117.095, 36.245], [117.105, 36.245], [117.105, 36.255]] },
+    { op: 'apply', mode: 'sink', depth: 60, stepHeight: 6, waterLevel: 'auto' },
+    { op: 'floor', source: '/textures/gravel.jpg', tileSize: 30 }
+  ]
+})
+```
+
+`op` 与实例方法一一对应：`polygon` / `apply` / `template` / `water` / `contour` /
+`floor` / `wall` / `patch` / `clearPatches` / `clearMaterials` / `undo` / `clear`。
+字段与对应方法的参数同名、平铺，没写就不传（不在这里补默认值，免得库里改了默认值、计划没跟上）。
+`polygon` 要采样地形，所以 `runPlan()` 是异步的；出错会带步骤序号和 `op`。
+
+字段写错、经纬度越界会在执行前抛 `INVALID_ARGUMENT`，不会执行到一半留下一块挖歪的地形。
+`polygon` 是可选的：实例建好之后本来就带着一块编辑范围，`apply` 直接作用于它；
+只有「计划里没 `polygon`、实例也还没圈定范围」时才会拦下来，并指出是第几步。
+
+配套的 MCP 工具 `terrain_plan` 就是干这个的：给它区域和步骤，它回一份这份计划的 JSON
+（带方量粗估），粘进页面即可。
 
 ## 完整示例
 

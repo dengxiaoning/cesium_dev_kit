@@ -17,6 +17,7 @@ import { z } from 'zod'
 import { loadJson } from './lib/json-input.mjs'
 import { perfReportMarkdown } from './lib/perf.mjs'
 import { sceneMarkdown, applySceneEdits, applyResultMarkdown, validateScene } from './lib/scene.mjs'
+import { buildTerrainPlan, pickTerrainPayload, readTerrainContext, terrainPlanMarkdown } from './lib/terrain.mjs'
 
 const BASE_URL = 'https://dengxiaoning.github.io/cesium_dev_kit'
 const INDEX_URL = `${BASE_URL}/api-index.json`
@@ -163,7 +164,7 @@ function exampleMarkdown(index, name) {
   ].join('\n')
 }
 
-const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.3.0' })
+const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.4.0' })
 
 server.registerTool(
   'search',
@@ -313,7 +314,7 @@ server.registerTool(
   {
     title: '读取场景文档',
     description:
-      '解析 kit.twinScene.exportScene() 导出的场景 JSON，回答「这个场景里有什么」：相机、图层、标注、分析结果、自定义节点（视频融合的机位与投影参数、3D Tiles 的样式与抬高），并指出重复 id、未知节点类型、点数不足、视频缺 url 等隐患。适合让 AI 先看懂现场再动手。',
+      '解析 kit.twinScene.exportScene() 导出的场景 JSON，回答「这个场景里有什么」：相机、图层、标注、分析结果、自定义节点（视频融合的机位与投影参数、3D Tiles 的样式与抬高、地形编辑的范围与挖填方/材质来源），并指出重复 id、未知节点类型、点数不足、视频缺 url 等隐患。适合让 AI 先看懂现场再动手。',
     inputSchema: {
       doc: jsonArg.describe('场景文档（kit.twinScene.exportScene() 的输出）'),
       path: z.string().optional().describe('也可以给一个 JSON 文件路径，代替 doc')
@@ -420,6 +421,43 @@ server.registerTool(
       return { content: [{ type: 'text', text: text + tail }] }
     } catch (err) {
       return { isError: true, content: [{ type: 'text', text: `无法应用改动：${err.message}` }] }
+    }
+  }
+)
+
+server.registerTool(
+  'terrain_plan',
+  {
+    title: '生成地形编辑计划',
+    description:
+      '把「在这片区域挖 60 米、台阶 6 米、坑底换砾石」翻译成一份可执行的地形计划（`cesium-dev-kit/terrain-plan`）：给出现场摘要、步骤表、方量粗估，以及页面侧一行 `await terrainEdit.runPlan(plan)` 就能落地的 JSON。**不重算高度场** —— 形变数学只有库里的 `deformTerrain()` 一份，MCP 只产出命令单。可先用 scene_get 取地形节点，再把 payload 传给 base 沿用现有范围。',
+    inputSchema: {
+      base: jsonArg.describe('地形节点 payload（scene_get 里 kind = "terrain" 的那段），或整份场景文档；不给就按新地块处理'),
+      path: z.string().optional().describe('也可以给一个 JSON 文件路径，代替 base'),
+      area: z
+        .record(z.any())
+        .optional()
+        .describe(
+          '范围：{ positions: [[lng,lat],...] } 或 { center: [lng,lat], size: [宽,高] 米, shape: "rect" | "circle" }；不给则沿用 base 的 polygon'
+        ),
+      steps: z
+        .array(z.record(z.any()))
+        .min(1)
+        .describe(
+          '步骤列表，字段与库里的 TerrainPlanStep 一致：op 取 polygon / apply / template / water / contour / floor / wall / patch / clearPatches / clearMaterials / undo / clear。形变示例 { "op": "apply", "mode": "sink", "depth": 60, "stepHeight": 6 }'
+        ),
+      pretty: z.boolean().optional().describe('计划 JSON 是否缩进，默认 true')
+    }
+  },
+  async ({ base, path, area, steps, pretty }) => {
+    try {
+      // 没传 base / path 就是「新开一块地」，直接按 area 拼范围，别去读不存在的文件
+      const payload = base || path ? await loadJson({ value: base, path, label: '地形数据' }) : null
+      const context = readTerrainContext(pickTerrainPayload(payload))
+      const built = buildTerrainPlan({ context, area, steps })
+      return { content: [{ type: 'text', text: terrainPlanMarkdown({ ...built, context, pretty }) }] }
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: `无法生成地形计划：${err.message}` }] }
     }
   }
 )

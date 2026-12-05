@@ -20,6 +20,18 @@ const round6 = (value) => Math.round(value * 1e6) / 1e6
 
 const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value)
 
+/** 方量换算成「万立方米」，与面板上的读数一致 */
+const wan = (value) => (value / 10000).toFixed(1)
+
+/** 材质来源只报名字：完整 URL 太长，模型关心的是「换没换、换成什么」 */
+function materialName(entry) {
+  const source = entry && entry.source
+  if (!source) return ''
+  if (typeof source !== 'string') return '内嵌贴图'
+  const tail = source.split(/[\\/]/).filter(Boolean).pop() || source
+  return tail.length > 28 ? `${tail.slice(0, 26)}…` : tail
+}
+
 function toDoc(input) {
   let doc = input
   if (typeof doc === 'string') {
@@ -108,6 +120,43 @@ function customSummary(node) {
     }
     bits.push(payload.style ? '有样式' : '无样式')
     if (payload.show === false) bits.push('隐藏')
+    return bits.join(' · ')
+  }
+  // terrain：TerrainEdit.exportData() 的快照。里面是几万个浮点的高度场，
+  // 直接把 JSON 丢给模型等于让它数格子，这里只抽出能指挥下一步动作的那几项。
+  if (node.kind === 'terrain') {
+    const area = payload.area
+    if (area && isFiniteNumber(area.size)) {
+      bits.push(`范围 ${Math.round(area.size)}m`)
+    } else if (Array.isArray(payload.polygon) && payload.polygon.length) {
+      bits.push(`多边形 ${payload.polygon.length} 点`)
+    }
+    const segments = payload.grid?.segments ?? area?.segments
+    if (isFiniteNumber(segments)) bits.push(`${segments}×${segments} 网格`)
+    const stats = payload.stats
+    if (stats) {
+      if (isFiniteNumber(stats.minHeight) && isFiniteNumber(stats.maxHeight)) {
+        bits.push(
+          `高程 ${Math.round(stats.minHeight)}~${Math.round(stats.maxHeight)}m（高差 ${Math.round(
+            stats.maxHeight - stats.minHeight
+          )}m）`
+        )
+      }
+      if (isFiniteNumber(stats.cutVolume)) bits.push(`挖 ${wan(stats.cutVolume)} 万m³`)
+      if (isFiniteNumber(stats.fillVolume)) bits.push(`填 ${wan(stats.fillVolume)} 万m³`)
+    }
+    const materials = payload.materials
+    if (materials) {
+      const floor = materialName(materials.floor)
+      const wall = materialName(materials.wall)
+      if (floor) bits.push(`坑底材质 ${floor}`)
+      if (wall) bits.push(`坑壁材质 ${wall}`)
+      if (Array.isArray(materials.patches) && materials.patches.length) {
+        bits.push(`手绘区域 ${materials.patches.length} 块`)
+      }
+    }
+    if (payload.view?.texture === false) bits.push('无影像（顶点着色）')
+    if (isFiniteNumber(payload.view?.waterLevel)) bits.push(`水位 ${Math.round(payload.view.waterLevel)}m`)
     return bits.join(' · ')
   }
   const keys = Object.keys(payload)

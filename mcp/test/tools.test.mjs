@@ -14,6 +14,15 @@ import {
   describeScene
 } from '../src/lib/scene.mjs'
 import { loadJson, stripFence } from '../src/lib/json-input.mjs'
+import {
+  buildTerrainPlan,
+  circlePolygon,
+  pickTerrainPayload,
+  polygonArea,
+  readTerrainContext,
+  rectPolygon,
+  terrainPlanMarkdown
+} from '../src/lib/terrain.mjs'
 
 // ---------------------------------------------------------------------------
 // 夹具
@@ -323,6 +332,46 @@ test('scene_get：视频与 tiles 自定义节点读出关键参数', () => {
   assert.match(text, /视频节点只记 `url` 源的机位/)
 })
 
+test('scene_get：地形节点读出范围、网格、方量与材质来源', () => {
+  const doc = makeScene()
+  doc.nodes.push({
+    type: 'custom',
+    id: 'terrain',
+    kind: 'terrain',
+    payload: {
+      kind: 'cesium-dev-kit/terrain-edit',
+      version: 1,
+      mode: 'area',
+      area: { center: { lng: 117.1, lat: 36.25 }, size: 2400, segments: 160, feather: 90 },
+      polygon: [
+        { lng: 117.09, lat: 36.24 },
+        { lng: 117.11, lat: 36.24 },
+        { lng: 117.11, lat: 36.26 }
+      ],
+      grid: { segments: 160, base: [], current: [] },
+      view: { texture: false, waterLevel: 800 },
+      stats: { minHeight: 780.2, maxHeight: 1180.9, cutVolume: 38337000, fillVolume: 18765000 },
+      materials: {
+        floor: { source: 'https://cdn/x/坑底_砂土.jpg', tileSize: 30, strength: 1 },
+        wall: { source: 'File', tileSize: 20, strength: 0.8 },
+        patches: [{ positions: [{ lng: 117.1, lat: 36.25 }], tileSize: 8, opacity: 1, source: null }]
+      }
+    }
+  })
+  const text = sceneMarkdown(doc)
+  assert.match(text, /范围 2400m/)
+  assert.match(text, /160×160 网格/)
+  assert.match(text, /高程 780~1181m（高差 401m）/)
+  // 方量按「万m³」报，和面板读数一致
+  assert.match(text, /挖 3833\.7 万m³/)
+  assert.match(text, /填 1876\.5 万m³/)
+  assert.match(text, /坑底材质 坑底_砂土\.jpg/)
+  assert.match(text, /坑壁材质 File/)
+  assert.match(text, /手绘区域 1 块/)
+  assert.match(text, /无影像（顶点着色）/)
+  assert.match(text, /水位 800m/)
+})
+
 test('scene_apply：set-custom 浅合并视频参数，保留其余字段', () => {
   const { doc, log, skipped } = applySceneEdits(makeScene(), [
     { op: 'set-custom', id: 'cam-01', patch: { opacity: 0.6, show: false } }
@@ -410,4 +459,157 @@ test('loadJson：坏 JSON 的报错指向具体位置', async () => {
 
 test('loadJson：文件不存在时提示路径', async () => {
   await assert.rejects(() => loadJson({ path: join(tmpdir(), 'nope-not-here.json'), label: '场景文档' }), /读不到场景文档文件/)
+})
+
+// ---------------------------------------------------------------------------
+// terrain_plan：命令单编排（不碰高度场，只拼计划）
+// ---------------------------------------------------------------------------
+
+test('polygonArea：1 分经纬度见方的地块约 200 米边长', () => {
+  const square = [
+    [117.1, 36.2],
+    [117.11, 36.2],
+    [117.11, 36.21],
+    [117.1, 36.21]
+  ]
+  const area = polygonArea(square)
+  // 0.01° 纬度 ≈ 1105m，0.01° 经度 ≈ 111320*cos(36.2°) ≈ 898m
+  assert.ok(area > 900000 && area < 1050000, `面积异常：${area}`)
+  assert.equal(polygonArea([[1, 2]]), 0)
+})
+
+test('rectPolygon / circlePolygon：按中心点与米数生成顶点', () => {
+  const rect = rectPolygon([117.1, 36.2], [400, 300])
+  assert.equal(rect.length, 4)
+  const width = polygonArea(rect)
+  assert.ok(width > 100000 && width < 140000, `矩形面积异常：${width}`)
+
+  const circle = circlePolygon([117.1, 36.2], 200)
+  assert.equal(circle.length, 24)
+  const cArea = polygonArea(circle)
+  const ideal = Math.PI * 100 * 100
+  assert.ok(cArea > ideal * 0.95 && cArea < ideal * 1.05, `圆形面积异常：${cArea}`)
+})
+
+const terrainNode = {
+  type: 'custom',
+  id: 'terrain-1',
+  kind: 'terrain',
+  payload: {
+    kind: 'terrain',
+    version: 1,
+    mode: 'polygon',
+    polygon: [
+      { lng: 117.09, lat: 36.24 },
+      { lng: 117.11, lat: 36.24 },
+      { lng: 117.11, lat: 36.26 }
+    ],
+    area: { segments: 160 },
+    grid: { segments: 160 },
+    stats: { area: 420000, minHeight: 1020, maxHeight: 1088, cutVolume: 38337000, fillVolume: 1876500 },
+    materials: {
+      floor: { source: '/tex/gravel.jpg' },
+      wall: { source: null },
+      patches: [{ positions: [] }]
+    }
+  }
+}
+
+test('pickTerrainPayload：认地形 payload，也认整份场景文档', () => {
+  assert.equal(pickTerrainPayload(terrainNode.payload).stats.area, 420000)
+  assert.equal(pickTerrainPayload({ kind: 'cesium-dev-kit/twin-scene', nodes: [terrainNode] }).stats.area, 420000)
+  assert.equal(pickTerrainPayload({ nodes: [{ type: 'layer' }] }), null)
+  assert.equal(pickTerrainPayload(null), null)
+})
+
+test('readTerrainContext：抽出现状里能指挥下一步的几项', () => {
+  const ctx = readTerrainContext(terrainNode.payload)
+  assert.equal(ctx.mode, 'polygon')
+  assert.equal(ctx.polygon.length, 3)
+  assert.equal(ctx.segments, 160)
+  assert.equal(ctx.cut, 38337000)
+  assert.equal(ctx.floor, '/tex/gravel.jpg')
+  assert.equal(ctx.wall, null)
+  assert.equal(ctx.patches, 1)
+})
+
+test('buildTerrainPlan：缺 polygon 时按 area 自动补第一步，并粗估方量', () => {
+  const { plan, estimate, notes } = buildTerrainPlan({
+    area: { center: [117.1, 36.25], size: [600, 400] },
+    steps: [
+      { op: 'apply', mode: 'sink', depth: 60, stepHeight: 6 },
+      { op: 'floor', source: '/tex/gravel.jpg', tileSize: 30 }
+    ]
+  })
+  assert.equal(plan.kind, 'cesium-dev-kit/terrain-plan')
+  assert.equal(plan.steps[0].op, 'polygon')
+  assert.equal(plan.steps[0].positions.length, 4)
+  assert.equal(plan.steps.length, 3)
+  assert.ok(estimate && estimate.kind === 'cut' && estimate.volume > 0)
+  assert.ok(notes.some((note) => note.includes('矩形')))
+})
+
+test('buildTerrainPlan：给了 base 就沿用快照范围', () => {
+  const context = readTerrainContext(terrainNode.payload)
+  const { plan, notes } = buildTerrainPlan({ context, steps: [{ op: 'apply', depth: 20 }] })
+  assert.equal(plan.steps[0].op, 'polygon')
+  assert.deepEqual(plan.steps[0].positions, [
+    [117.09, 36.24],
+    [117.11, 36.24],
+    [117.11, 36.26]
+  ])
+  assert.equal(plan.steps[0].segments, 160)
+  assert.ok(notes.some((note) => note.includes('沿用')))
+})
+
+test('buildTerrainPlan：circle 区域生成多边形，模板步骤也算改地形', () => {
+  const { plan } = buildTerrainPlan({
+    area: { center: [117.1, 36.25], size: [300], shape: 'circle' },
+    steps: [{ op: 'template', type: 'pit', depth: 40, stepHeight: 5 }]
+  })
+  assert.equal(plan.steps[0].positions.length, 24)
+  assert.equal(plan.steps[1].op, 'template')
+})
+
+test('buildTerrainPlan：改地形却没给范围、op 写错、steps 为空都会拒绝', () => {
+  assert.throws(
+    () => buildTerrainPlan({ steps: [{ op: 'apply', depth: 60 }] }),
+    /没给范围/
+  )
+  assert.throws(() => buildTerrainPlan({ area: { center: [1, 2], size: [10] }, steps: [{ op: 'excavate' }] }), /不认识/)
+  assert.throws(() => buildTerrainPlan({ steps: [] }), /steps 不能为空/)
+  assert.throws(
+    () => buildTerrainPlan({ area: { center: [1, 2], size: [10] }, steps: [{ op: 'patch', positions: [[1, 2], [2, 3]] }] }),
+    /至少要 3 个顶点/
+  )
+})
+
+test('terrainPlanMarkdown：步骤表 + 方量粗估 + 一行 runPlan + 可解析的 JSON', () => {
+  const built = buildTerrainPlan({
+    area: { center: [117.1, 36.25], size: [600, 400] },
+    steps: [
+      { op: 'apply', mode: 'sink', depth: 60, stepHeight: 6, waterLevel: 'auto' },
+      { op: 'wall', source: '/tex/rock.jpg', projection: 'triplanar' }
+    ]
+  })
+  const text = terrainPlanMarkdown(built)
+  assert.match(text, /# 地形计划/)
+  assert.match(text, /\| 2 \| `apply` \|/)
+  assert.match(text, /万m³ 挖方/)
+  assert.match(text, /await terrainEdit\.runPlan\(plan\)/)
+  assert.match(text, /坑壁材质 → \/tex\/rock\.jpg/)
+
+  const json = /const plan = ([\s\S]*?)\nawait terrainEdit/.exec(text)[1]
+  const parsed = JSON.parse(json)
+  assert.equal(parsed.kind, 'cesium-dev-kit/terrain-plan')
+  assert.equal(parsed.steps[1].depth, 60)
+})
+
+test('terrainPlanMarkdown：带现场摘要与现有材质提示', () => {
+  const context = readTerrainContext(terrainNode.payload)
+  const built = buildTerrainPlan({ context, steps: [{ op: 'clearMaterials' }] })
+  const text = terrainPlanMarkdown({ ...built, context })
+  assert.match(text, /现有地形块/)
+  assert.match(text, /现有材质：坑底 \/tex\/gravel\.jpg/)
+  assert.match(text, /清空底部 \/ 坑壁材质/)
 })

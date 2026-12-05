@@ -33,14 +33,37 @@ API 索引来源（按优先级）：
 | 工具 | 输入 | 输出 |
 | --- | --- | --- |
 | `perf_report` | `kit.perf.report()` + `kit.perf.prescribe()` 的 JSON | 指标表、症状与原因归因、按性价比排序的处方，每条带改法代码 |
-| `scene_get` | `kit.twinScene.exportScene()` 的 JSON | 场景摘要：相机 / 图层 / 标注 / 分析结果 / 自定义节点（视频机位与投影参数、tiles 样式与抬高）+ 隐患清单 |
+| `scene_get` | `kit.twinScene.exportScene()` 的 JSON | 场景摘要：相机 / 图层 / 标注 / 分析结果 / 自定义节点（视频机位与投影参数、tiles 样式与抬高、地形的挖填方与材质）+ 隐患清单 |
 | `scene_apply` | 场景文档 + 一批结构化改动 | 改好的完整文档、逐条执行记录与差异，可直接 `importScene()` |
+| `terrain_plan` | 地形节点 payload（或整份场景文档）+ 区域 + 步骤 | 一份可执行的地形计划（`cesium-dev-kit/terrain-plan`）：步骤表、方量粗估、页面侧一行 `runPlan()` 的 JSON |
 
-三个工具都接受 `path` 参数指向磁盘上的 JSON 文件，省掉复制粘贴。
+四个工具都接受 `path` 参数指向磁盘上的 JSON 文件，省掉复制粘贴。
+
+### 为什么 `terrain_plan` 不自己算高度场
+
+形变数学只有库里那一份（`deformTerrain()` / `applyTerrainTemplate()`）。MCP 跑在 Node 里，既没有 Cesium 也没有 viewer；
+如果在这里重写一遍「按台阶挖坑」，同一条命令在浏览器和 Node 里早晚会算出两种坑。所以它只负责**编排**：
+
+```
+AI 说「这块地挖 60 米，台阶 6 米，坑底铺砾石」
+        ↓ terrain_plan 产出命令单（不含高度场）
+页面里 await terrainEdit.runPlan(plan)   ← 真正动高度场的是库里同一套代码
+        ↓
+getStats() / exportData() 回到 AI 手里，下一步决策有据可依
+```
+
+步骤字段与库里的 `TerrainPlanStep` 一一对应（`op` 取 `polygon` / `apply` / `template` / `water` /
+`contour` / `floor` / `wall` / `patch` / `clearPatches` / `clearMaterials` / `undo` / `clear`），
+没写的字段一律不补默认值——默认值归 `apply()` 管，两边各存一份默认值迟早对不上。
 
 `kit.tiles` / `kit.video` 通过适配器写进场景文档时，落在 `custom` 节点里（`kind: 'tiles' | 'video'`）。
 `scene_get` 会把视频的位姿、密度、遮挡、不透明度，以及 tiles 的 SSE、显存上限、抬高、有无样式逐项读出来；
 这两个适配器由 `createKit()` 自动注册，单独用 `TwinScene` 时才需要手动挂。
+
+地形编辑（`TerrainEdit`）也走同一个通道（`kind: 'terrain'`，payload 就是 `exportData()` 的快照）。
+快照里是几万个浮点的高度场，`scene_get` 不把它整套抛给模型，只抽能指挥下一步动作的几项：
+范围 / 网格、高程区间与高差、挖填方（万m³）、坑底与坑壁材质来源、手绘区域块数、有无影像、水位。
+需要动高度场本身时，让页面侧 `importHeightField()` 或 `importData()` 落地 —— 与下面「它不做什么」一致。
 
 ## 它不做什么（重要）
 
@@ -74,6 +97,7 @@ kit.twinScene.importScene(sceneJson)
 - 「这个场景里有什么？哪些图层还原不了？」→ 图层表 + 无 url 的图层会被点名
 - 「把相机挪到 800 米高，再给这三个点画条巡检路线」→ `scene_apply` 直接产出可导入 JSON
 - 「2 号监控视频调到 0.6 不透明度，tiles 再抬高 3 米」→ `scene_get` 读出节点 id 与现值，`scene_apply` 用 `set-custom` 改
+- 「这个挖方场地挖了多少、坑底换的是什么材质？」→ `scene_get` 从地形节点读出范围、高差、挖填方与材质来源，不用把高度场整个喂给模型
 
 ## `scene_apply` 支持的改动
 

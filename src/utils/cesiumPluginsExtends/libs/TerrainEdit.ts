@@ -16,11 +16,12 @@ import {
   dedupePolygon,
   gridLngLat,
   hash2d,
-  innerHeightRange,
   metersPerDegLng,
   niceContourInterval,
   polygonArea,
   polygonCenter,
+  resolveWaterLevel,
+  sampleGridHeight,
   terrainStats,
   terrainVertexColor
 } from './terrain/terrainGrid'
@@ -29,6 +30,8 @@ import { packHeights, unpackHeights } from './terrain/terrainData'
 import type { TerrainHeightsPayload } from './terrain/terrainData'
 import { applyTerrainTemplate } from './terrain/terrainTemplates'
 import type { TerrainTemplateOptions } from './terrain/terrainTemplates'
+import { normalizeTerrainPlan } from './terrain/terrainPlan'
+import type { TerrainPlan, TerrainPlanStep } from './terrain/terrainPlan'
 import type { HeightField } from './terrain/terrainInterchange'
 import type {
   TerrainBounds,
@@ -50,6 +53,8 @@ export type { TerrainHeightsPayload }
 export type { HeightField }
 /** 地形模板（`applyTemplate()` 的参数类型） */
 export type { TerrainTemplateType, TerrainTemplateOptions } from './terrain/terrainTemplates'
+/** 地形计划（`runPlan()` 的参数类型），外部可只依赖这几个类型拼命令单 */
+export type { TerrainPlan, TerrainPlanStep, TerrainPlanOp, TerrainPlanPosition } from './terrain/terrainPlan'
 
 /**
  * 按住左键时的持续施加速度（毫秒一次）。
@@ -196,6 +201,101 @@ const EARTH_APPLY_GLSL = `
 }
 `
 
+/**
+ * 用户材质（底部 / 边坑）与手绘区域遮罩的着色器公共部分。
+ *
+ * 两套材质都按「顶点法线与局部 up 的夹角」混合，所以坑底与立面能各自换贴图，
+ * 不需要在 CPU 端逐顶点分类。平面投影用 `uEast` / `uNorth` 两个局部轴做点积：
+ * 块体的局部坐标是 ECEF 换算来的，x/z 并不等于「东西 / 南北」，
+ * 直接用 `vLocalPos.xz` 投影会让整张材质在地图上歪一个角度。
+ */
+const TERRAIN_MATERIAL_COMMON_GLSL = `
+uniform vec3 uUp;
+uniform vec3 uEast;
+uniform vec3 uNorth;
+uniform sampler2D uFloorMap;
+uniform vec2 uFloorScale;
+uniform vec2 uFloorOrigin;
+uniform float uFloorStrength;
+uniform float uFloorPlanar;
+uniform vec3 uFloorAvg;
+uniform sampler2D uWallMap;
+uniform vec2 uWallScale;
+uniform vec2 uWallOrigin;
+uniform float uWallStrength;
+uniform float uWallPlanar;
+uniform vec3 uWallAvg;
+uniform sampler2D uPatchMask;
+uniform float uPatchStrength;
+uniform float uFloorPatch;
+uniform float uWallPatch;
+// 只声明 vNormalL。vEdit / vMoved / vSteep 由注入处（fragCommon）声明一次，
+// 着色器里重复声明 varying 会编译失败，整个面变黑。
+varying vec3 vNormalL;
+
+vec3 teTriplanar(sampler2D tex, vec3 p, vec3 n, vec2 scale) {
+  vec3 an = abs(n);
+  vec3 w = an / max(an.x + an.y + an.z, 0.0001);
+  return texture2D(tex, p.zy * scale).rgb * w.x
+       + texture2D(tex, p.xz * scale).rgb * w.y
+       + texture2D(tex, p.xy * scale).rgb * w.z;
+}
+
+/**
+ * 材质取色。
+ *
+ * 除了投影，还要处理远景：一块 2.4km 的地面上按 8m 平铺就是 300 次重复，
+ * 远处一个像素跨几十个贴图块，mipmap + 各向异性照样会抖出一层规则的小格子
+ * （看着像铺了张网格布）。所以按「一个贴图块占多少像素」淡出到这张图的平均色：
+ * 近处纹理清楚，远处是一片同色的地面，不再有格子。
+ *
+ * @param uv     平面投影用的 UV（同时也是估算像素密度的基准）
+ * @param avg    贴图平均色（CPU 侧 1x1 采样得到）
+ */
+vec3 teMaterialColor(sampler2D tex, vec2 uv, vec3 p, vec3 n, vec2 scale, float planar, vec3 avg) {
+  vec3 c = planar > 0.5 ? texture2D(tex, uv).rgb : teTriplanar(tex, p, n, scale);
+  float tilePx = 1.0 / max(max(fwidth(uv.x), fwidth(uv.y)), 1e-6);
+  return mix(avg, c, smoothstep(2.0, 12.0, tilePx));
+}
+`
+
+/** 底部材质：只在「被真正挖过 / 填过的近水平面」上替换（坑底、台地顶面） */
+const FLOOR_APPLY_GLSL = `
+if (uFloorStrength > 0.001) {
+  // 先无条件采样再算权重：fwidth 在非一致分支里是未定义行为，
+  // 放在「权重 > 0.001」里面会在分界线上抖出色块
+  vec2 tePlane = vec2(dot(vLocalPos, uEast), dot(vLocalPos, uNorth));
+  vec2 teFloorUv = (tePlane - uFloorOrigin) * uFloorScale;
+  vec3 teFloorC = teMaterialColor(uFloorMap, teFloorUv, vLocalPos, teNrm, uFloorScale, uFloorPlanar, uFloorAvg);
+  // vSteep 是高度场的真实坡度（≈tan 倾角），不是顶点法线：
+  // 法线被相邻缓坡平均过，陡壁上 |n·up| 依然接近 1，用它判定整面墙都进不了「立面」。
+  // teAa 把分界按像素宽度抹开一格，否则 160x160 的格网会在坑沿上留一圈锯齿
+  float teFloorW = (1.0 - smoothstep(0.22 - teAa, 0.5 + teAa, vSteep))
+    * smoothstep(0.08, 0.45, vMoved)
+    * uFloorStrength * (1.0 - teMaskV * uFloorPatch);
+  diffuseColor.rgb = mix(diffuseColor.rgb, teFloorC, teFloorW);
+}
+`
+
+/**
+ * 边坑材质：只在陡立面上替换，叠在程序化岩土之后。
+ *
+ * 顺序上必须在 `EARTH_APPLY_GLSL` 之后：岩土断面是按挖填量算的，
+ * 若先上用户材质再变岩土，用户上传的「坑壁材质」会被岩土整片盖掉。
+ */
+const WALL_APPLY_GLSL = `
+if (uWallStrength > 0.001) {
+  vec2 tePlaneW = vec2(dot(vLocalPos, uEast), dot(vLocalPos, uNorth));
+  vec2 teWallUv = (tePlaneW - uWallOrigin) * uWallScale;
+  vec3 teWallC = teMaterialColor(uWallMap, teWallUv, vLocalPos, teNrm, uWallScale, uWallPlanar, uWallAvg);
+  // 同样只在挖填过的陡面上生效：天然陡坎（moved≈0）保持影像，不会被材质盖住
+  float teWallW = smoothstep(0.4 - teAa, 0.9 + teAa, vSteep)
+    * smoothstep(0.08, 0.45, vMoved)
+    * uWallStrength * (1.0 - teMaskV * uWallPatch);
+  diffuseColor.rgb = mix(diffuseColor.rgb, teWallC, teWallW);
+}
+`
+
 /** 两个经纬度点之间的近似地面距离（米），只用于判断指针走了多远 */
 function geoDistanceMeters(a: TerrainLngLat, b: TerrainLngLat): number {
   const mPerDegLat = 111319.49079327358
@@ -203,6 +303,45 @@ function geoDistanceMeters(a: TerrainLngLat, b: TerrainLngLat): number {
   const dx = (b.lng - a.lng) * mPerDegLng
   const dy = (b.lat - a.lat) * mPerDegLat
   return Math.sqrt(dx * dx + dy * dy)
+}
+
+/**
+ * 载入一张材质贴图，统一成「可以直接 `drawImage`、也能直接当纹理源」的对象。
+ *
+ * 支持 URL / Blob / File / 图片 / 画布 / ImageBitmap / 已建好的 THREE.Texture。
+ * URL 一律按 `crossOrigin = 'anonymous'` 取：不带这个，跨域图片画进画布后
+ * `getImageData` 会抛 SecurityError，整个地表贴图上传失败、编辑区直接变黑。
+ */
+async function loadMaterialImage(source: any): Promise<any> {
+  if (!source) throw new CesiumDevKitError('INVALID_ARGUMENT', '缺少材质贴图')
+  if (typeof source === 'string') return loadImageElement(source)
+  if (typeof Blob !== 'undefined' && source instanceof Blob) {
+    const url = URL.createObjectURL(source)
+    try {
+      return await loadImageElement(url)
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+  }
+  if (source.isTexture) {
+    const image = source.image
+    if (!image) throw new CesiumDevKitError('INVALID_ARGUMENT', '材质纹理还没有图像数据')
+    if (image.width && image.height) return image
+    throw new CesiumDevKitError('INVALID_ARGUMENT', '材质纹理暂不支持该图像类型')
+  }
+  if (source.width && source.height) return source
+  throw new CesiumDevKitError('INVALID_ARGUMENT', '无法识别的材质贴图来源')
+}
+
+function loadImageElement(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    img.onload = () => resolve(img)
+    img.onerror = () =>
+      reject(new CesiumDevKitError('INVALID_ARGUMENT', `材质贴图加载失败：${url}`))
+    img.src = url
+  })
 }
 
 /** 多边形顶点输入：`[lng, lat]`、`[lng, lat, height]`、`{lng, lat}` 或 Cesium.Cartesian3 */
@@ -215,14 +354,22 @@ export type TerrainEditPosition =
 
 /** 绘制参数 */
 export interface TerrainEditDrawOptions {
-  /** 线条颜色，默认 `#7defff` */
+  /** 线条颜色，默认 `#7defff`；`purpose: 'patch'` 时默认 `#ffb300`（压在深色坑底上不糊） */
   color?: string
-  /** 线宽（像素），默认 4 */
+  /** 线宽（像素），默认 4；`purpose: 'patch'` 时默认 6 */
   width?: number
   /** 绘制完成后回调，参数为经纬度顶点（度） */
   callback?: (polygon: TerrainLngLatHeight[]) => void
   /** 网格分辨率（每边划分数），默认 64 */
   segments?: number
+  /**
+   * 绘制用途，默认 `region`。
+   *
+   * - `region`：画完直接生成（或重建）地形编辑块；
+   * - `patch`：只取多边形，**不动地形**，回调里把顶点交给 `addSurfacePatch()` 铺材质。
+   *   这个模式下的拾取走「编辑后地表」，所以能直接在坑底描边。
+   */
+  purpose?: 'region' | 'patch'
 }
 
 /** 形变参数（在地形模块基础上增加了水位） */
@@ -370,6 +517,43 @@ export interface TerrainEditSnapshot {
   brush: TerrainEditBrushState
   /** 导出时的土方统计，便于「不载入模型也能读数据」的展示场景 */
   stats: TerrainEditStatsResult | null
+  /**
+   * 材质与手绘材质区域（可选字段，旧数据没有也能正常载入）。
+   *
+   * **贴图本身不进快照**：一张 2048² 的图转 base64 就是几 MB，会把「导出数据 277KB」
+   * 这个特性直接毁掉。这里只存来源是 URL 的那些，`File` / 画布来源的记 `null`，
+   * 载入时跳过，需要调用方自己重新上传。
+   */
+  materials?: TerrainMaterialSnapshot | null
+}
+
+/** 区域材质的状态快照（只有 URL 来源能随快照一起存） */
+export interface TerrainMaterialStateSnapshot {
+  /** 贴图来源；非 URL 来源为 null，载入时会被跳过 */
+  source: string | null
+  /** 平铺尺寸（米/次） */
+  tileSize: number
+  /** 混合强度 0~1 */
+  strength: number
+  /** 投影方式 */
+  projection: 'planar' | 'triplanar'
+  /** 是否被手绘区域覆盖 */
+  respectPatches: boolean
+}
+
+/** 材质快照 */
+export interface TerrainMaterialSnapshot {
+  /** 底部材质 */
+  floor: TerrainMaterialStateSnapshot | null
+  /** 边坑材质 */
+  wall: TerrainMaterialStateSnapshot | null
+  /** 手绘材质区域 */
+  patches: Array<{
+    positions: TerrainLngLat[]
+    tileSize: number
+    opacity: number
+    source: string | null
+  }>
 }
 
 /**
@@ -386,6 +570,143 @@ export interface TerrainHeightField {
   base: Float32Array
   /** 编辑后地形高度（米）；与 `base` 之差即每点挖填量（负数挖、正数填） */
   current: Float32Array
+}
+
+/**
+ * 地表取高的方式（`sampleHeight()` / `placeOnSurface()`）。
+ *
+ * - `bilinear`：格网双线性插值，与网格顶点处的表面完全一致；
+ * - `max`：在采样半径内取最高点，**宁可略微悬空也不埋进坡里**，
+ *   适合底座较宽的模型（塔吊、集装箱、设备基础）。
+ */
+export type TerrainSurfaceSampleMode = 'bilinear' | 'max'
+
+/** 地表取高参数 */
+export interface TerrainSampleHeightOptions {
+  /** 取高方式，默认 `bilinear`（与网格顶点插值结果一致） */
+  mode?: TerrainSurfaceSampleMode
+  /**
+   * 采样半径（米），默认 0（只取中心点）。
+   *
+   * 大于 0 时在中心点周围再采一圈（8 个方向）后按 `mode` 合并。
+   * 台阶、坑壁这种高度突变的位置，单点采样会让半个模型陷进立面里，
+   * 给一个接近模型底座半径的值就能压住大半的穿模。
+   */
+  footprint?: number
+}
+
+/**
+ * 贴地绑定：`placeOnSurface()` 记录的一条「把某个 three 对象钉在地表上」的绑定。
+ *
+ * 每次地形变化后由 `_refreshSurfaceBindings()` 重算，外部只读。
+ */
+export interface TerrainSurfaceBinding {
+  /** 被贴地的 three 对象 */
+  object: any
+  /** 放置点的经度（度） */
+  lng: number
+  /** 放置点的纬度（度） */
+  lat: number
+  /** 相对地表的垂直偏移（米），负数表示埋进地表 */
+  offset: number
+  /** 取高方式 */
+  mode: TerrainSurfaceSampleMode
+  /** 采样半径（米） */
+  footprint: number
+  /** 最近一次采样到的地表高程（米）；瓦片还没建好时为 null */
+  height: number | null
+}
+
+/**
+ * `pickSurface()` 的拾取结果。
+ *
+ * `height` 取的是「屏幕上看得到的那层地表」（含 `settle` 下沉与边缘 `stitch` 修正），
+ * 和 `placeOnSurface()` 落位时用的是同一套值，拿到后可以直接喂给
+ * `scene.positionToWorldVector([lng, lat, height])`，不必再自己换算。
+ */
+export interface TerrainSurfacePickResult {
+  /** 经度（度） */
+  lng: number
+  /** 纬度（度） */
+  lat: number
+  /** 地表高度（米，椭球高） */
+  height: number
+  /** true 表示命中的是编辑块；false 表示落在编辑区外、命中的是真实地形 */
+  edited: boolean
+}
+
+/**
+ * 材质角色：
+ * - `floor`：近水平的底面（坑底、平台顶面、缓坡）；
+ * - `wall`：陡立的立面（坑壁、台阶立面）。
+ */
+export type TerrainMaterialRole = 'floor' | 'wall'
+
+/**
+ * 材质贴图来源。
+ *
+ * 支持 URL 字符串、`File` / `Blob`、`HTMLImageElement`、`HTMLCanvasElement`、
+ * `ImageBitmap`，也接受已经建好的 `THREE.Texture`（直接复用，不重复上传）。
+ */
+export type TerrainTextureSource =
+  | string
+  | Blob
+  | HTMLImageElement
+  | HTMLCanvasElement
+  | ImageBitmap
+  | any
+
+/** 区域材质参数（`setFloorMaterial()` / `setWallMaterial()`） */
+export interface TerrainMaterialOptions {
+  /**
+   * 平铺尺寸：多少米重复一次贴图，默认 8。
+   *
+   * 材质类贴图（砾石、混凝土、草皮）都是可平铺的小图，用米来定尺寸比用 UV 直观；
+   * 想「一张图铺满整块区域」请传 `0`，此时按格网范围拉伸一次。
+   */
+  tileSize?: number
+  /** 混合强度 0~1，默认 1（完全替换原材质） */
+  strength?: number
+  /**
+   * 投影方式，默认 `floor` 用 `planar`（水平投影）、`wall` 用 `triplanar`（三向投影）。
+   * `wall` 走水平投影会把立面拉成竖条，不建议。
+   */
+  projection?: 'planar' | 'triplanar'
+  /**
+   * 是否让手绘材质区域覆盖它，默认 true。
+   *
+   * 打开时手绘区域内不再叠区域材质（手绘优先）；关掉则两者叠加。
+   */
+  respectPatches?: boolean
+}
+
+/** 手绘材质区域参数（`addSurfacePatch()`） */
+export interface TerrainSurfacePatchOptions {
+  /** 多边形顶点（经纬度），至少 3 个 */
+  positions: TerrainEditPosition[]
+  /** 材质贴图 */
+  map: TerrainTextureSource
+  /**
+   * 平铺尺寸（米/次），默认 `0`：整张图铺满多边形外接矩形。
+   * 传正数时按该尺寸平铺（砾石 / 草皮这类可平铺材质）。
+   */
+  tileSize?: number
+  /** 不透明度 0~1，默认 1 */
+  opacity?: number
+}
+
+/** 一条手绘材质区域的运行时状态 */
+export interface TerrainSurfacePatch {
+  /** 多边形顶点（度） */
+  positions: TerrainLngLat[]
+  /** 已加载的贴图 */
+  texture: any
+  /** 平铺尺寸（米/次），0 表示铺满外接矩形 */
+  tileSize: number
+  /** 不透明度 */
+  opacity: number
+  /** 原始来源（是字符串 URL 时才能随快照一起存） */
+  source: TerrainTextureSource | null
 }
 
 
@@ -541,7 +862,41 @@ export interface TerrainEditInstance {
   applyTemplate(options: TerrainTemplateOptions): TerrainEditInstance
 
   /**
+   * 执行一份「地形编辑计划」（可序列化的步骤单）。
+   *
+   * 每一步对应一个实例方法：`polygon` → `setPolygon()`、`apply` → `apply()`、
+   * `template` → `applyTemplate()`、`water` / `contour` / `floor` / `wall` / `patch` /
+   * `clearPatches` / `clearMaterials` / `undo` / `clear` 同名方法。
+   * 返回值是 Promise，因为第一步 `polygon` 要采样地形。
+   *
+   * **为什么要有这条入口**：形变数学只有一份（`deformTerrain()` / `applyTerrainTemplate()`）。
+   * 让 AI、后端或低代码配置自己算高度场，等于在第二处重写一遍「按台阶挖坑」，两边
+   * 迟早算出两种坑。所以外部只产出步骤单，执行仍走库里的同一条代码路径。
+   *
+   * 计划在 `terrain/terrainPlan.ts` 里做校验：`op` 不认识、缺必填字段、经纬度越界、
+   * 改地形之前没圈范围，都会在执行前抛 `INVALID_ARGUMENT`，并指明是第几步。
+   *
+   * @param plan - 计划对象 / 步骤数组 / 它们的 JSON 字符串
+   * @example
+   * // One command from an AI: outline a plot, dig 60 m, pave the floor with gravel
+   * await terrainEdit.runPlan({
+   *   kind: 'cesium-dev-kit/terrain-plan',
+   *   version: 1,
+   *   steps: [
+   *     { op: 'polygon', positions: [[117.095, 36.245], [117.105, 36.245], [117.105, 36.255]] },
+   *     { op: 'apply', mode: 'sink', depth: 60, stepHeight: 6, waterLevel: 'auto' },
+   *     { op: 'floor', source: '/tex/gravel.jpg', tileSize: 30 }
+   *   ]
+   * })
+   */
+  runPlan(plan: TerrainPlan | TerrainPlanStep[] | string): Promise<TerrainEditInstance>
+
+  /**
    * 设置水面高度并立即重绘。
+   *
+   * 0~1 是「坑深的百分比」：坑深按这次**实际挖掉了多少**算（原平均高度 − 现平均高度），
+   * 所以起伏几百米的山区选一大块范围也不会把水面抬到山腰上；`'auto'` 等于 0.6。
+   * 大于 1 视为绝对高程（米），原样使用。
    * @param level - 相对水位（0~1）/ 绝对高程（米）/ 'auto' / null
    */
   setWaterLevel(level: number | 'auto' | null): TerrainEditInstance
@@ -656,6 +1011,162 @@ export interface TerrainEditInstance {
    * terrainEdit.importHeightField(field).enableBrush(true)
    */
   importHeightField(field: HeightField): TerrainEditInstance
+
+  /**
+   * 取某个经纬度处「编辑后地表」的高度（米，椭球高）。
+   *
+   * 这是外部唯一该用的取高入口，坑底、坡面、台阶都按**屏幕上真正画出来的那层地表**
+   * 计算：格网双线性插值，并扣掉整体下沉量（`settle`）与边缘对齐量（`_stitch`），
+   * 所以拿它摆放模型不会出现「按原始地形高度摆、结果悬在坑口」的问题。
+   *
+   * 三种返回情形要分清：
+   * - 落在编辑格网内：编辑后的高度；
+   * - 落在格网外（或还没圈定范围）：退回真实地形的高度（`globe.getHeight`），
+   *   它随当前 LOD 变化，同一座山粗 LOD 会低一两米，只适合做兜底；
+   * - 地形瓦片还没建好、格网外又取不到值：返回 `null`。**不要把 `null` 当 0 用**。
+   *
+   * @param lng - 经度（度）
+   * @param lat - 纬度（度）
+   * @param options - 取高方式与采样半径
+   * @returns 地表高度（米）；取不到时返回 null
+   * @example
+   * const h = terrainEdit.sampleHeight(117.1, 36.25)
+   * const wide = terrainEdit.sampleHeight(117.1, 36.25, { footprint: 8, mode: 'max' })
+   */
+  sampleHeight(
+    lng: number,
+    lat: number,
+    options?: TerrainSampleHeightOptions
+  ): number | null
+
+  /**
+   * 把一个 three 对象钉在编辑后的地形表面上，并在地形变化后自动重新贴地。
+   *
+   * 解决的就是「挖完坑模型还悬在坑口 / 堆完土模型被埋掉」这件事：
+   * 调用一次之后，`apply()`、`applyTemplate()`、笔刷涂抹、`importData()`、
+   * `importHeightField()`、`undo()`、`clear()` 都会自动把绑定的对象重新落到新地表上，
+   * 相机停稳导致边缘对齐量变化时也会跟着走。
+   *
+   * 三条使用约束（不满足就是「看起来没生效」而不是 bug）：
+   * 1. 对象必须已经通过 `scene.add(obj)` 加进同一个 three 场景，本方法只改它的 `position`；
+   * 2. 只对 three 对象有效。Cesium 的 `Entity` / 3D Tiles 不归这张网格管，
+   *    它们在挖方区照样悬空、在填方区照样被埋（要给 tileset 单独挂裁剪多边形）；
+   * 3. 前提是 three 与 Cesium 共享深度（`fusion: 'single-context'` + `depth: 'canvas-blit'`），
+   *    否则编辑面会整片盖住模型，贴得再准也看不出来。
+   *
+   * @param object3D - 要贴地的 three 对象（`THREE.Object3D`）
+   * @param lng - 放置点经度（度）
+   * @param lat - 放置点纬度（度）
+   * @param offset - 相对地表的垂直偏移（米），默认 0；模型原点在底面时建议给 0.05~0.2 防止共面闪烁
+   * @param options - 取高方式与采样半径（台阶 / 坡面上建议给 `footprint` + `mode: 'max'`）
+   * @example
+   * scene.add(model)
+   * terrainEdit.placeOnSurface(model, 117.1, 36.25, 0.1, { footprint: 6, mode: 'max' })
+   * terrainEdit.apply({ mode: 'sink', depth: 60, stepHeight: 6 }) // the model drops with the pit floor
+   */
+  placeOnSurface(
+    object3D: any,
+    lng: number,
+    lat: number,
+    offset?: number,
+    options?: TerrainSampleHeightOptions
+  ): TerrainEditInstance
+
+  /**
+   * 解除某个对象的贴地绑定（不会把它从场景里移除，也不会再改它的位置）。
+   *
+   * @param object3D - 之前传给 `placeOnSurface()` 的 three 对象
+   */
+  unplaceOnSurface(object3D: any): TerrainEditInstance
+
+  /**
+   * 屏幕坐标 → 编辑后地表上的经纬度与高度（拖放模型的落点用它）。
+   *
+   * 和 `viewer.scene.pickPosition()` / `globe.pick()` 的区别在于「坑里」：
+   * 编辑区底下的原地形被 `globe.clippingPolygons` 挖空了，那两个接口在坑内要么打空、
+   * 要么命中坑口，落点会偏出几十到上百米。这里先与编辑块求交（沿射线行进 + 二分），
+   * 命中不到才退回真实地形，所以坑底、台阶立面都能取到正确的点。
+   *
+   * @param windowPosition - 屏幕坐标 `{ x, y }`（如 `movement.position` / `movement.endPosition`）
+   * @returns 落点；射线没打到任何地表时返回 null
+   * @example
+   * new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas).setInputAction((m) => {
+   *   const hit = terrainEdit.pickSurface(m.position)
+   *   if (!hit) return
+   *   terrainEdit.placeOnSurface(model, hit.lng, hit.lat, 0.1)
+   * }, Cesium.ScreenSpaceEventType.LEFT_CLICK)
+   */
+  pickSurface(windowPosition: { x: number; y: number }): TerrainSurfacePickResult | null
+
+  /**
+   * 替换**近水平面**（坑底 / 台地顶面 / 平地）的材质。
+   *
+   * 和 `setCutSurface()` 的关系：那个是内置的程序化岩土，只能改开关和颜色；
+   * 这个方法接受任意贴图，下沉坑的底、抬升块的顶面都会被换掉。
+   * 立面（坑壁 / 台地侧壁）不受影响，要换立面用 `setWallMaterial()`。
+   *
+   * 只铺在**真正被挖填过**的地方（高差 > 2m）：编辑区里没动过的平地保持影像原样；
+   * 平面 / 立面按高度场的真实坡度区分（约 12° 以下算平面、24° 以上算立面），
+   * 不依赖顶点法线——法线被相邻缓坡平均过，陡壁会被误判成平面。
+   *
+   * 不依赖影像贴图：`setTextureEnabled(false)` 的顶点着色模式下同样生效。
+   *
+   * `tileSize` 是「一块贴图盖多少米」，不是重复次数：2.4km 的场地按 8m 铺就是 300 次重复，
+   * 屏幕上每个像素跨几十块贴图，会糊成一片规则小格子。给 30m 以上才能看出纹理本身；
+   * 远处会自动淡到这张图的平均色，所以不会出现摩尔纹织成的网格。
+   *
+   * @param source - 贴图：URL / `Blob` / `File` / `HTMLImageElement` / `Canvas` / `THREE.Texture`；传 `null` 复原
+   * @param options - `tileSize`（米/次，默认 8）、`strength`、`projection`、`respectPatches`
+   * @example
+   * await terrainEdit.setFloorMaterial('/textures/grass.jpg', { tileSize: 30 })
+   */
+  setFloorMaterial(
+    source: TerrainTextureSource | null,
+    options?: TerrainMaterialOptions
+  ): Promise<TerrainEditInstance>
+
+  /**
+   * 替换**陡立面**（坑壁 / 台阶侧壁 / 台地侧面）的材质。
+   *
+   * 默认走三向投影（triplanar），贴到竖直面上不会拉成条纹。
+   * @param source - 贴图来源；传 `null` 复原
+   * @param options - `tileSize` 默认 8，`projection` 默认 `triplanar`
+   * @example
+   * await terrainEdit.setWallMaterial('/textures/rock.jpg', { tileSize: 12 })
+   */
+  setWallMaterial(
+    source: TerrainTextureSource | null,
+    options?: TerrainMaterialOptions
+  ): Promise<TerrainEditInstance>
+
+  /** 清空底部 / 边坑材质，回到内置表现（程序化岩土 / 影像贴图） */
+  clearSurfaceMaterials(): TerrainEditInstance
+
+  /**
+   * 手绘一块区域并铺上材质（画布烘焙进地表贴图，可叠加多块）。
+   *
+   * 配合 `beginDraw({ purpose: 'patch' })` 使用：绘制回调拿到的多边形直接传进来即可。
+   * 区域内外是硬边，需要过渡时把 `tileSize` 调大、或自己再叠一块半透明的。
+   *
+   * @example
+   * terrainEdit.beginDraw({ purpose: 'patch' }, (polygon) => {
+   *   terrainEdit.addSurfacePatch({ positions: polygon, map: '/textures/gravel.jpg', tileSize: 4 })
+   * })
+   */
+  addSurfacePatch(options: TerrainSurfacePatchOptions): Promise<TerrainEditInstance>
+
+  /** 移除第 index 块手绘区域（按加入顺序，从 0 开始） */
+  removeSurfacePatch(index: number): TerrainEditInstance
+
+  /** 清空全部手绘区域（回到原始影像） */
+  clearSurfacePatches(): TerrainEditInstance
+
+  /** 取手绘区域列表（只读副本，不含贴图对象） */
+  getSurfacePatches(): Array<{
+    positions: TerrainLngLat[]
+    tileSize: number
+    opacity: number
+  }>
 
   /**
    * 就地开辟一块可连续涂抹的地形编辑区域（不需要先画多边形）。
@@ -788,6 +1299,14 @@ export function createTerrainEditModule() {
   const DEFAULT_SEGMENTS = 64
   const MAX_HISTORY = 20
   const DRAFT_SOURCE_NAME = 'cesium-dev-kit-terrain-edit'
+  /**
+   * 手绘草稿线抬高量（米）
+   *
+   * patch 模式的草稿点高度取自高度场，正好落在编辑后地表的三角面上，
+   * 和 three 编辑块的顶面同深度 → 全程 depth test 失败，看上去「线根本不存在」。
+   * 抬 2 m 在这个尺度下肉眼看不出偏移，却足够把线拉到地表之上。
+   */
+  const DRAFT_SURFACE_LIFT = 2
   /** 边缘对齐的默认重算间隔（毫秒） */
   const DEFAULT_FOLLOW_INTERVAL = 200
   /** 相机停下多久之后才重算边缘对齐：留出瓦片精化的时间，避免刚停下就按旧 LOD 定高度 */
@@ -930,6 +1449,7 @@ export function createTerrainEditModule() {
     this._dirty = false
     this._prevController = undefined
     this._drawing = false
+    this._drawPurpose = 'region'
     this._draftPoints = []
     this._handler = null
     this._draftSource = null
@@ -982,10 +1502,40 @@ export function createTerrainEditModule() {
     this._clip = null
     this._clipWarned = false
     this._depthHinted = false
+    // 贴地绑定：Object3D -> { lng, lat, offset, mode, footprint, height }
+    // 用 Map 而不是数组：同一个模型重复 placeOnSurface 只保留一条，避免同一帧被摆两次
+    this._surfaceBindings = new Map()
+    // 高度场 / 缝合量变过、但绑定还没重算
+    this._bindingsDirty = false
+    // 用户材质：底部（近水平面）/ 边坑（陡立面）
+    this._materials = { floor: null, wall: null }
+    // 手绘材质区域：按加入顺序叠加，后画的压住先画的
+    this._patches = []
+    this._patchMaskCanvas = null
+    this._patchMaskTexture = null
+    // 未绘制的原始影像副本：手绘区域每次重画都从它开始，避免层层叠加
+    this._pristineCanvas = null
+    this._pristineSource = null
+    this._whiteTexture = null
 
     attachDestroy(this)
     registerCleanup(this, () => this.dispose())
   } as unknown as TerrainEditConstructor
+
+  /**
+   * 去掉值为 `undefined` 的键。
+   *
+   * `apply()` 用 `hasOwnProperty(opts, 'waterLevel')` 判断「这次要不要改水面」，
+   * 计划步骤里没写的字段一律是 `undefined`，直接摊进 options 会被当成「显式设成空」，
+   * 于是刷一下坑就把水面清了。所有从计划透传给实例方法的对象都先过这一道。
+   */
+  const defined = <T extends Record<string, any>>(obj: T): T => {
+    const out: Record<string, any> = {}
+    for (const key of Object.keys(obj)) {
+      if (obj[key] !== undefined) out[key] = obj[key]
+    }
+    return out as T
+  }
 
   TerrainEdit.prototype = {
     /**
@@ -1088,6 +1638,10 @@ export function createTerrainEditModule() {
         if (queued > 0) return
         this._seamDirty = true
         this._seamDeadline = nowMs() + SEAM_SETTLE_MS
+        // 瓦片刚建好，之前因为取不到真实地形而没落位的贴地对象补一次。
+        // 这里是事件回调而不是逐帧路径，直接刷新：overlay 模式下没有逐帧回调可等。
+        this._bindingsDirty = true
+        if (this._surfaceBindings && this._surfaceBindings.size) this._refreshSurfaceBindings()
       })
       this._tileProgressRemove = typeof remove === 'function' ? remove : null
       return this
@@ -1103,6 +1657,11 @@ export function createTerrainEditModule() {
      */
     _onTerrainFrame(this: TerrainEditInstance & Record<string, any>, time?: number) {
       if (this._disposed) return
+      // 贴地对象先落位：它不依赖格网（没有编辑范围时贴的是真实地形），
+      // 且必须赶在本帧 three 绘制之前改完 position。
+      if (this._bindingsDirty && this._surfaceBindings && this._surfaceBindings.size) {
+        this._refreshSurfaceBindings()
+      }
       const grid = this._grid
       const root = this._root
       if (!grid || !root) return
@@ -1201,6 +1760,8 @@ export function createTerrainEditModule() {
         surface.geometry.computeBoundingSphere()
         this._buildContours()
         this._stitchDirty = true
+        // 边缘对齐量变了，贴地模型的位置也要跟着更新
+        this._bindingsDirty = true
         return true
       }
 
@@ -1222,6 +1783,7 @@ export function createTerrainEditModule() {
       // 显式开启了裙边（`skirtDepth > 0`）时，顶边跟着块面一起走
       if (this._skirtMesh) this._updateSkirtGeometry(grid, stitch)
       this._stitchDirty = true
+      this._bindingsDirty = true
       return true
     },
 
@@ -1627,7 +2189,16 @@ export function createTerrainEditModule() {
       const points: TerrainLngLatHeight[] = this._draftPoints.slice()
       if (includeCursor && this._draftCursor) points.push(this._draftCursor)
       if (points.length < minCount) return []
-      return points.map((p: TerrainLngLatHeight) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0))
+      // 手绘材质区域贴着「编辑后地表」走：坑底那一层真实地形已经被裁掉，
+      // 再用 height=0 + clampToGround 描边，线会掉到坑口甚至整条不显示。
+      const useSurface = this._drawPurpose === 'patch'
+      return points.map((p: TerrainLngLatHeight) =>
+        Cesium.Cartesian3.fromDegrees(
+          p.lng,
+          p.lat,
+          useSurface ? (p.height || 0) + DRAFT_SURFACE_LIFT : 0
+        )
+      )
     },
 
     /**
@@ -1637,14 +2208,25 @@ export function createTerrainEditModule() {
     _ensureDraftGraphics(this: TerrainEditInstance & Record<string, any>) {
       if (this._draftOutline) return
       const source = this._ensureDraftSource()
-      const color = Cesium.Color.fromCssColorString(this._drawColor || '#7defff')
+      const patch = this._drawPurpose === 'patch'
+      const color = Cesium.Color.fromCssColorString(this._drawColor || (patch ? '#ffb300' : '#7defff'))
+      // glow 会把颜色往白里洗，patch 模式要的是「一眼看清」，所以只留一点点
+      const material = new Cesium.PolylineGlowMaterialProperty({
+        glowPower: patch ? 0.06 : 0.18,
+        color
+      })
       this._draftOutline = source.entities.add({
         name: 'terrain-edit-outline',
         polyline: {
           positions: new Cesium.CallbackProperty(() => this._draftCartesians(true, 2), false),
           width: this._drawWidth || 4,
-          clampToGround: true,
-          material: new Cesium.PolylineGlowMaterialProperty({ glowPower: 0.18, color })
+          clampToGround: !patch,
+          material,
+          // 抬高 2 m 已经能躲开地表，但视线贴着坑壁看过去时线仍会被壁面挡住，
+          // 命不中深度就退化成这个材质，保证「画到哪儿」始终看得见（只对 patch 生效）
+          depthFailMaterial: patch
+            ? new Cesium.PolylineGlowMaterialProperty({ glowPower: 0.06, color })
+            : undefined
         }
       })
     },
@@ -1656,7 +2238,8 @@ export function createTerrainEditModule() {
     _ensureDraftFill(this: TerrainEditInstance & Record<string, any>) {
       if (this._draftFill) return
       const source = this._ensureDraftSource()
-      const color = Cesium.Color.fromCssColorString(this._drawColor || '#3fd8ff')
+      const patch = this._drawPurpose === 'patch'
+      const color = Cesium.Color.fromCssColorString(this._drawColor || (patch ? '#ffb300' : '#3fd8ff'))
       this._draftFill = source.entities.add({
         name: 'terrain-edit-fill',
         polygon: {
@@ -1664,9 +2247,9 @@ export function createTerrainEditModule() {
             () => new Cesium.PolygonHierarchy(this._draftCartesians(true, 3)),
             false
           ),
-          material: color.withAlpha(0.16),
+          material: color.withAlpha(patch ? 0.24 : 0.16),
           classificationType: Cesium.ClassificationType.BOTH,
-          perPositionHeight: false
+          perPositionHeight: this._drawPurpose === 'patch'
         }
       })
     },
@@ -1679,15 +2262,16 @@ export function createTerrainEditModule() {
       const source = this._ensureDraftSource()
       this._draftPoints.push(point)
       this._draftCursor = null
+      const onSurface = this._drawPurpose === 'patch'
       source.entities.add({
         name: 'terrain-edit-vertex',
-        position: Cesium.Cartesian3.fromDegrees(point.lng, point.lat, 0),
+        position: Cesium.Cartesian3.fromDegrees(point.lng, point.lat, onSurface ? point.height || 0 : 0),
         point: {
           pixelSize: this._draftPoints.length === 1 ? 10 : 8,
           color: Cesium.Color.fromCssColorString(this._draftPoints.length === 1 ? '#ffe066' : '#ffffff'),
           outlineColor: Cesium.Color.fromCssColorString('#0b2a3a'),
           outlineWidth: 2,
-          heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+          heightReference: onSurface ? Cesium.HeightReference.NONE : Cesium.HeightReference.CLAMP_TO_GROUND,
           disableDepthTestDistance: Number.POSITIVE_INFINITY
         }
       })
@@ -1733,8 +2317,13 @@ export function createTerrainEditModule() {
       this.cancelDraw()
       this._drawing = true
       this._draftPoints = []
-      this._drawColor = (options && options.color) || this._options.color || '#7defff'
-      this._drawWidth = (options && options.width) || 4
+      const purpose = (options && options.purpose) === 'patch' ? 'patch' : 'region'
+      this._drawPurpose = purpose
+      // 手绘区域要压在坑底的岩土 / 影像上，默认的青色和它对比不够；
+      // patch 模式默认给饱和金黄 + 更粗的线，自己传 color / width 仍以入参为准。
+      this._drawColor =
+        (options && options.color) || (purpose === 'patch' ? '#ffb300' : this._options.color || '#7defff')
+      this._drawWidth = (options && options.width) || (purpose === 'patch' ? 6 : 4)
       this._drawSegments = (options && options.segments) || this._options.segments || DEFAULT_SEGMENTS
       this._drawCallback = options && options.callback
       this._draftCursor = null
@@ -1744,33 +2333,42 @@ export function createTerrainEditModule() {
       const handler = new Cesium.ScreenSpaceEventHandler(this._viewer.scene.canvas)
       this._handler = handler
 
-      handler.setInputAction((movement: any) => {
-        const cartesian = this._pickTerrain(movement.position)
-        if (!cartesian) return
+      // 手绘材质区域画在「编辑后地表」上：坑底的原地形已经被裁掉，
+      // 走 globe.pick 会打空或命中坑口，描出来的边会跑到坑外去。
+      const pickPoint = (position: any) => {
+        if (this._drawPurpose === 'patch') {
+          const hit = this._pickLngLat(position)
+          if (!hit) return null
+          // 描边要贴着编辑后的地表，高度直接取高度场
+          const height = this.sampleHeight(hit.lng, hit.lat)
+          return { lng: hit.lng, lat: hit.lat, height: height == null ? 0 : height }
+        }
+        const cartesian = this._pickTerrain(position)
+        if (!cartesian) return null
         const carto = Cesium.Cartographic.fromCartesian(cartesian)
-        if (!carto) return
-        this._addDraftVertex({
+        if (!carto) return null
+        return {
           lng: Cesium.Math.toDegrees(carto.longitude),
           lat: Cesium.Math.toDegrees(carto.latitude),
           height: carto.height || 0
-        })
+        }
+      }
+
+      handler.setInputAction((movement: any) => {
+        const point = pickPoint(movement.position)
+        if (!point) return
+        this._addDraftVertex(point)
       }, Cesium.ScreenSpaceEventType.LEFT_CLICK)
 
       handler.setInputAction((movement: any) => {
         if (!this._draftPoints.length) return
-        const cartesian = this._pickTerrain(movement.endPosition)
-        if (!cartesian) {
+        const point = pickPoint(movement.endPosition)
+        if (!point) {
           this._draftCursor = null
           return
         }
-        const carto = Cesium.Cartographic.fromCartesian(cartesian)
-        if (!carto) return
         // CallbackProperty(isConstant=false) 每帧重新取值，这里只更新数据
-        this._draftCursor = {
-          lng: Cesium.Math.toDegrees(carto.longitude),
-          lat: Cesium.Math.toDegrees(carto.latitude),
-          height: carto.height || 0
-        }
+        this._draftCursor = point
       }, Cesium.ScreenSpaceEventType.MOUSE_MOVE)
 
       handler.setInputAction(() => this.finishDraw(), Cesium.ScreenSpaceEventType.LEFT_DOUBLE_CLICK)
@@ -1800,6 +2398,12 @@ export function createTerrainEditModule() {
 
       this._clearDraft()
       const callback = this._drawCallback
+      // 手绘材质区域：只把多边形交回调用方，**绝不重建地形**
+      //（重建会重采样高度场，把刚才挖的坑推平，这是最容易踩的一个坑）
+      if (this._drawPurpose === 'patch') {
+        if (typeof callback === 'function') callback(polygon)
+        return this
+      }
       const done = this.setPolygon(polygon, {
         segments: this._drawSegments,
         slopeWidth: this._options.slopeWidth
@@ -1818,6 +2422,8 @@ export function createTerrainEditModule() {
      */
     cancelDraw(this: TerrainEditInstance & Record<string, any>) {
       this._drawing = false
+      // 草稿已销毁，purpose 留着会让下一次绘制误判成材质区域
+      this._drawPurpose = 'region'
       this._destroyHandler()
       this._clearDraft()
       return this
@@ -2350,6 +2956,13 @@ export function createTerrainEditModule() {
       geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
       geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
       geometry.setAttribute('aCut', new THREE.BufferAttribute(cuts, 1))
+      // 「这块顶点被真动过多少」（0~1，按 |高差| 归一）。只给材质门控用：
+      // 坑底 / 坑壁材质只铺在挖填过的地方，编辑区里没动过的平地保持影像原样。
+      geometry.setAttribute('aMoved', new THREE.BufferAttribute(new Float32Array(grid.vertexCount), 1))
+      // 真实坡度（|相邻高差| / 格距，约等于 tan 倾角），由 _bakeShading 从高度场直接算。
+      // 立面 / 平面的判定只能用这个：顶点法线是相邻三角面平均出来的，
+      // 一整面陡壁的法线会被上下两端的缓坡拉平，|n·up| 仍然接近 1，分不出立面。
+      geometry.setAttribute('aSteep', new THREE.BufferAttribute(new Float32Array(grid.vertexCount), 1))
       // 编辑区域掩膜：初始全 0（未编辑），刷过之后由 _refreshEditRegion 更新
       geometry.setAttribute('aEdit', new THREE.BufferAttribute(new Float32Array(grid.vertexCount), 1))
       geometry.setIndex(indices)
@@ -2395,6 +3008,10 @@ export function createTerrainEditModule() {
       if (waterLevel != null) {
         this._buildWater(waterLevel)
       }
+
+      // 换了范围 / 载入了新高度场：绑定的模型要落到新地表上
+      this._bindingsDirty = true
+      if (this._surfaceBindings && this._surfaceBindings.size) this._refreshSurfaceBindings()
 
       return this
     },
@@ -3032,6 +3649,9 @@ export function createTerrainEditModule() {
       // 块面高度变了，边界裙边的顶边得跟着走，否则刷到边界时裙边会脱开一条缝
       this._seamDirty = true
       this._seamDeadline = nowMs() + SEAM_SETTLE_MS
+      // 高度场已经变了，贴地对象立刻重算：调用方 await apply() 之后就能拿到摆好的模型，
+      // 不用等下一帧（overlay 模式下没有逐帧回调，等也等不到）
+      if (this._surfaceBindings && this._surfaceBindings.size) this._refreshSurfaceBindings()
       return this
     },
 
@@ -3170,26 +3790,71 @@ export function createTerrainEditModule() {
       const material = new THREE.MeshBasicMaterial(params)
       // aEdit：编辑区域掩膜（见 _refreshEditRegion）。始终注入，只有刷过的地方才显示。
       material.onBeforeCompile = (shader: any) => {
+        // 材质只依赖 position / normal，不依赖 map。所以即使关掉影像贴图
+        // （顶点着色模式、没有 vMapUv），底部 / 边坑材质也照样生效。
         const vertexDecl =
-          '\nattribute float aEdit;\nvarying float vEdit;' +
-          (canvas ? '\nattribute float aCut;\nvarying float vCut;\nvarying vec3 vLocalPos;' : '')
+          '\nattribute float aEdit;\nattribute float aMoved;\nattribute float aSteep;\nvarying float vEdit;\nvarying float vMoved;\nvarying float vSteep;\nvarying vec3 vLocalPos;\nvarying vec3 vNormalL;' +
+          (canvas ? '\nattribute float aCut;\nvarying float vCut;' : '')
         const vertexBody =
-          '\nvEdit = aEdit;' + (canvas ? '\nvCut = aCut;\nvLocalPos = position;' : '')
+          '\nvEdit = aEdit;\nvMoved = aMoved;\nvSteep = aSteep;\nvLocalPos = position;\nvNormalL = normalize(normal);' +
+          (canvas ? '\nvCut = aCut;' : '')
         shader.vertexShader = shader.vertexShader
           .replace('#include <common>', '#include <common>' + vertexDecl)
           .replace('#include <begin_vertex>', '#include <begin_vertex>' + vertexBody)
-        const fragCommon = '\nvarying float vEdit;' + (canvas ? '\n' + EARTH_COMMON_GLSL : '')
+        // vLocalPos 已经由 EARTH_COMMON_GLSL 声明过一次，别再声明第二遍
+        const fragCommon =
+          '\nvarying float vEdit;\nvarying float vMoved;\nvarying float vSteep;' +
+          (canvas ? '\n' + EARTH_COMMON_GLSL : '\nvarying vec3 vLocalPos;') +
+          TERRAIN_MATERIAL_COMMON_GLSL
         shader.fragmentShader = shader.fragmentShader
           .replace('#include <common>', '#include <common>' + fragCommon)
           .replace('#include <alphamap_fragment>', '#include <alphamap_fragment>\ndiffuseColor.a *= vEdit;')
-        if (canvas) {
-          // 开挖面：把影像渐变成程序化岩土（详见 EARTH_COMMON_GLSL 的注释）
+        {
+          // 注入顺序决定图层顺序：影像 → 底部材质 → 开挖岩土 → 边坑材质。
+          // `EARTH_APPLY_GLSL` 夹在中间是刻意的，见 WALL_APPLY_GLSL 的注释。
+          const matHead =
+            // 手绘遮罩读的是地表 UV，只有影像模式才有
+            (canvas
+              ? '\nfloat teMaskV = texture2D(uPatchMask, vMapUv).r * uPatchStrength;'
+              : '\nfloat teMaskV = 0.0;') +
+            '\nvec3 teNrm = normalize(vNormalL);' +
+            // 分界按像素宽度做一层抗锯齿：不加的话坑沿的分界线会是一排台阶状锯齿
+            '\nfloat teAa = fwidth(vSteep) * 1.5;'
           shader.fragmentShader = shader.fragmentShader.replace(
             '#include <map_fragment>',
-            '#include <map_fragment>\n' + EARTH_APPLY_GLSL
+            '#include <map_fragment>\n' +
+              matHead +
+              '\n' +
+              FLOOR_APPLY_GLSL +
+              (canvas ? EARTH_APPLY_GLSL : '') +
+              WALL_APPLY_GLSL
           )
+          // 材质相关的 uniform 与影像无关，始终创建：否则关掉影像贴图后
+          // setFloorMaterial / setWallMaterial 会悄悄不生效
+          shader.uniforms.uUp = { value: new THREE.Vector3(0, 1, 0) }
+          shader.uniforms.uEast = { value: new THREE.Vector3(1, 0, 0) }
+          shader.uniforms.uNorth = { value: new THREE.Vector3(0, 0, 1) }
+          shader.uniforms.uFloorMap = { value: null }
+          shader.uniforms.uFloorScale = { value: new THREE.Vector2(0.125, 0.125) }
+          shader.uniforms.uFloorOrigin = { value: new THREE.Vector2(0, 0) }
+          shader.uniforms.uFloorStrength = { value: 0 }
+          shader.uniforms.uFloorPlanar = { value: 1 }
+          shader.uniforms.uFloorAvg = { value: new THREE.Color(0.4, 0.4, 0.4) }
+          shader.uniforms.uWallMap = { value: null }
+          shader.uniforms.uWallScale = { value: new THREE.Vector2(0.125, 0.125) }
+          shader.uniforms.uWallOrigin = { value: new THREE.Vector2(0, 0) }
+          shader.uniforms.uWallStrength = { value: 0 }
+          shader.uniforms.uWallPlanar = { value: 0 }
+          shader.uniforms.uWallAvg = { value: new THREE.Color(0.4, 0.4, 0.4) }
+          shader.uniforms.uPatchMask = { value: null }
+          shader.uniforms.uPatchStrength = { value: 0 }
+          shader.uniforms.uFloorPatch = { value: 1 }
+          shader.uniforms.uWallPatch = { value: 1 }
+          material.userData.terrainUniforms = shader.uniforms
+          this._fillMaterialUniforms(shader.uniforms)
         }
       }
+      // 有影像 / 没影像的着色器结构不同，缓存键必须分开
       material.customProgramCacheKey = () => (canvas ? 'terrain-edit-earth' : 'terrain-edit-editmask')
       if (canvas) {
         const tex = this._ensureMapTexture(canvas)
@@ -3210,6 +3875,370 @@ export function createTerrainEditModule() {
         }
       }
       return material
+    },
+
+    /**
+     * 1×1 白色占位贴图。
+     *
+     * 着色器里的材质 sampler **总是声明**，靠 `uFloorStrength / uWallStrength` 控制是否生效，
+     * 而不是用 `#define` 开关：切换材质若触发 program 重编译，会卡一下且整块面闪一帧，
+     * 代价只是多绑一张 1×1 纹理。
+     * @private
+     */
+    _placeholderTexture(this: TerrainEditInstance & Record<string, any>) {
+      if (this._whiteTexture) return this._whiteTexture
+      const data = new Uint8Array([255, 255, 255, 255])
+      const tex = new THREE.DataTexture(data, 1, 1, THREE.RGBAFormat)
+      if ('colorSpace' in tex && THREE.SRGBColorSpace !== undefined) {
+        tex.colorSpace = THREE.SRGBColorSpace
+      }
+      tex.needsUpdate = true
+      this._whiteTexture = tex
+      return tex
+    },
+
+    /**
+     * 载入材质贴图，并按地表贴图的规矩设好环绕 / 各向异性 / 色彩空间。
+     * @private
+     */
+    async _loadSurfaceTexture(this: TerrainEditInstance & Record<string, any>, source: any) {
+      if (source && source.isTexture) {
+        return this._configureSurfaceTexture(source)
+      }
+      const image = await loadMaterialImage(source)
+      const tex = new THREE.Texture(image)
+      return this._configureSurfaceTexture(tex)
+    },
+
+    /**
+     * 材质纹理的统一配置：可平铺、按显卡上限开各向异性、标成 sRGB。
+     * @private
+     */
+    _configureSurfaceTexture(this: TerrainEditInstance & Record<string, any>, tex: any) {
+      if (!tex) return tex
+      tex.wrapS = THREE.RepeatWrapping
+      tex.wrapT = THREE.RepeatWrapping
+      tex.minFilter = THREE.LinearMipmapLinearFilter
+      tex.magFilter = THREE.LinearFilter
+      tex.generateMipmaps = true
+      tex.anisotropy = this._maxAnisotropy()
+      if ('colorSpace' in tex && THREE.SRGBColorSpace !== undefined) {
+        tex.colorSpace = THREE.SRGBColorSpace
+      } else if (THREE.sRGBEncoding != null) {
+        tex.encoding = THREE.sRGBEncoding
+      }
+      tex.needsUpdate = true
+      return tex
+    },
+
+    /**
+     * 取一张贴图的平均色（缩到 1×1 采样）。
+     *
+     * 远景淡出要用它：一块 2.4km 的地面按 8m 平铺是 300 次重复，屏幕上每个像素
+     * 跨几十块贴图，纯采样会抖出一层规则小格子。淡到平均色后远处就是一片同色地面。
+     * 跨域图片读像素会抛异常，这时退回中性灰（远景略偏灰，但不会出错）。
+     * @private
+     */
+    _averageColor(this: TerrainEditInstance & Record<string, any>, image: any) {
+      const fallback = new THREE.Color(0.4, 0.4, 0.4)
+      if (!image || !image.width || !image.height) return fallback
+      try {
+        const canvas = document.createElement('canvas')
+        canvas.width = 1
+        canvas.height = 1
+        const ctx = canvas.getContext('2d')
+        if (!ctx) return fallback
+        ctx.drawImage(image, 0, 0, 1, 1)
+        const data = ctx.getImageData(0, 0, 1, 1).data
+        const color = new THREE.Color(data[0] / 255, data[1] / 255, data[2] / 255)
+        // 采样得到的是 sRGB 数值，uniform 要的是线性值
+        if (typeof (color as any).convertSRGBToLinear === 'function') {
+          ;(color as any).convertSRGBToLinear()
+        }
+        return color
+      } catch (err) {
+        return fallback
+      }
+    },
+
+    /**
+     * 当前范围的东西向 / 南北向尺寸（米），用于把「米/次」换算成 UV 重复次数。
+     * @private
+     */
+    _regionMeters(this: TerrainEditInstance & Record<string, any>) {
+      const grid = this._grid
+      if (!grid) return { width: 1, depth: 1 }
+      const b = grid.bounds
+      const centerLat = (b.minLat + b.maxLat) / 2
+      return {
+        width: Math.max(1, (b.maxLng - b.minLng) * metersPerDegLng(centerLat)),
+        depth: Math.max(1, (b.maxLat - b.minLat) * 111319.49079327358)
+      }
+    },
+
+    /**
+     * 范围左下角在「东 / 北」平面上的坐标，作为平面投影贴图的 UV 原点。
+     *
+     * 局部坐标是从 ECEF 换算来的，`x/z` 不等于东西 / 南北，所以原点也要用
+     * 同一条点积链算出来，否则「一张图铺满整块区域」会整体偏出去一截。
+     * @private
+     */
+    _regionPlaneOrigin(this: TerrainEditInstance & Record<string, any>) {
+      const grid = this._grid
+      const east = this._east
+      const north = this._north
+      if (!grid || !east || !north) return { x: 0, z: 0 }
+      try {
+        const local = this._toLocal(grid.bounds.minLng, grid.bounds.minLat, 0)
+        return { x: local.dot(east), z: local.dot(north) }
+      } catch (e) {
+        return { x: 0, z: 0 }
+      }
+    },
+
+    /**
+     * 把当前材质状态写进 shader uniforms（材质创建与材质切换共用）。
+     * @private
+     */
+    _fillMaterialUniforms(this: TerrainEditInstance & Record<string, any>, uniforms: any) {
+      if (!uniforms) return this
+      const white = this._placeholderTexture()
+      const up = this._up
+      const east = this._east
+      const north = this._north
+      if (uniforms.uUp && up) uniforms.uUp.value.copy(up)
+      if (uniforms.uEast && east) uniforms.uEast.value.copy(east)
+      if (uniforms.uNorth && north) uniforms.uNorth.value.copy(north)
+
+      const region = this._regionMeters()
+      const origin = this._regionPlaneOrigin()
+      const fill = (entry: any, prefix: 'uFloor' | 'uWall') => {
+        const mapU = uniforms[prefix + 'Map']
+        if (!mapU) return
+        mapU.value = entry && entry.texture ? entry.texture : white
+        const scaleU = uniforms[prefix + 'Scale']
+        if (scaleU) {
+          const tile = entry ? Number(entry.tileSize) || 0 : 0
+          if (tile > 0) scaleU.value.set(1 / tile, 1 / tile)
+          else scaleU.value.set(1 / region.width, 1 / region.depth)
+        }
+        const planar = entry ? entry.projection === 'planar' : false
+        const originU = uniforms[prefix + 'Origin']
+        if (originU) originU.value.set(planar ? origin.x : 0, planar ? origin.z : 0)
+        const strengthU = uniforms[prefix + 'Strength']
+        if (strengthU) strengthU.value = entry ? entry.strength : 0
+        const planarU = uniforms[prefix + 'Planar']
+        if (planarU) planarU.value = planar ? 1 : 0
+        const patchU = uniforms[prefix === 'uFloor' ? 'uFloorPatch' : 'uWallPatch']
+        if (patchU) patchU.value = entry && entry.respectPatches === false ? 0 : 1
+        // 远景淡出的目标色：贴图的平均色（创建 uniform 时的默认中性灰够用，这里只在有值时覆盖）
+        const avgU = uniforms[prefix + 'Avg']
+        if (avgU && entry && entry.avg) avgU.value.copy(entry.avg)
+      }
+      fill(this._materials.floor, 'uFloor')
+      fill(this._materials.wall, 'uWall')
+
+      if (uniforms.uPatchMask) uniforms.uPatchMask.value = this._patchMaskTexture || white
+      if (uniforms.uPatchStrength) {
+        uniforms.uPatchStrength.value =
+          this._patches.length && this._patchMaskTexture ? 1 : 0
+      }
+      return this
+    },
+
+    /**
+     * 材质 / 手绘区域变化后，把 uniforms 同步到当前地表材质上（不重建几何）。
+     * @private
+     */
+    _syncMaterialUniforms(this: TerrainEditInstance & Record<string, any>) {
+      const mesh = this._surface
+      const material = mesh && mesh.material
+      const uniforms = material && material.userData && material.userData.terrainUniforms
+      if (!uniforms) return this
+      this._fillMaterialUniforms(uniforms)
+      return this
+    },
+
+    /**
+     * 把手绘材质区域重新画进地表画布，并重建遮罩。
+     *
+     * 为什么画进画布而不是在着色器里做多边形裁剪：地表贴图本来就是一张按经纬度铺开的
+     * canvas，多边形落到画布上就是一条 2D 路径，`clip()` 之后直接 `drawImage` 即可，
+     * 不增加任何 sampler，也不用在片元里逐像素做点在多边形内判断。
+     * 代价是手绘区域必须重绘到影像画布上，所以这里留了一份「未绘制的原始影像」。
+     * @private
+     */
+    _bakeSurfacePatches(this: TerrainEditInstance & Record<string, any>) {
+      const texture = this._texture
+      const canvas: any = texture && texture.canvas
+      if (!canvas || typeof canvas.getContext !== 'function') return this
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return this
+      if (!this._pristineCanvas || this._pristineSource !== canvas) {
+        const pure = document.createElement('canvas')
+        pure.width = canvas.width
+        pure.height = canvas.height
+        const pctx = pure.getContext('2d')
+        if (!pctx) return this
+        pctx.drawImage(canvas, 0, 0)
+        this._pristineCanvas = pure
+        this._pristineSource = canvas
+      }
+      const restore = () => {
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        ctx.globalAlpha = 1
+        ctx.clearRect(0, 0, canvas.width, canvas.height)
+        if (this._pristineCanvas) ctx.drawImage(this._pristineCanvas, 0, 0)
+      }
+      restore()
+      for (let i = 0; i < this._patches.length; i++) {
+        this._drawPatchOnCanvas(ctx, canvas, this._patches[i], texture)
+      }
+      // 跨域贴图会把画布污染掉：一旦污染，整张地表贴图上传时会抛 SecurityError、
+      // 编辑区变全黑。这里探一次，污染就把手绘区域撤掉，退回纯影像。
+      let tainted = false
+      try {
+        ctx.getImageData(0, 0, 1, 1)
+      } catch (e) {
+        tainted = true
+      }
+      if (tainted) {
+        restore()
+        this._patches = []
+        reportError(
+          new CesiumDevKitError(
+            'INVALID_ARGUMENT',
+            '材质贴图跨域被污染，无法绘制到手绘区域；请改用本地文件或同源 URL'
+          ),
+          { scope: 'TerrainEdit.addSurfacePatch' }
+        )
+      }
+      if (this._mapTexture) this._mapTexture.needsUpdate = true
+      this._buildPatchMask()
+      this._syncMaterialUniforms()
+      return this
+    },
+
+    /**
+     * 把单条手绘区域按多边形裁剪画到地表画布上。
+     * @private
+     */
+    _drawPatchOnCanvas(
+      this: TerrainEditInstance & Record<string, any>,
+      ctx: any,
+      canvas: any,
+      patch: TerrainSurfacePatch,
+      texture: any
+    ) {
+      const grid = this._grid
+      if (!grid || !texture || typeof texture.uv !== 'function') return
+      if (!patch || !patch.positions || patch.positions.length < 3) return
+      const image: any = patch.texture && patch.texture.image ? patch.texture.image : patch.texture
+      if (!image || !image.width || !image.height) return
+      const W = canvas.width
+      const H = canvas.height
+      const uv = texture.uv
+      let minX = Infinity
+      let minY = Infinity
+      let maxX = -Infinity
+      let maxY = -Infinity
+      ctx.save()
+      ctx.beginPath()
+      for (let i = 0; i < patch.positions.length; i++) {
+        const p = patch.positions[i]
+        const pair = uv(p.lng, p.lat)
+        const x = pair[0] * W
+        const y = (1 - pair[1]) * H
+        if (i === 0) ctx.moveTo(x, y)
+        else ctx.lineTo(x, y)
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+      ctx.closePath()
+      ctx.clip()
+      ctx.globalAlpha = Math.max(0, Math.min(1, Number(patch.opacity) || 0))
+      const bw = Math.max(1, maxX - minX)
+      const bh = Math.max(1, maxY - minY)
+      const region = this._regionMeters()
+      const tile = Number(patch.tileSize) || 0
+      if (tile > 0) {
+        // 「米/次」换算成画布像素，用 pattern 平铺；不支持 setTransform 的环境退回拉伸
+        const tw = Math.max(1, (tile * W) / region.width)
+        const th = Math.max(1, (tile * H) / region.depth)
+        const pattern =
+          typeof ctx.createPattern === 'function' ? ctx.createPattern(image, 'repeat') : null
+        if (pattern && typeof pattern.setTransform === 'function' && typeof DOMMatrix !== 'undefined') {
+          pattern.setTransform(
+            new DOMMatrix([tw / image.width, 0, 0, th / image.height, minX, minY])
+          )
+          ctx.fillStyle = pattern
+          ctx.fillRect(minX, minY, bw, bh)
+        } else {
+          ctx.drawImage(image, minX, minY, bw, bh)
+        }
+      } else {
+        // 铺满外接矩形：一张图对应一条手绘区域，适合「作业面铺装」「硬化地面」这类整张图
+        ctx.drawImage(image, minX, minY, bw, bh)
+      }
+      ctx.restore()
+      ctx.globalAlpha = 1
+    },
+
+    /**
+     * 重建手绘区域遮罩（白 = 有手绘材质）。
+     *
+     * 遮罩只用来压掉区域材质（手绘优先），所以 1024² 足够：
+     * 它不影响手绘贴图本身的清晰度。
+     * @private
+     */
+    _buildPatchMask(this: TerrainEditInstance & Record<string, any>) {
+      const texture = this._texture
+      if (!texture || typeof texture.uv !== 'function') return this
+      const size = 1024
+      let canvas = this._patchMaskCanvas
+      if (!canvas) {
+        canvas = document.createElement('canvas')
+        canvas.width = size
+        canvas.height = size
+        this._patchMaskCanvas = canvas
+      }
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return this
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      ctx.clearRect(0, 0, size, size)
+      if (this._patches.length) {
+        ctx.fillStyle = '#ffffff'
+        for (let i = 0; i < this._patches.length; i++) {
+          const patch = this._patches[i]
+          if (!patch.positions || patch.positions.length < 3) continue
+          ctx.beginPath()
+          for (let k = 0; k < patch.positions.length; k++) {
+            const p = patch.positions[k]
+            const pair = texture.uv(p.lng, p.lat)
+            const x = pair[0] * size
+            const y = (1 - pair[1]) * size
+            if (k === 0) ctx.moveTo(x, y)
+            else ctx.lineTo(x, y)
+          }
+          ctx.closePath()
+          ctx.globalAlpha = Math.max(0, Math.min(1, Number(patch.opacity) || 0))
+          ctx.fill()
+        }
+        ctx.globalAlpha = 1
+      }
+      if (!this._patchMaskTexture) {
+        const tex = new THREE.CanvasTexture(canvas)
+        tex.wrapS = THREE.ClampToEdgeWrapping
+        tex.wrapT = THREE.ClampToEdgeWrapping
+        tex.minFilter = THREE.LinearFilter
+        tex.magFilter = THREE.LinearFilter
+        tex.generateMipmaps = false
+        this._patchMaskTexture = tex
+      }
+      this._patchMaskTexture.needsUpdate = true
+      return this
     },
 
     /**
@@ -3399,9 +4428,13 @@ export function createTerrainEditModule() {
       const normals = geo.getAttribute('normal')
       const colorsAttr = geo.getAttribute('color')
       const cutAttr = geo.getAttribute('aCut')
+      const movedAttr = geo.getAttribute('aMoved')
+      const steepAttr = geo.getAttribute('aSteep')
       if (!normals || !colorsAttr) return this
       const arr = colorsAttr.array as Float32Array
       const cutArr = cutAttr ? (cutAttr.array as Float32Array) : null
+      const movedArr = movedAttr ? (movedAttr.array as Float32Array) : null
+      const steepArr = steepAttr ? (steepAttr.array as Float32Array) : null
       const count = this._grid.vertexCount
       const current = this._grid.current
       const origin = this._grid.base
@@ -3430,6 +4463,20 @@ export function createTerrainEditModule() {
           shade *= 1 + Math.min(1, moved / 6) * 0.3 * sunDot
         }
         let cut = 0
+        // 材质门控：2m 以内算「没动」，8m 以上算「整块动过」。
+        // 与 _cutSurface 无关，所以关掉开挖面岩土也能正确门控。
+        if (movedArr) movedArr[i] = Math.min(1, Math.max(0, (moved - 2) / 6))
+        // 真实坡度：同样与 _cutSurface 无关，材质据此分「平面 / 立面」
+        if (steepArr) {
+          const r = Math.floor(i / stride)
+          const c = i % stride
+          let step = 0
+          if (c > 0) step = Math.max(step, Math.abs(current[i] - current[i - 1]))
+          if (c < segments) step = Math.max(step, Math.abs(current[i] - current[i + 1]))
+          if (r > 0) step = Math.max(step, Math.abs(current[i] - current[i - stride]))
+          if (r < segments) step = Math.max(step, Math.abs(current[i] - current[i + stride]))
+          steepArr[i] = cellM > 0 ? step / cellM : 0
+        }
         if (cutArr) {
           const delta = current[i] - origin[i]
           if (this._cutSurface && moved > 2) {
@@ -3472,6 +4519,8 @@ export function createTerrainEditModule() {
       }
       colorsAttr.needsUpdate = true
       if (cutAttr) cutAttr.needsUpdate = true
+      if (movedAttr) movedAttr.needsUpdate = true
+      if (steepAttr) steepAttr.needsUpdate = true
       return this
     },
 
@@ -3527,7 +4576,12 @@ export function createTerrainEditModule() {
       if (token !== this._textureToken || this._disposed) return this
       if (result) {
         this._texture = result
+        // 画布换了 / 被重新画过，旧的原图副本已经不可信，强制重拷一份
+        this._pristineCanvas = null
+        this._pristineSource = null
         this._rebuild()
+        // 新画布是干净的影像，手绘材质区域得重新画上去（原副本也会随之更新）
+        this._bakeSurfacePatches()
       }
       return this
     },
@@ -3610,16 +4664,9 @@ export function createTerrainEditModule() {
       this: TerrainEditInstance & Record<string, any>,
       level: number | 'auto' | null | undefined
     ) {
-      if (level === null || level === undefined || !this._grid) return null
-      const value = level === 'auto' ? 0.6 : Number(level)
-      if (!Number.isFinite(value)) return null
-      if (value > 1) return value
-      const grid = this._grid
-      const floor = innerHeightRange(grid, grid.current).min
-      // 以「开挖前的平台高度」当作坑口，水面按坑深百分比抬高
-      const bench = innerHeightRange(grid, grid.base).average
-      if (!(bench > floor)) return floor
-      return floor + (bench - floor) * value
+      if (!this._grid) return null
+      // 具体怎么由「挖掉多少」算水面在纯函数里，脱离 Cesium 可单测
+      return resolveWaterLevel(this._grid, level)
     },
 
     /**
@@ -3891,6 +4938,215 @@ export function createTerrainEditModule() {
       this._texture = null
       this._useTexture = true
       await this._requestTexture()
+      return this
+    },
+
+    /**
+     * 给坑底 / 平台这类近水平面换材质
+     * @function
+     */
+    async setFloorMaterial(
+      this: TerrainEditInstance & Record<string, any>,
+      source: TerrainTextureSource,
+      options: TerrainMaterialOptions = {}
+    ) {
+      return this._setSurfaceMaterial('floor', source, options)
+    },
+
+    /**
+     * 给坑壁 / 台阶立面这类陡面换材质
+     * @function
+     */
+    async setWallMaterial(
+      this: TerrainEditInstance & Record<string, any>,
+      source: TerrainTextureSource,
+      options: TerrainMaterialOptions = {}
+    ) {
+      return this._setSurfaceMaterial('wall', source, options)
+    },
+
+    /**
+     * 清除底部 / 边坑材质（只清材质，不动手绘区域与高度场）
+     * @function
+     */
+    clearSurfaceMaterials(this: TerrainEditInstance & Record<string, any>) {
+      if (this._disposed) return this
+      this._materials = { floor: null, wall: null }
+      this._syncMaterialUniforms()
+      return this
+    },
+
+    /**
+     * 区域材质的实际装载逻辑（`setFloorMaterial` / `setWallMaterial` 共用）
+     * @private
+     */
+    async _setSurfaceMaterial(
+      this: TerrainEditInstance & Record<string, any>,
+      role: TerrainMaterialRole,
+      source: TerrainTextureSource,
+      options: TerrainMaterialOptions = {}
+    ) {
+      if (this._disposed) return this
+      if (source == null) {
+        this._materials[role] = null
+        this._syncMaterialUniforms()
+        return this
+      }
+      const texture = await this._loadSurfaceTexture(source)
+      const opts = options || {}
+      const strength =
+        opts.strength == null ? 1 : Math.min(1, Math.max(0, Number(opts.strength) || 0))
+      this._materials[role] = {
+        texture,
+        // 远景淡出用的平均色
+        avg: this._averageColor(texture && texture.image),
+        // 默认 8m 一次：砾石 / 草皮这类可平铺材质在这个尺度上最自然
+        tileSize: Math.max(0, Number(opts.tileSize == null ? 8 : opts.tileSize) || 0),
+        strength,
+        projection: opts.projection || (role === 'floor' ? 'planar' : 'triplanar'),
+        respectPatches: opts.respectPatches !== false,
+        source: typeof source === 'string' ? source : null
+      }
+      this._syncMaterialUniforms()
+      return this
+    },
+
+    /**
+     * 手绘一块材质区域：把贴图按多边形画进地表贴图
+     * @function
+     */
+    async addSurfacePatch(
+      this: TerrainEditInstance & Record<string, any>,
+      options: TerrainSurfacePatchOptions
+    ) {
+      if (this._disposed) return this
+      if (!this._grid) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', '请先圈定编辑范围，再添加手绘材质区域')
+      }
+      if (!this._texture || !this._texture.canvas) {
+        throw new CesiumDevKitError(
+          'INVALID_ARGUMENT',
+          '当前没有影像贴图（顶点着色模式），手绘材质需要先 setTextureEnabled(true)'
+        )
+      }
+      if (!options || !options.positions) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', 'addSurfacePatch() 缺少 positions')
+      }
+      // 手绘多边形就是普通经纬度数组，复用 setPolygon 那套归一化
+      const normalized = this._normalizePositions(options.positions)
+      const positions: TerrainLngLat[] = normalized.map((p: TerrainLngLat) => ({
+        lng: p.lng,
+        lat: p.lat
+      }))
+      if (positions.length < 3) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', '手绘材质区域至少需要 3 个顶点')
+      }
+      const texture = await this._loadSurfaceTexture(options.map)
+      this._patches.push({
+        positions,
+        texture,
+        tileSize: Math.max(0, Number(options.tileSize) || 0),
+        opacity: options.opacity == null ? 1 : Math.min(1, Math.max(0, Number(options.opacity))),
+        source: typeof options.map === 'string' ? options.map : null
+      })
+      this._bakeSurfacePatches()
+      return this
+    },
+
+    /**
+     * 移除第 index 块手绘材质区域（按加入顺序，从 0 开始）
+     * @function
+     */
+    removeSurfacePatch(this: TerrainEditInstance & Record<string, any>, index: number) {
+      if (this._disposed) return this
+      const i = Math.floor(Number(index))
+      if (!Number.isFinite(i) || i < 0 || i >= this._patches.length) return this
+      this._patches.splice(i, 1)
+      this._bakeSurfacePatches()
+      return this
+    },
+
+    /**
+     * 清空所有手绘材质区域（地表回到影像原样）
+     * @function
+     */
+    clearSurfacePatches(this: TerrainEditInstance & Record<string, any>) {
+      if (this._disposed) return this
+      if (!this._patches.length) return this
+      this._patches = []
+      this._bakeSurfacePatches()
+      return this
+    },
+
+    /**
+     * 取当前手绘材质区域列表（只读副本）
+     * @function
+     */
+    getSurfacePatches(this: TerrainEditInstance & Record<string, any>) {
+      return this._patches.map((patch: TerrainSurfacePatch) => ({
+        positions: patch.positions.map((p: TerrainLngLat) => ({ lng: p.lng, lat: p.lat })),
+        tileSize: patch.tileSize,
+        opacity: patch.opacity
+      }))
+    },
+
+    /** 导出材质状态（贴图只记 URL，避免快照膨胀）@private */
+    _exportMaterials(this: TerrainEditInstance & Record<string, any>): TerrainMaterialSnapshot {
+      const pack = (entry: any): TerrainMaterialStateSnapshot | null =>
+        entry
+          ? {
+              source: entry.source || null,
+              tileSize: entry.tileSize,
+              strength: entry.strength,
+              projection: entry.projection,
+              respectPatches: entry.respectPatches !== false
+            }
+          : null
+      return {
+        floor: pack(this._materials.floor),
+        wall: pack(this._materials.wall),
+        patches: this._patches.map((patch: any) => ({
+          positions: patch.positions.map((p: TerrainLngLat) => ({ lng: p.lng, lat: p.lat })),
+          tileSize: patch.tileSize,
+          opacity: patch.opacity,
+          source: patch.source || null
+        }))
+      }
+    },
+
+    /** 载入快照后恢复材质 @private */
+    async _restoreMaterials(this: TerrainEditInstance & Record<string, any>, data: any) {
+      this._materials = { floor: null, wall: null }
+      this._patches = []
+      if (!data) {
+        this._syncMaterialUniforms()
+        return this
+      }
+      const roles: TerrainMaterialRole[] = ['floor', 'wall']
+      for (const role of roles) {
+        const state = data[role]
+        // File / 画布来源没有可重放的地址，跳过而不是抛错：地形数据本身仍然可用
+        if (!state || !state.source) continue
+        try {
+          await this._setSurfaceMaterial(role, state.source, state)
+        } catch (err: any) {
+          reportError(err, { scope: 'TerrainEdit.importData', role })
+        }
+      }
+      for (const patch of Array.isArray(data.patches) ? data.patches : []) {
+        if (!patch || !patch.source || !Array.isArray(patch.positions)) continue
+        try {
+          await this.addSurfacePatch({
+            positions: patch.positions,
+            map: patch.source,
+            tileSize: patch.tileSize,
+            opacity: patch.opacity
+          })
+        } catch (err: any) {
+          reportError(err, { scope: 'TerrainEdit.importData', role: 'patch' })
+        }
+      }
+      this._syncMaterialUniforms()
       return this
     },
 
@@ -4400,6 +5656,129 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 执行一份地形编辑计划（可序列化的步骤单）
+     *
+     * 逐步骤调用实例方法，不改任何形变数学；`polygon` 要采样地形，所以整体是异步的。
+     * 出错时把步骤序号和 `op` 拼进错误信息，写计划的一眼能看出是哪一步不成立。
+     * @function
+     */
+    async runPlan(
+      this: TerrainEditInstance & Record<string, any>,
+      plan: TerrainPlan | TerrainPlanStep[] | string
+    ) {
+      const normalized = normalizeTerrainPlan(plan)
+      // 计划里可能第一步就 apply（实例本身已经带着页面上的编辑区），
+      // 只有「计划没圈范围、实例也没范围」时才拦，报错点明是哪一步。
+      let planSetRegion = false
+      for (let i = 0; i < normalized.steps.length; i += 1) {
+        const step = normalized.steps[i]
+        if (step.op === 'polygon') planSetRegion = true
+        if (
+          !planSetRegion &&
+          (step.op === 'apply' || step.op === 'template') &&
+          !this._grid
+        ) {
+          throw new CesiumDevKitError(
+            'INVALID_ARGUMENT',
+            `地形计划第 ${i + 1} 步（${step.op}）要改地形，但还没有范围：加一步 polygon，或先在页面上圈定范围`
+          )
+        }
+        try {
+          await this._runPlanStep(step)
+        } catch (err: any) {
+          throw new CesiumDevKitError(
+            'INVALID_ARGUMENT',
+            `地形计划第 ${i + 1} 步（${step.op}）执行失败：${err?.message || err}`
+          )
+        }
+      }
+      return this
+    },
+
+    /**
+     * 执行计划里的单步（`runPlan` 的内核，外部不要直接调）
+     * @private
+     */
+    async _runPlanStep(this: TerrainEditInstance & Record<string, any>, step: TerrainPlanStep) {
+      switch (step.op) {
+        case 'polygon':
+          await this.setPolygon(step.positions as any, {
+            segments: step.segments,
+            slopeWidth: step.slopeWidth,
+            fillHoles: step.fillHoles
+          })
+          return
+        case 'apply':
+          this.apply(
+            defined({
+              mode: step.mode as TerrainEditMode | undefined,
+              depth: step.depth,
+              stepHeight: step.stepHeight,
+              flattenHeight: step.flattenHeight,
+              smoothIterations: step.smoothIterations,
+              waterLevel: step.waterLevel
+            })
+          )
+          return
+        case 'template':
+          this.applyTemplate(
+            defined({
+              type: step.type as never,
+              depth: step.depth,
+              stepHeight: step.stepHeight,
+              targetHeight: step.targetHeight,
+              direction: step.direction,
+              startHeight: step.startHeight,
+              endHeight: step.endHeight
+            })
+          )
+          return
+        case 'water':
+          this.setWaterLevel(step.level as number | 'auto' | null)
+          return
+        case 'contour':
+          this.setContourVisible(!!step.visible)
+          return
+        case 'floor':
+        case 'wall': {
+          const options = defined({
+            tileSize: step.tileSize,
+            strength: step.strength,
+            projection: step.projection as 'planar' | 'triplanar' | undefined,
+            respectPatches: step.respectPatches
+          })
+          if (step.op === 'floor') await this.setFloorMaterial(step.source as any, options)
+          else await this.setWallMaterial(step.source as any, options)
+          return
+        }
+        case 'patch':
+          this.addSurfacePatch(
+            defined({
+              positions: step.positions,
+              map: step.map,
+              tileSize: step.tileSize,
+              opacity: step.opacity
+            }) as any
+          )
+          return
+        case 'clearPatches':
+          this.clearSurfacePatches()
+          return
+        case 'clearMaterials':
+          this.clearSurfaceMaterials()
+          return
+        case 'undo':
+          this.undo()
+          return
+        case 'clear':
+          this.clear()
+          return
+        default:
+          throw new CesiumDevKitError('INVALID_ARGUMENT', `不认识的地形计划步骤 ${String((step as any).op)}`)
+      }
+    },
+
+    /**
      * 设置水面高度
      * @function
      */
@@ -4474,6 +5853,18 @@ export function createTerrainEditModule() {
         this._targetAuto = false
       }
       this._textureToken++
+      // 材质与手绘区域都挂在这块地形上，清掉范围后一起复位
+      this._materials = { floor: null, wall: null }
+      this._patches = []
+      this._pristineCanvas = null
+      this._pristineSource = null
+      if (this._patchMaskTexture && this._patchMaskTexture.dispose) {
+        this._patchMaskTexture.dispose()
+      }
+      this._patchMaskTexture = null
+      // 编辑块没了，贴地对象退回真实地形高度，别留在坑底半空中
+      this._bindingsDirty = true
+      if (this._surfaceBindings && this._surfaceBindings.size) this._refreshSurfaceBindings()
       return this
     },
 
@@ -4544,7 +5935,8 @@ export function createTerrainEditModule() {
           maxDelta: brush.maxDelta,
           strokeLimit: brush.strokeLimit
         },
-        stats: this.getStats()
+        stats: this.getStats(),
+        materials: this._exportMaterials()
       }
     },
 
@@ -4624,7 +6016,9 @@ export function createTerrainEditModule() {
       // 载入数据后重新计算编辑区域：区域数据只挖真正编辑过的地方，多边形数据把洞补回
       if (this._areaMode) this._refreshEditRegion(this._surface && this._surface.geometry)
       else this._clearTerrainClip()
-      if (this._useTexture) this._requestTexture()
+      // 材质要等地表贴图就绪后才能烘焙手绘区域，挂在贴图请求后面
+      const textureReady = this._useTexture ? this._requestTexture() : Promise.resolve(this)
+      void Promise.resolve(textureReady).then(() => this._restoreMaterials(data.materials))
       return this
     },
 
@@ -4709,6 +6103,223 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 取一次地表高度，不做 footprint 合并（`sampleHeight` 的内核）。
+     * @private
+     */
+    _sampleSurfaceOnce(
+      this: TerrainEditInstance & Record<string, any>,
+      lng: number,
+      lat: number
+    ): number | null {
+      const grid: TerrainGrid | null = this._grid
+      if (grid) {
+        const height = sampleGridHeight(grid, lng, lat, {
+          sink: this._sinkDepth || 0,
+          stitch: this._stitch
+        })
+        if (height != null) return height
+      }
+      // 格网外 / 还没圈定范围：退回真实地形。它读的是当前 LOD，
+      // 会随视角变（同一座山能差一两米），只适合当兜底，不能当编辑后的基准面。
+      return this._sampleRenderedHeight(lng, lat)
+    },
+
+    /**
+     * 取某个经纬度处「编辑后地表」的高度（米）
+     * @function
+     */
+    sampleHeight(
+      this: TerrainEditInstance & Record<string, any>,
+      lng: number,
+      lat: number,
+      options: TerrainSampleHeightOptions = {}
+    ): number | null {
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null
+      const mode: TerrainSurfaceSampleMode =
+        options && options.mode === 'max' ? 'max' : 'bilinear'
+      const footprint = Math.max(0, Number(options && options.footprint) || 0)
+      const center = this._sampleSurfaceOnce(lng, lat)
+      if (!footprint) return center
+
+      // 环绕采样：中心 + 8 个方向。台阶 / 坑壁是高度突变面，单点采样会让宽底座模型
+      // 半个身子陷进立面里；多采一圈后 `max` 取最高、`bilinear` 取均值（相当于抹平底座）。
+      const dLat = footprint / 111319.49079327358
+      const dLng = footprint / Math.max(1, metersPerDegLng(lat))
+      let sum = 0
+      let count = 0
+      let max = -Infinity
+      const push = (h: number | null) => {
+        if (h == null) return
+        sum += h
+        count++
+        if (h > max) max = h
+      }
+      push(center)
+      for (let i = 0; i < 8; i++) {
+        const angle = (Math.PI / 4) * i
+        push(
+          this._sampleSurfaceOnce(
+            lng + Math.cos(angle) * dLng,
+            lat + Math.sin(angle) * dLat
+          )
+        )
+      }
+      if (!count) return null
+      return mode === 'max' ? max : sum / count
+    },
+
+    /**
+     * 把 three 对象钉到编辑后的地表上，地形一变就自动重新落位
+     * @function
+     */
+    placeOnSurface(
+      this: TerrainEditInstance & Record<string, any>,
+      object3D: any,
+      lng: number,
+      lat: number,
+      offset = 0,
+      options: TerrainSampleHeightOptions = {}
+    ) {
+      if (this._disposed) return this
+      if (!object3D || !object3D.isObject3D) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', 'placeOnSurface() 需要传入 THREE.Object3D')
+      }
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) {
+        throw new CesiumDevKitError(
+          'INVALID_ARGUMENT',
+          `placeOnSurface() 经纬度非法：${lng}, ${lat}`
+        )
+      }
+      const binding: TerrainSurfaceBinding = {
+        object: object3D,
+        lng,
+        lat,
+        offset: Number.isFinite(offset) ? offset : 0,
+        mode: options && options.mode === 'max' ? 'max' : 'bilinear',
+        footprint: Math.max(0, Number(options && options.footprint) || 0),
+        height: null
+      }
+      if (!this._surfaceBindings) this._surfaceBindings = new Map()
+      // 同一个模型重复调用只保留一条：避免一帧里被两个绑定来回摆
+      this._surfaceBindings.set(object3D, binding)
+      // 没有编辑范围时也要能贴真实地形，所以顺手补装逐帧回调（幂等）
+      this._ensureFollowLoop()
+      this._bindingsDirty = true
+      return this._refreshSurfaceBindings()
+    },
+
+    /**
+     * 解除贴地绑定（不销毁对象、不再改它的位置）
+     * @function
+     */
+    unplaceOnSurface(this: TerrainEditInstance & Record<string, any>, object3D: any) {
+      if (this._surfaceBindings && object3D) this._surfaceBindings.delete(object3D)
+      return this
+    },
+
+    /**
+     * 屏幕坐标 -> 编辑后地表上的经纬度与高度
+     * @function
+     */
+    pickSurface(
+      this: TerrainEditInstance & Record<string, any>,
+      windowPosition: any
+    ): TerrainSurfacePickResult | null {
+      if (this._disposed) return null
+      if (
+        !windowPosition ||
+        !Number.isFinite(windowPosition.x) ||
+        !Number.isFinite(windowPosition.y)
+      ) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', 'pickSurface() 需要 { x, y } 形式的屏幕坐标')
+      }
+      const viewer = this._viewer
+      if (!viewer || viewer.isDestroyed()) return null
+      const scene = viewer.scene
+      if (!scene || !scene.globe) return null
+      const ray = viewer.camera.getPickRay(windowPosition)
+      if (!ray) return null
+
+      // 先打编辑块：坑内的原地形已被裁掉，`globe.pick` 在那里要么打空、要么命中坑口。
+      const edited = this._pickEditedSurface(ray)
+      if (edited) {
+        const lng = Cesium.Math.toDegrees(edited.longitude)
+        const lat = Cesium.Math.toDegrees(edited.latitude)
+        // 高度统一走 sampleHeight：它含 sink / stitch，与 placeOnSurface 落位用的是同一套值，
+        // 拿射线交点的椭球高会和「画出来的面」差出沉降量，模型就贴不上了。
+        const height = this.sampleHeight(lng, lat)
+        return {
+          lng,
+          lat,
+          height: height == null ? edited.height : height,
+          edited: true
+        }
+      }
+
+      const cartesian = scene.globe.pick(ray, scene)
+      if (!cartesian) return null
+      const carto = Cesium.Cartographic.fromCartesian(cartesian)
+      if (!carto) return null
+      return {
+        lng: Cesium.Math.toDegrees(carto.longitude),
+        lat: Cesium.Math.toDegrees(carto.latitude),
+        height: carto.height,
+        edited: false
+      }
+    },
+
+    /**
+     * 把所有贴地绑定重新落位一次。
+     *
+     * 三类触发点：高度场变化（`_updateSurface` / `_rebuild`）、边缘对齐量变化
+     * （`_refreshSeam`，只在融合模式的逐帧回调里跑）、以及瓦片加载完成后的补算。
+     * @private
+     */
+    _refreshSurfaceBindings(this: TerrainEditInstance & Record<string, any>) {
+      const bindings: Map<any, TerrainSurfaceBinding> | null = this._surfaceBindings
+      if (!bindings || !bindings.size) {
+        this._bindingsDirty = false
+        return this
+      }
+      let scene: any = null
+      try {
+        scene = this._getScene()
+      } catch (err) {
+        return this
+      }
+      const group = scene && scene.childrenGroup
+      if (!scene || !group || typeof scene.positionToWorldVector !== 'function') return this
+
+      this._bindingsDirty = false
+      // 逐个调 setObjectPosition 每次都会 updateMatrixWorld(true)：模型一多就是 N 次
+      // 全场景遍历。这里先统一刷一次矩阵，再自己换算，绑定数量基本不影响帧率。
+      if (typeof scene.updateGroupMatrixWorld === 'function') scene.updateGroupMatrixWorld()
+      if (typeof scene.updateMatrixWorld === 'function') scene.updateMatrixWorld(true)
+
+      bindings.forEach((binding: TerrainSurfaceBinding) => {
+        const height = this.sampleHeight(binding.lng, binding.lat, {
+          mode: binding.mode,
+          footprint: binding.footprint
+        })
+        binding.height = height
+        // 瓦片还没建好、格网外又取不到真实地形：保持原位，等瓦片加载 / 下一帧再补
+        if (height == null) return
+        const world = scene.positionToWorldVector([
+          binding.lng,
+          binding.lat,
+          height + binding.offset
+        ])
+        // 对象可能被挂在某个子 group 下，按它自己的父级换算，别一律按场景根算
+        const parent =
+          binding.object.parent && typeof binding.object.parent.worldToLocal === 'function'
+            ? binding.object.parent
+            : group
+        binding.object.position.copy(parent.worldToLocal(world))
+      })
+      return this
+    },
+
+    /**
      * 释放资源
      * @function
      */
@@ -4754,6 +6365,21 @@ export function createTerrainEditModule() {
       this._polygon = []
       this._polygonHeight = []
       this._history = []
+      // 材质 / 手绘区域：只放掉本模块自己建的纹理，用户传进来的纹理归调用方
+      this._materials = { floor: null, wall: null }
+      this._patches = []
+      this._pristineCanvas = null
+      this._pristineSource = null
+      if (this._patchMaskTexture && this._patchMaskTexture.dispose) {
+        this._patchMaskTexture.dispose()
+      }
+      this._patchMaskTexture = null
+      if (this._whiteTexture && this._whiteTexture.dispose) this._whiteTexture.dispose()
+      this._whiteTexture = null
+      // 绑定记录归本模块，对象本身归调用方：只断开引用，不销毁模型
+      if (this._surfaceBindings) this._surfaceBindings.clear()
+      this._surfaceBindings = null
+      this._bindingsDirty = false
     }
   } as unknown as TerrainEditInstance
 

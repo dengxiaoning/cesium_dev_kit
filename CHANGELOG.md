@@ -6,6 +6,48 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.9.0 - 2026-12-05
+
+### 新增 / 变更（Added / Changed）
+
+- 地形编辑新增模型贴地能力：
+  
+  - `sampleHeight(lng, lat, options?)`：取编辑后地表的高度（含沉降与边缘对齐修正），格网外退回真实地形，取不到返回 `null`；
+  - `placeOnSurface(object3D, lng, lat, offset?, options?)`：把 three 对象钉在编辑后的地表上，`apply`、笔刷涂抹、`undo`、`importData`、`clear` 后自动重新落位；
+  - `unplaceOnSurface(object3D)`：解除绑定；
+  - `pickSurface(windowPosition)`：屏幕坐标取编辑后地表落点（坑内也能拾取），返回 `{ lng, lat, height, edited }`，可直接接 `placeOnSurface()`；
+  - 新增 `TerrainSurfaceSampleMode` / `TerrainSampleHeightOptions` / `TerrainSurfaceBinding` / `TerrainSurfacePickResult` 类型，支持 `footprint` + `mode: 'max'` 抑制台阶、坑壁处的穿模；
+  - `terrainGrid` 抽出纯函数 `sampleGridHeight()`，可脱离 Cesium 单测。
+  
+  地形编辑新增材质替换能力：
+  
+  - `setFloorMaterial(source, options?)`：把坑底 / 平台这类**近水平面**换成任意贴图（URL / Blob / File / Image / Canvas / THREE.Texture），传 `null` 复原；
+  - `setWallMaterial(source, options?)`：把坑壁 / 台阶立面这类**陡立面**换成另一张贴图，默认三向投影，竖直面不会被拉成条纹；
+  - 两种材质都只作用在**被真正挖填过的面**上：平面 / 立面的分界用高度场坡度（相邻高差 / 格距）判定，不用顶点法线（法线被相邻缓坡平均后会失灵，陡壁进不了立面区间）；没编辑过的平地、天然陡坎一律保持原影像，不会被材质盖住；
+  - 远景按「一块贴图占多少像素」淡出到贴图平均色（`tileSize` 是米/块，2.4km 场地建议 30m 以上），避免远处拍成一层规则小网格；
+  - `clearSurfaceMaterials()`：一次清掉两种材质；
+  - `addSurfacePatch({ positions, map, tileSize, opacity })`：手绘多边形铺材质，烘焙进地表贴图；`removeSurfacePatch(index)` / `clearSurfacePatches()` / `getSurfacePatches()` 配套管理；
+  - `beginDraw({ purpose: 'patch' })`：绘制模式，草稿线贴编辑后的地表走，画完只回调多边形、不会重建地形块；
+  - 手绘草稿线在 `patch` 模式下默认改成金黄 `#ffb300`、线宽 6、glow 降到 0.06、填充提亮到 0.24——原来的浅青线压在深色坑底上几乎看不见落点；`region` 模式的颜色与线宽保持原样；
+  - 新增 `TerrainMaterialRole` / `TerrainTextureSource` / `TerrainMaterialOptions` / `TerrainSurfacePatchOptions` / `TerrainSurfacePatch` 类型；
+  - 快照新增可选字段 `materials`（`TerrainMaterialSnapshot`），只记录 URL 来源的贴图，`File` 来源在 `importData()` 后需重新上传。
+  
+  地形编辑新增「计划回放」，让外部（AI / 后端配置 / 批处理）能成套下发地形改动：
+  
+  - `runPlan(plan)`：执行一份可序列化的步骤单，`polygon` / `apply` / `template` / `water` / `contour` / `floor` / `wall` / `patch` / `clearPatches` / `clearMaterials` / `undo` / `clear` 逐项对应实例方法，出错的步骤号与 `op` 会写进错误信息；
+  - 新增 `terrain/terrainPlan.ts`（纯函数 + 类型）：`normalizeTerrainPlan()` 校验 `op`、必填字段、经纬度范围，可脱离 Cesium 单测；
+  - `polygon` 是可选的：实例本身已带着编辑范围，「在当前范围下沉 40m」这类计划不必再圈一遍；只有计划与实例都没有范围时才在 `runPlan()` 里拦下，并指出是第几步；
+  - 新增 `TerrainPlan` / `TerrainPlanStep` / `TerrainPlanOp` / `TerrainPlanPosition` 类型；
+  - 计划不重算高度场：形变仍走 `deformTerrain()` / `applyTerrainTemplate()`，外部只描述「做什么」，不复制一份地形算法。
+  
+  水面高程改按「实际挖深」计算：
+  
+  - `waterLevel` 的 0~1 语义由「原平均高度 → 坑底」的百分比改为「本次实际挖掉的平均深度」的百分比（`'auto'` = 0.6）；`> 1` 仍是绝对高程；
+  - 起因：起伏 800 m 的山区选 5.7 km² 范围时，旧基准把「原平均高度」当坑口，水面被算到山腰上，看上去像一块悬空的蓝板；现在水面贴着坑底往上抬，不会跑出坑；
+  - 水位解析抽成纯函数 `resolveWaterLevel(grid, level)`（`terrain/terrainGrid.ts`），可脱离 Cesium 单测；没有下挖（只抬升 / 只平滑）时水面贴坑底最低点。
+  
+  示例页（`/terrain/terrainEdit`）新增「模型拖拽测试」：放一个 three 盒子，用 `pickSurface()` 拾取落点、`placeOnSurface()` 贴地，左键拖动即可换位置，用来直接验证「模型放到编辑后的地形上不漂浮、不穿模」，并演示地形再次挖填后模型自动重新落位。
+
 ## 1.8.0 - 2026-12-03
 
 ### 新增 / 变更（Added / Changed）

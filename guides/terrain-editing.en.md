@@ -63,6 +63,8 @@ await kit.terrainEdit.setPolygon([
 ])
 
 // sink 60m deep, 6m steps, water level at 0.3
+// 0~1 is a fraction of the pit depth, measured by how much was actually cut away,
+// so a large area on a mountainside won't push the water up to mid-slope
 kit.terrainEdit.apply({ mode: 'sink', depth: 60, stepHeight: 6, waterLevel: 0.3 })
 
 console.log(kit.terrainEdit.getStats())
@@ -92,11 +94,141 @@ const field = kit.terrainEdit.getHeightField()
 const delta = field.current.map((h, i) => h - field.base[i]) // negative = cut, positive = fill
 ```
 
+## Putting models on the edited terrain
+
+The terrain block is a mesh laid over the globe: `globe.getHeight()` and
+`heightReference: CLAMP_TO_GROUND` still report the **original** terrain. To sit a three model
+on the edited surface, use `placeOnSurface()` — call it once and every deformation re-places it.
+
+```ts
+scene.add(truck) // add it to the same three scene first
+kit.terrainEdit.placeOnSurface(truck, 117.1005, 36.2502, 0.1)
+kit.terrainEdit.apply({ mode: 'sink', depth: 60, stepHeight: 6 }) // truck drops into the pit
+kit.terrainEdit.unplaceOnSurface(truck) // stop following
+```
+
+When you only need the height, use `sampleHeight()` (returns `null` when unavailable — never
+treat it as 0):
+
+```ts
+const h = kit.terrainEdit.sampleHeight(117.1005, 36.2502)
+```
+
+When dropping or clicking a model into place, don't use `scene.pickPosition()` or `globe.pick()`:
+the original terrain under the edit area is clipped away, so inside a pit they either miss or hit
+the rim. Use `pickSurface()`, which intersects the edit block first and only falls back to real
+terrain:
+
+```ts
+const hit = kit.terrainEdit.pickSurface(movement.position)
+if (hit) kit.terrainEdit.placeOnSurface(truck, hit.lng, hit.lat, 0.1)
+```
+
+On steps and pit walls the height jumps, so single-point sampling buries half of a wide model in
+the face. Pass a `footprint` close to the model's base radius with `mode: 'max'` (rather float a
+little than sink):
+
+```ts
+kit.terrainEdit.placeOnSurface(excavator, 117.1005, 36.2502, 0.1, { footprint: 6, mode: 'max' })
+```
+
+Three limits worth knowing: it only works on three objects; Cesium `Entity` / 3D Tiles are not
+covered by this mesh — they still hover over a cut and get buried under a fill (give the tileset
+its own clipping polygons); and three must share the depth buffer with Cesium
+(`fusion: 'single-context'` + `depth: 'canvas-blit'`), otherwise the edit surface paints over
+the models.
+
+## Replacing pit floor / wall materials
+
+In imagery-texture mode, the floor and the walls of an excavation can take different materials:
+near-horizontal faces (pit floor, terraces, gentle slopes) and steep faces (pit walls, bench
+faces) are controlled separately.
+
+```ts
+// gravel on the floor, tiling every 8m
+await kit.terrainEdit.setFloorMaterial('/textures/gravel.jpg', { tileSize: 8 })
+// rock on the walls; triplanar by default, so vertical faces are not smeared
+await kit.terrainEdit.setWallMaterial('/textures/rock.jpg', { tileSize: 12 })
+kit.terrainEdit.setFloorMaterial(null) // pass null to restore
+```
+
+The split comes from the **height field's real slope** (neighbour delta / cell size, ≈ tan of the
+tilt), not from vertex normals: normals are averaged across adjacent triangles, so a tall wall's
+normal is pulled flat by the gentle cells above and below it and `|n·up|` stays near 1 — using it
+would leave the whole wall outside the "steep" band. Roughly: flatter than ~12° counts as floor,
+steeper than ~24° counts as wall.
+
+The second gate is "was this spot actually edited": only vertices that moved (>2m, full weight
+at 8m) get material. Untouched ground inside the edit area keeps its imagery, the top of a raised
+platform counts as floor, the banks around a pit count as wall — so the pit bottom and its wall
+ring each get their own material instead of painting the whole block.
+
+For a single hand-drawn area, draw with `purpose: 'patch'` and apply in the callback:
+
+```ts
+kit.terrainEdit.beginDraw({
+  purpose: 'patch',
+  callback: (polygon) => {
+    kit.terrainEdit.addSurfacePatch({ positions: polygon, map: '/textures/sand.jpg', tileSize: 4 })
+  }
+})
+kit.terrainEdit.removeSurfacePatch(0) // remove by insertion order
+kit.terrainEdit.clearSurfacePatches() // back to the original imagery
+```
+
+`tileSize` is "how many metres one tile covers", not a repeat count: on a 2.4km site, 8m means
+300 repeats, and every pixel then spans dozens of tiles, so the texture dissolves into a regular
+grid of speckles. Give it 30m or more to actually see the texture. The long-range fade is
+automatic — once a pixel covers less than ~2 tiles the colour eases into the texture's average,
+so moiré never knits a "net" over the surface while nearby detail stays sharp.
+
+`tileSize: 0` stretches one image across the bounding box of the area — handy for draping a
+single aerial photo over the whole excavation. Hand-drawn patches are baked into the surface
+texture with hard edges; overlap a semi-transparent patch (`opacity: 0.5`) on the border if you
+need a blend.
+
+Limits worth knowing: floor / wall materials only need vertex positions and normals, so they keep
+working with imagery turned off (vertex-colour mode); hand-drawn patches are painted into the
+imagery canvas, so `addSurfacePatch()` throws when `setTextureEnabled(false)`; patches survive
+further sculpting (they are re-baked after the imagery is re-sampled) but `clear()` wipes them;
+snapshots only keep URL sources, so `File`-based textures must be re-uploaded after `importData()`.
+
 ## Size reference
 
 With `segments = 160`, the export is about 277KB (two 161×161 Float32 arrays, base64),
 ~180KB gzipped. Lower `segments` for smaller payloads, or quantize `grid.current` to
 Int16 / GeoTIFF yourself.
+
+## Letting something else drive the terrain (`runPlan`)
+
+The deformation math lives in exactly one place, so "the AI says dig 60 m" must not make the caller
+recompute a height field. Describe it as a step list and replay it in the page:
+
+```ts
+await kit.terrainEdit.runPlan({
+  kind: 'cesium-dev-kit/terrain-plan',
+  version: 1,
+  steps: [
+    { op: 'polygon', positions: [[117.095, 36.245], [117.105, 36.245], [117.105, 36.255]] },
+    { op: 'apply', mode: 'sink', depth: 60, stepHeight: 6, waterLevel: 'auto' },
+    { op: 'floor', source: '/textures/gravel.jpg', tileSize: 30 }
+  ]
+})
+```
+
+`op` maps one-to-one onto instance methods: `polygon` / `apply` / `template` / `water` / `contour` /
+`floor` / `wall` / `patch` / `clearPatches` / `clearMaterials` / `undo` / `clear`.
+Fields are named after the method's options and kept flat; anything you omit is simply not passed
+(no defaults are duplicated here, so a library default change can't drift away from a plan).
+`polygon` samples terrain, so `runPlan()` is async; failures carry the step number and `op`.
+
+A bad field or an out-of-range coordinate throws `INVALID_ARGUMENT` up front — you never end up
+with half a pit dug. `polygon` is optional: a created instance already owns an edit region, and
+`apply` acts on it. The plan is only rejected when neither the plan nor the instance has a region,
+and the error names the offending step.
+
+The companion MCP tool `terrain_plan` produces exactly this JSON (plus a rough volume estimate)
+from an area and a step list; paste it into the page and run it.
 
 ## Full example
 
