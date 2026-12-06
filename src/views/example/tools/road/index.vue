@@ -343,6 +343,7 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader'
 import { defineComponent, markRaw } from 'vue'
 import { createKit, roadLength, suggestTextureTile } from '@/utils/cesiumPluginsExtends/index'
+import { staticUrl } from '@/utils/staticUrl'
 import type {
   ResModulesType,
   RoadClampMode,
@@ -640,7 +641,8 @@ export default defineComponent({
         const width = Number.isFinite(this.width) && this.width > 0 ? this.width : 8
         return {
           kind: 'image',
-          image: this.textureUrl,
+          // 交给 kit 前按 BASE_URL 解析，子路径部署时才不会请求到站点根目录
+          image: staticUrl(this.textureUrl),
           repeat: { x: this.uvAuto ? suggestTextureTile(width, this.textureSize.width, this.textureSize.height, this.uvSwap, this.uvTile) : this.uvTile, y: 1 },
           uv: { swap: this.uvSwap, flipU: this.uvFlipU, flipV: this.uvFlipV, rotate: this.uvRotate, auto: this.uvAuto }
         }
@@ -959,7 +961,7 @@ export default defineComponent({
     imageMaterial (url: string): Extract<RoadSurfaceMaterial, { kind: 'image' }> {
       return {
         kind: 'image',
-        image: url,
+        image: staticUrl(url),
         repeat: { x: this.tileMeters, y: 1 },
         uv: {
           swap: this.uvSwap,
@@ -988,7 +990,7 @@ export default defineComponent({
           this.textureSize = { width: 0, height: 0 }
           resolve()
         }
-        img.src = url
+        img.src = staticUrl(url)
       })
     },
 
@@ -1060,7 +1062,7 @@ export default defineComponent({
     /** 按当前面板拼绑定配置；model 可覆盖（重新绑定时沿用每条原模型） */
     buildVehicleConfig (model?: string): VehicleBindConfig {
       const config: VehicleBindConfig = {
-        model: (model ?? this.bindModel).trim(),
+        model: staticUrl((model ?? this.bindModel).trim()),
         speed: this.bindSpeed,
         loop: this.bindLoop,
         followCamera: this.bindFollow
@@ -1332,6 +1334,25 @@ export default defineComponent({
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     },
 
+    /**
+     * 存档里的贴图 / 模型可能还是旧的 '/static/xxx' 绝对路径 —— 子路径部署下会 404，
+     * 还原前统一按 BASE_URL 重新解析；外链与 blob 原样保留。
+     */
+    resolveStateUrls (states: RoadStateInput[]): RoadStateInput[] {
+      return states.map((state) => {
+        const next: RoadStateInput = { ...state }
+        const surface = next.surface
+        const material = surface?.material
+        if (surface && material && material.kind === 'image') {
+          next.surface = { ...surface, material: { ...material, image: staticUrl(material.image) } }
+        }
+        if (next.vehicles?.length) {
+          next.vehicles = next.vehicles.map((vehicle) => ({ ...vehicle, model: staticUrl(vehicle.model) }))
+        }
+        return next
+      })
+    },
+
     restoreState () {
       if (!this.kit) return
       let raw: string | null = null
@@ -1351,7 +1372,7 @@ export default defineComponent({
         this.error = '存档解析失败'
         return
       }
-      const result = this.kit.road.applyState(states)
+      const result = this.kit.road.applyState(this.resolveStateUrls(states))
       this.refreshList()
       this.tip = `还原成功 ${result.restored} 条` + (result.failed.length ? `，失败 ${result.failed.length} 条` : '')
     }

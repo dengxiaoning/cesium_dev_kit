@@ -157,6 +157,7 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader'
 import { defineComponent, markRaw } from 'vue'
 import { createKit, roadLength, suggestTextureTile } from '@/utils/cesiumPluginsExtends/index'
+import { staticUrl } from '@/utils/staticUrl'
 import type {
   ResModulesType,
   RoadState,
@@ -623,7 +624,7 @@ export default defineComponent({
       this.error = ''
       try {
         const id = this.kit.road.attachVehicle(road.id, {
-          model: this.bindModel,
+          model: staticUrl(this.bindModel),
           speed: 6,
           loop: this.bindLoop,
           lane: 'right',
@@ -633,7 +634,7 @@ export default defineComponent({
           this.error = '绑定失败：道路控制点不足或模型地址无效'
           return
         }
-        this.bindings.push({ id, model: this.bindModel })
+        this.bindings.push({ id, model: staticUrl(this.bindModel) })
         if (!this.bindFollow) window.setTimeout(() => this.kit?.road.focusVehicle(id, this.followRange), 400)
         this.tip = '模型已上路：沿选中道路前行'
       } catch (err) {
@@ -722,7 +723,8 @@ export default defineComponent({
       if (this.materialKind !== 'image') return COLOR_PRESETS[this.materialKind]
       return {
         kind: 'image',
-        image: DEFAULT_ROAD_TEXTURE,
+        // 走 BASE_URL 解析，子路径部署（/cesium_dev_kit/demo/）才找得到这张贴图
+        image: staticUrl(DEFAULT_ROAD_TEXTURE),
         repeat: {
           x: suggestTextureTile(this.width, TEXTURE_SIZE.width, TEXTURE_SIZE.height, true, 12),
           y: 1

@@ -18,6 +18,7 @@
 <script >
 import * as Cesium from 'cesium'
 import { initCesium } from '@/utils/cesiumPluginsExtends/index'
+import { staticUrl } from '@/utils/staticUrl'
 import '../../infoBox/css/utils.css';
 const viewerData = {
   viewer: null,
@@ -144,7 +145,7 @@ export default {
       const dataSourceObj = new Cesium.GeoJsonDataSource();
       this.c_viewer.dataSources.add(dataSourceObj);
       dataSourceObj
-        .load("/static/data/testData.json", {
+        .load(staticUrl("/static/data/testData.json"), {
           // stroke: Cesium.Color.fromCssColorString('#2520aF'),
           fill: Cesium.Color.fromCssColorString('#778899'),
           // strokeWidth: 3,
