@@ -259,7 +259,7 @@ export interface RoadConstructor {
   prototype: RoadInstance
 }
 
-export function createRoadModule() {
+export function createRoadModule(): RoadConstructor {
   // 实例闭包变量：随 createScopedConstructor 的 factory 每次新建而隔离
   let Cesium = {} as CesiumGlobal
 
