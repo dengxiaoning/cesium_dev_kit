@@ -85,10 +85,26 @@ export interface RoadThreeOptions {
   persistOrientation?: boolean
 }
 
+/**
+ * 路面相对地表的抬升（米）。
+ *
+ * 路面高程是「逐点采样的地表高」，和地形网格顶点几乎完全重合；两者共用一套深度缓冲时
+ * 会 z-fighting —— 表现为路面一半埋进山里、只剩零碎几块露出来。抬 30 cm 肉眼看不出来，
+ * 但足以吃掉「双线性采样」与「三角面插值」之间的那点差，稳定压过地形深度。
+ */
+const ROAD_SURFACE_LIFT = 0.3
+
 /** 路面绘制参数 */
-export interface RoadThreeSurface {
-  points: RoadThreePoint[]
+export interface RoadThreeSurface {  points: RoadThreePoint[]
   width: number
+  /**
+   * 可选：左右边线（与 `points` 一一对应，已带各自采样高程）。
+   *
+   * 传了就按边线建网格，路面能横跨坡面「贴着地形」；不传则沿中心线
+   * 用法线偏移出边线、边线与中心线同高（横坡上会一边悬空一边插进山体）。
+   */
+  left?: RoadThreePoint[]
+  right?: RoadThreePoint[]
   color?: string
   opacity?: number
   /** 贴图地址（支持 data URL / blob URL） */
@@ -236,8 +252,14 @@ export class RoadThreeLayer {
     }
     const width = Math.max(0.5, surface.width)
     const half = width / 2
-    const left = laneOffsetPoints(samples, half) as RoadThreePoint[]
-    const right = laneOffsetPoints(samples, -half) as RoadThreePoint[]
+    // 调用方给了边线（每条都已按地表采样高程）就直接用，横坡上路面才能贴住；
+    // 否则退回「法线偏移 + 与中心线同高」，边界为老行为。
+    const left = (Array.isArray(surface.left) && surface.left.length === samples.length
+      ? surface.left
+      : laneOffsetPoints(samples, half)) as RoadThreePoint[]
+    const right = (Array.isArray(surface.right) && surface.right.length === samples.length
+      ? surface.right
+      : laneOffsetPoints(samples, -half)) as RoadThreePoint[]
 
     const positions: number[] = []
     const uvs: number[] = []
@@ -257,8 +279,8 @@ export class RoadThreeLayer {
       const l = left[i] ?? s
       const r = right[i] ?? s
       const h = resolveHeight(s, 0)
-      const lv = this.toVec(l.lng, l.lat, resolveHeight(l, h))
-      const rv = this.toVec(r.lng, r.lat, resolveHeight(r, h))
+      const lv = this.toVec(l.lng, l.lat, resolveHeight(l, h) + ROAD_SURFACE_LIFT)
+      const rv = this.toVec(r.lng, r.lat, resolveHeight(r, h) + ROAD_SURFACE_LIFT)
       positions.push(lv.x, lv.y, lv.z, rv.x, rv.y, rv.z)
       if (i > 0) {
         const prev = samples[i - 1]
@@ -286,7 +308,11 @@ export class RoadThreeLayer {
       transparent: true,
       opacity: surface.opacity ?? 0.95,
       side: THREE.DoubleSide,
-      depthWrite: true
+      depthWrite: true,
+      // 双保险：几何已抬 15 cm，再加一点深度偏移，陡坡 / 远距离也不会和地形互相裁切
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -4
     }
     if (surface.image) {
       const tex = this.textureFor(surface.image)
@@ -1044,7 +1070,8 @@ export class RoadThreeLayer {
   private placeVehicle (runtime: VehicleRuntime): void {
     const THREE = this.THREE
     const p = sampleAt(runtime, runtime.distance)
-    const pos = this.toVec(p.lng, p.lat, p.height)
+    // 与路面一致地抬 15 cm，否则模型脚底会陷进路面里
+    const pos = this.toVec(p.lng, p.lat, p.height + ROAD_SURFACE_LIFT)
     const ahead = sampleAt(runtime, Math.min(runtime.total, runtime.distance + 1.5))
     const behind = sampleAt(runtime, Math.max(0, runtime.distance - 1.5))
     // 关键：顶点是「ECEF − 场景原点」的平移坐标，直接对 pos 归一化得到的是

@@ -11,7 +11,7 @@
 
 > 面向业务开发的 Cesium 工具包：标绘、量算、空间分析、自定义材质 / 图元、传感器、后处理特效、地形编辑，以及与 Three.js 的单上下文深度融合。按需引入，不绑定任何前端框架。
 
-<img src="src/assets/image/preview/terrainEdit.png" alt="cesium_dev_kit 地形编辑：开挖、台阶与影像贴图" width="100%" />
+<img src="src/assets/image/preview/roadTerrain.png" alt="cesium_dev_kit 地形编辑 + 道路绘制" width="100%" />
 
 ### 为什么选它
 

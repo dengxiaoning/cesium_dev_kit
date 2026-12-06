@@ -135,7 +135,14 @@ export function initSingleImportModule(options: SingleImportInitOptions): Single
   const ctx = createContext(options)
   // three 容器绑定优化
   const threeConf = ctx.three
-    ? { threeGlobal: ctx.three, containerId: ctx.containerId, threeContainerId: ctx.threeContainerId }
+    ? {
+        threeGlobal: ctx.three,
+        containerId: ctx.containerId,
+        threeContainerId: ctx.threeContainerId,
+        // 与 createKit 保持一致：容器传 id 或元素都行，解析结果由 context 统一给出
+        containerEl: ctx.containerEl,
+        threeContainerEl: ctx.threeContainerEl
+      }
     : ''
   // 合并对象，实现继承
   const protoExtends = prototypeExtends(ctx.viewer, ctx.Cesium, ctx.defaultStatic, threeConf)

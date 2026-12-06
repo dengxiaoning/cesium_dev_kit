@@ -455,8 +455,12 @@ class Base {
     const drawLayer = this._drawLayer
     attachDestroy(this)
     registerCleanup(this, () => {
-      if (this._viewer && drawLayer) {
-        this._viewer.dataSources.remove(drawLayer, true)
+      // viewer 可能已被别处先销毁，此时 dataSources 会变成 undefined，
+      // 清理要能容忍这种情况，别把正常的销毁流程刷成一屏报错
+      const viewer = this._viewer
+      const sources = viewer && viewer.dataSources
+      if (sources && drawLayer && !sources.isDestroyed()) {
+        sources.remove(drawLayer, true)
         if (this._drawLayer === drawLayer) this._drawLayer = undefined
       }
     })

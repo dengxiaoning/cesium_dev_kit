@@ -33,6 +33,13 @@ export type { ResModulesType }
  * 命名更准确（它不是构造函数，不需要 `new`），返回值类型也更完整。
  * 本入口会一直保留到下一个大版本。
  *
+ * `containerId` / `threeContainerId` 既接受 dom id，也接受真实元素。
+ *
+ * ⚠️ 同 `createKit`：不要把返回的对象（含 `viewer`）交给 Vue `reactive`/`data()`、
+ * MobX 深 observable、Svelte 深度 store 等「递归包代理」的状态容器，否则 Cesium 内部
+ * 身份比较会失效，表现为地形瓦片报 `Cannot read properties of undefined (reading 'rectangles')`
+ * 且页面漆黑。用 `markRaw()` / `shallowRef()` / `toRaw()` 或组件外普通变量保存。
+ *
  * @example
  * import * as Cesium from 'cesium'
  * import { initCesium } from 'cesium_dev_kit'

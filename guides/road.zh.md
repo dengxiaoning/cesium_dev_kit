@@ -196,6 +196,37 @@ const glb = kit.road.exportGlb(roadId)            // 路面网格 → GLB
 `exportGlb()` 输出的是**局部 ENU 网格**：原点经纬度写在 `asset.extras.origin`，
 回场景用 `eastNorthUpToFixedFrame(origin)` 摆回去即可，方便直出给 UE / 建模软件。
 
+## 用法八：贴着「编辑后的地形」画路
+
+`TerrainEdit` 挖出来的坑、抬起来的土堆在 Cesium 眼里**不存在**：它只是 three 网格，
+`corridor.clampToGround` 读的还是原始地形，所以道路会悬在坑口、扎进土堆。
+把两件事注入进去就对齐了：
+
+```ts
+const kit = createKit({ /* … */ })
+const { scene } = kit.threeJs.initThree({ center, fusion: 'single-context', depth: 'canvas-blit' })
+kit.threeJs.loop(() => scene.update())
+
+// 1) 渲染后端换成 three：与地形网格同一深度缓冲，凹地不悬空、凸地不穿模
+kit.road.attachThreeRenderer({ three: THREE, scene })
+
+// 2) 高程与拾取都指向地形编辑器
+kit.road.setHeightProvider((lng, lat) => kit.terrainEdit.sampleHeight(lng, lat) ?? undefined)
+kit.road.setSurfacePicker((pos) => {
+  const hit = kit.terrainEdit.pickSurface(pos)
+  return hit ? { lng: hit.lng, lat: hit.lat, height: hit.height } : null
+})
+
+await kit.terrainEdit.setArea({ lng, lat }, { size: 2400, segments: 160 })
+```
+
+- 高程提供者返回 `undefined` 时自动退回 Cesium 原生地形（编辑区外的点就这样兜底）；
+- 参数语义：`sampleHeight` 的返回值是**编辑面**高程，`pickSurface` 在坑底 / 台阶立面也能命中；
+- 路面高程**逐点重新采样**：中心线按 8 m 补密后每个点都取一次地表高，左右边线也各自取高，
+  所以陡坡、横坡上都是「面贴着面」，不是两个控制点之间拉一条直坡；
+- 地形再被改动后，重新调一次 `setHeightProvider(同一个函数)` 就会按新地表重建路面
+  （示例页在鼠标松开时自动做这件事）。
+
 ## 常见问题
 
 - **模型看不见 / 全黑**：确认已 `attachThreeRenderer()`；three 后端自带半球光 + 平行光，
@@ -212,4 +243,5 @@ const glb = kit.road.exportGlb(roadId)            // 路面网格 → GLB
 ## 完整示例
 
 [在线 Demo：道路绘制](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/road) ·
+[在线 Demo：道路 + 地形编辑](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/roadTerrain) ·
 [Roads API](https://dengxiaoning.github.io/cesium_dev_kit/classes/Road.html)

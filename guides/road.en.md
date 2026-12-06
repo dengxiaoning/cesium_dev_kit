@@ -207,6 +207,40 @@ const glb = kit.road.exportGlb(roadId)            // surface mesh → GLB
 `exportGlb()` emits a **local ENU mesh**: the origin's lng/lat sits in `asset.extras.origin`, so
 place it back with `eastNorthUpToFixedFrame(origin)`. Handy for UE or modeling tools.
 
+## Usage 8: drawing on edited terrain
+
+Pits and mounds dug by `TerrainEdit` do not exist as far as Cesium is concerned: they are a three
+mesh, and `corridor.clampToGround` still reads the original terrain. So the road hovers over a pit
+or buries itself in a mound. Two injections line them up:
+
+```ts
+const kit = createKit({ /* … */ })
+const { scene } = kit.threeJs.initThree({ center, fusion: 'single-context', depth: 'canvas-blit' })
+kit.threeJs.loop(() => scene.update())
+
+// 1) three backend: same depth buffer as the terrain mesh, no floating or clipping
+kit.road.attachThreeRenderer({ three: THREE, scene })
+
+// 2) height and picking both point at the terrain editor
+kit.road.setHeightProvider((lng, lat) => kit.terrainEdit.sampleHeight(lng, lat) ?? undefined)
+kit.road.setSurfacePicker((pos) => {
+  const hit = kit.terrainEdit.pickSurface(pos)
+  return hit ? { lng: hit.lng, lat: hit.lat, height: hit.height } : null
+})
+
+await kit.terrainEdit.setArea({ lng, lat }, { size: 2400, segments: 160 })
+```
+
+- Returning `undefined` from the height provider falls back to native Cesium terrain (that is how
+  points outside the edited block behave);
+- `sampleHeight` returns the **edited** surface height, and `pickSurface` also hits pit floors and
+  bench walls;
+- surface heights are **re-sampled per point**: the centerline is densified to 8 m and every point
+  (plus both edge lines) queries the ground, so steep and cross-sloped terrain gets a draped ribbon
+  instead of a straight ramp between two control points;
+- after the terrain changes again, call `setHeightProvider(sameFn)` once to rebuild the surface
+  against the new ground (the demo page does it on pointer-up).
+
 ## Troubleshooting
 
 - **Model invisible / all black**: make sure `attachThreeRenderer()` ran. The three backend ships
@@ -226,4 +260,5 @@ place it back with `eastNorthUpToFixedFrame(origin)`. Handy for UE or modeling t
 ## Full example
 
 [Live demo：Roads](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/road) ·
+[Live demo：Roads on edited terrain](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/roadTerrain) ·
 [Roads API](https://dengxiaoning.github.io/cesium_dev_kit/classes/Road.html)

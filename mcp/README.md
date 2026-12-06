@@ -29,6 +29,30 @@ API 索引来源（按优先级）：
 地形编辑（`TerrainEdit`）、3D Tiles（`Tiles`）、视频融合（`Video`）、
 场景文档（`TwinScene`）与性能体检（`Perf`）；`search` 也能搜到对应的在线示例（`terrainEdit` / `tiles` / `video` / `twinScene` / `road`）。
 
+### 生成代码时的硬性提醒：别把 kit / viewer 塞进响应式状态
+
+这是本项目踩过的真实坑，AI 生成前端集成代码时必须避开：
+
+`kit`、`kit.viewer`、`terrainProvider`、`terrainEdit`、`road` 等 Cesium / three 实例
+**不能**放进会「递归包代理」的状态容器，否则 Cesium 内部的身份恒等比较（四叉树
+`parent === stopNode` 一类）会失效，典型报错：
+
+```
+An error occurred in "CesiumTerrainProvider": Failed to obtain terrain tile
+X: 1 Y: 0 Level: 0. Error message: "TypeError: Cannot read properties of
+undefined (reading 'rectangles')"
+```
+
+伴随整屏漆黑、地形迟迟不出图。**这不是 Vue 专属**：Vue 的 `reactive` / 选项式 `data()` /
+深层 `ref`、MobX 深 `observable`、Svelte 深度 store，任何递归代理都会踩。
+
+- Vue：`markRaw(kit.viewer)`、`shallowRef`、`toRaw()`，或 `useCesiumKit()` 返回的 `shallowRef` 不要二次包装
+- MobX：`observable.ref` / `observable.shallow`
+- 通用：放在组件外的普通变量 / `Map` 里，只把需要渲染的标量放进响应式状态
+
+`containerId` / `threeContainerId` 同时接受 dom id 与真实元素，解析结果用
+`kit.context.containerEl` / `kit.context.threeContainerEl`。
+
 ### 读 / 改场景、诊断性能
 
 | 工具 | 输入 | 输出 |

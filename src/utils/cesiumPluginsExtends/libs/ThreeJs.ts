@@ -1,6 +1,8 @@
 import { initThreeScene } from './ThreeScene'
 import type { ThreeFusionMode, ThreePrecisionMode } from './ThreeScene'
 import { createScopedConstructor, attachDestroy, registerCleanup } from './Base'
+import { containerIdOf, resolveContainer } from './container'
+import { reportError } from './errors'
 
 /**
  * 深度共享方式（对外选项）
@@ -59,8 +61,14 @@ export interface ThreeInitOptions {
 /** ThreeJs 实例类型 */
 export interface ThreeJsInstance {
   _viewer: any
+  /** cesium 容器（id 或 dom 元素） */
   _containerId: any
+  /** three 容器（id 或 dom 元素） */
   _threeContainerId: any
+  /** 由 context 预先解析好的 cesium 容器元素 */
+  _containerEl?: HTMLElement
+  /** 由 context 预先解析好的 three 容器元素 */
+  _threeContainerEl?: HTMLElement
   _Scene: any
   /** 初始化容器 */
   _initContainer(): any,
@@ -114,14 +122,37 @@ export function createThreeJsModule() {
   let Cesium: any = null
   let THREE: any = null
 
+  /**
+   * 把容器铺满父级。
+   *
+   * three 的画布要叠在 cesium 之上，两个容器都必须是 absolute + 100%。
+   * 已经是 absolute 的容器（使用方自己排过版）不再覆盖，避免破坏外部布局。
+   */
+  function applyFullscreenStyle(el: any) {
+    if (!el || !el.style) return
+    if (el.style.position === 'absolute') return
+    el.style.position = 'absolute'
+    el.style.top = 0
+    el.style.left = 0
+    el.style.height = '100%'
+    el.style.width = '100%'
+    el.style.margin = 0
+    el.style.overflow = 'hidden'
+    el.style.padding = 0
+    el.style.fontFamily = 'sans-serif'
+  }
+
 const ThreeJs = function (this: ThreeJsInstance, viewer?: any, cesiumGlobal?: any, defaultStatic?: any, threeConf?: any) {
   if (viewer && threeConf) {
-    const { threeGlobal, containerId, threeContainerId } = threeConf
+    const { threeGlobal, containerId, threeContainerId, containerEl, threeContainerEl } = threeConf
     Cesium = cesiumGlobal
     THREE = threeGlobal
     this._viewer = viewer
     this._containerId = containerId
     this._threeContainerId = threeContainerId
+    // context 已经解析过一次，这里直接复用，避免再按 id 查一遍（也支持入参是元素）
+    this._containerEl = containerEl
+    this._threeContainerEl = threeContainerEl
     //构造函数级别的默认融合配置，可被 initThree 的 options 覆盖
     this._fusion = threeConf.fusion
     this._depth = threeConf.depth
@@ -138,50 +169,40 @@ const ThreeJs = function (this: ThreeJsInstance, viewer?: any, cesiumGlobal?: an
 ThreeJs.prototype = {
   /**
    * 初始化容器
+   *
+   * `containerId` / `threeContainerId` 都支持「id 字符串」与「真实 dom 元素」：
+   * - 元素：直接使用，不再走 `getElementById`，元素没有 id 也能工作；
+   * - id：按 id 查找；cesium 容器找不到时报错，three 容器找不到则自动创建。
    * @private
    */
   _initContainer: function (this: ThreeJsInstance) {
     this.cesiumContainer = undefined
     this.threeContainer = undefined
-    this.cesiumContainer = document.getElementById(this._containerId)
-    this.threeContainer = document.getElementById(this._threeContainerId)
 
-    //元素都已经创建默认集成
+    // 1) cesium 容器：优先用 context 解析好的元素，否则自己解析（兼容直接 new ThreeJs 的旧用法）
+    this.cesiumContainer = this._containerEl || resolveContainer(this._containerId)
     if (!this.cesiumContainer) {
-      alert('未获取到 cesiumContainer 容器!')
+      reportError(
+        new Error('未获取到 cesium 容器：请确认 containerId 的 id 存在，或直接传入 dom 元素'),
+        { scope: 'ThreeJs._initContainer', containerId: this._containerId }
+      )
       return false
-    } else {
-      //是否符合
-      if (this.cesiumContainer.style.position !== 'absolute') {
-        // 重写样式
-        this.cesiumContainer.style.position = 'absolute'
-        this.cesiumContainer.style.top = 0
-        this.cesiumContainer.style.left = 0
-        this.cesiumContainer.style.height = '100%'
-        this.cesiumContainer.style.width = '100%'
-        this.cesiumContainer.style.margin = 0
-        this.cesiumContainer.style.overflow = 'hidden'
-        this.cesiumContainer.style.padding = 0
-        this.cesiumContainer.style.fontFamily = 'sans-serif'
-      }
     }
-    //no create
+    applyFullscreenStyle(this.cesiumContainer)
+
+    // 2) three 容器：同上；两种写法都没命中时在 body 上自动建一个全屏层
+    this.threeContainer = this._threeContainerEl || resolveContainer(this._threeContainerId)
     if (!this.threeContainer) {
       var body = document.getElementsByTagName('body')[0]
       if (body) {
-        this.threeContainer = document.createElement('div')
-        this.threeContainer.id = this._threeContainerId
-        this.threeContainer.style.position = 'absolute'
-        this.threeContainer.style.top = 0
-        this.threeContainer.style.left = 0
-        this.threeContainer.style.height = '100%'
-        this.threeContainer.style.width = '100%'
-        this.threeContainer.style.margin = 0
-        this.threeContainer.style.overflow = 'hidden'
-        this.threeContainer.style.padding = 0
-        this.threeContainer.style.fontFamily = 'sans-serif'
-        this.threeContainer.style.pointerEvents = 'none'
-        body.appendChild(this.threeContainer)
+        const threeEl = document.createElement('div')
+        // 传元素时容器已存在，走不到这里；这里只处理 id / 未传 id 的情况
+        const threeContainerId = containerIdOf(this._threeContainerId)
+        if (threeContainerId) threeEl.id = threeContainerId
+        applyFullscreenStyle(threeEl)
+        threeEl.style.pointerEvents = 'none'
+        body.appendChild(threeEl)
+        this.threeContainer = threeEl
       }
     }
   },
@@ -307,7 +328,8 @@ ThreeJs.prototype = {
     renderer.shadowMap.type = THREE.PCFSoftShadowMap
 
     this._three.scene = new this._Scene({
-      cesiumDom: this._containerId,
+      // 传元素而不是 id：ThreeScene 内部同样兼容两种写法，这里用已解析的元素更直接
+      cesiumDom: this.cesiumContainer || this._containerId,
       threeHabit: this._objHasOwnProperty(options, 'threeHabit', true),
       enableLighting: this._objHasOwnProperty(options, 'enableLighting', true),
       axesHelper: this._objHasOwnProperty(options, 'axesHelper', false),

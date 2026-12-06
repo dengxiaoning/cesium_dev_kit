@@ -23,6 +23,13 @@ import { reportError } from '../libs/errors'
  *
  * 必须在组件的 `setup()` 内调用。
  *
+ * @remarks
+ * ⚠️ 别把返回的 `kit` / `viewer` 再塞回 `reactive()`、`ref()` 或选项式 `data()`：
+ * 会被递归包成 Proxy，与 Cesium 内部的身份比较冲突，典型症状是
+ * `Failed to obtain terrain tile ... Cannot read properties of undefined (reading 'rectangles')`
+ * 和整屏漆黑（与框架无关，任何递归包代理的状态容器都会踩）。要放进组件状态请用
+ * `markRaw()` 或保持 `shallowRef`。
+ *
  * @example
  * ```vue
  * <script setup lang="ts">

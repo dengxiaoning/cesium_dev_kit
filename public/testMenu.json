@@ -1104,6 +1104,22 @@
         }
       },
       {
+        "name": "roadTerrain",
+        "path": "roadTerrain",
+        "component": "example/tools/road-terrain/index",
+        "meta": {
+          "auth": [
+            "admin",
+            "test"
+          ],
+          "title": "道路+地形",
+          "icon": "mdi:road",
+          "isAffix": false,
+          "isHide": false,
+          "isKeepAlive": true
+        }
+      },
+      {
         "name": "drag",
         "path": "drag",
         "component": "example/tools/drag/index",

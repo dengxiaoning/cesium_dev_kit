@@ -4,6 +4,7 @@ import { CesiumDevKitError, isCesiumDevKitError, setErrorHandler } from './error
 import type { CesiumDevKitErrorHandler, CesiumDevKitErrorCode } from './errors'
 import { disposeViewer } from './Base'
 import type { CesiumGlobal, StaticResourceConf, Viewer } from './Base'
+import { resolveContainer } from './container'
 import type { ExtraConfig, ImageryProviderConf } from '../initConf'
 
 /**
@@ -91,10 +92,19 @@ export interface CesiumContext {
   readonly three?: any
   /** viewer 是否由 kit 创建（决定 dispose 时是否销毁） */
   readonly ownsViewer: boolean
-  /** 挂载容器（外部传入 viewer 时可能为 undefined） */
+  /** 挂载容器（保持用户原始入参：id 字符串或 dom 元素；外部传入 viewer 时可能为 undefined） */
   readonly containerId?: string | HTMLElement
-  /** three 容器 */
+  /**
+   * `containerId` 解析后的真实 dom 元素。
+   *
+   * 入口传 id 或传元素，这里得到的都是同一个元素，需要操作容器节点时直接用它，
+   * 不必再自己 `getElementById`。未传、按 id 找不到、或处于 Node/SSR 环境时为 `undefined`。
+   */
+  readonly containerEl?: HTMLElement
+  /** three 容器（保持用户原始入参：id 字符串或 dom 元素） */
   readonly threeContainerId?: string | HTMLElement
+  /** `threeContainerId` 解析后的真实 dom 元素，语义同 {@link CesiumContext.containerEl} */
+  readonly threeContainerEl?: HTMLElement
 }
 
 /** 解析静态资源配置：显式 defaultStatic > assetsBaseUrl > 内置默认 CDN */
@@ -176,7 +186,10 @@ export function createContext(options: CesiumContextOptions): CesiumContext {
     three,
     ownsViewer: !options.viewer,
     containerId: options.containerId,
-    threeContainerId: options.threeContainerId
+    // 统一解析一次：下游模块（ThreeJs / 单模块入口）直接用元素，不再各查一遍 id
+    containerEl: resolveContainer(options.containerId) ?? undefined,
+    threeContainerId: options.threeContainerId,
+    threeContainerEl: resolveContainer(options.threeContainerId) ?? undefined
   }
 }
 

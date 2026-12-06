@@ -8,8 +8,7 @@
         <Fold v-show="!getThemeConfig.isCollapse" />
       </el-icon>
       <el-breadcrumb class="layout-navbars-breadcrumb-hide">
-        <transition-group name="breadcrumb"
-                          mode="out-in">
+        <transition-group name="breadcrumb">
           <el-breadcrumb-item v-for="(v, k) in breadcrumbList"
                               :key="v.meta.title">
             <span v-if="k === breadcrumbList.length - 1"

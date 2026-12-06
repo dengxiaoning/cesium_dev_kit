@@ -42,6 +42,7 @@ import {
   offsetMeters,
   deltaMeters,
   clampTangentByGeometry,
+  densifyPoints,
   resolveSmoothSamples,
   roadLength,
   rotatePoints,
@@ -901,6 +902,7 @@ export function createRoadModule() {
             position
           )
           viewer.camera.lookAtTransform(transform, offset)
+          this._liftCameraAboveTerrain()
         } catch (err) {
           reportError(err, { scope: 'Road.vehicleFollow' })
         }
@@ -970,8 +972,45 @@ export function createRoadModule() {
           offset.range = Math.max(5, rangeOverride)
         }
         viewer.camera.lookAtTransform(transform, offset)
+        this._liftCameraAboveTerrain()
       } catch (err) {
         reportError(err, { scope: 'Road.lookAtLngLat' })
+      }
+    }
+
+    /**
+     * 跟随机位别钻到地面以下。
+     *
+     * 跟随相机是「目标点 + 固定 ENU 偏移」，在沟谷、挖方立面旁边很容易落到地形内部：
+     * Cesium 地球背面被剔除，画面就是全黑（只剩模型还画着）。这里每帧兜一层：
+     * 相机若低于地表，就沿铅垂方向抬到地表以上再恢复原朝向。
+     */
+    private _liftCameraAboveTerrain(clearance = 3): void {
+      const Cesium = this._Cesium
+      const viewer = this._viewer
+      const camera: any = viewer?.camera
+      if (!Cesium || !camera) return
+      try {
+        const carto = camera.positionCartographic
+        if (!carto) return
+        const lng = Cesium.Math.toDegrees(carto.longitude)
+        const lat = Cesium.Math.toDegrees(carto.latitude)
+        const ground = this._sampleHeight(Cesium.Cartographic.fromDegrees(lng, lat), lng, lat)
+        if (typeof ground !== 'number' || !Number.isFinite(ground)) return
+        if (carto.height >= ground + clearance) return
+        const up = Cesium.Cartesian3.clone(camera.positionWC)
+        Cesium.Cartesian3.normalize(up, up)
+        const lift = Cesium.Cartesian3.multiplyByScalar(
+          up,
+          ground + clearance - carto.height,
+          new Cesium.Cartesian3()
+        )
+        const destination = Cesium.Cartesian3.add(camera.positionWC, lift, new Cesium.Cartesian3())
+        const direction = Cesium.Cartesian3.clone(camera.directionWC)
+        const upVec = Cesium.Cartesian3.clone(camera.upWC)
+        camera.setView({ destination, orientation: { direction, up: upVec } })
+      } catch (err) {
+        reportError(err, { scope: 'Road.liftCamera' })
       }
     }
 
@@ -1651,9 +1690,26 @@ export function createRoadModule() {
           return
         }
         const mat = state.surface.material
+        const width = clampWidth(state.surface.width)
+        const half = width / 2
+        const points = this._threePoints(centerline, state)
+        // 边线各点单独采样地表：横坡上只按中心线高度铺面，会一边悬空一边插进山体。
+        // 但断面高差要封顶：36 m 宽的路横穿峭壁 / 挖方立面时，两边各取真实地面高，
+        // 路面会被拉成一堵竖墙。限制在中心线 ±maxTilt 内，靠近真实地面又不至于立起来。
+        const maxTilt = Math.min(4, Math.max(1, width * 0.25))
+        const clampEdge = (edge: RoadThreePoint[], center: RoadThreePoint[]): RoadThreePoint[] =>
+          edge.map((p, i) => {
+            const base = center[i]?.height ?? p.height
+            const h = Math.min(base + maxTilt, Math.max(base - maxTilt, p.height))
+            return h === p.height ? p : { ...p, height: h }
+          })
+        const left = clampEdge(this._threePoints(laneOffsetPoints(centerline, half), state), points)
+        const right = clampEdge(this._threePoints(laneOffsetPoints(centerline, -half), state), points)
         this._three.setRoad(state.id, {
-          points: this._threePoints(centerline, state),
-          width: clampWidth(state.surface.width),
+          points,
+          width,
+          left,
+          right,
           color: this._materialColor(state.surface),
           image: this._materialTextureUrl(state.surface),
           repeat: mat?.kind === 'image' ? mat.repeat : undefined,
@@ -1717,10 +1773,11 @@ export function createRoadModule() {
       this._entities.set(state.id, entity)
     }
 
-    /** 道路中心线经纬度：按表面平滑配置把控制点样条加密为曲线 */
+    /** 道路中心线经纬度：先按表面平滑配置把控制点样条加密，再按弧长补到足够密 */
     private _centerlineLngLat(state: RoadState): RoadLngLat[] {
       const samples = resolveSmoothSamples(state.surface.smooth)
-      return smoothPoints(state.points, samples)
+      // 样条只保证形状，长段上点间距仍有几十米；按 8 m 补密，高程才能逐点贴住地表
+      return densifyPoints(smoothPoints(state.points, samples))
     }
 
     /** 中心线 → Cartesian3[]，按贴地策略补高程（路面 corridor / 沿程行走用） */
@@ -1741,13 +1798,25 @@ export function createRoadModule() {
       // 地形采样失败时沿用上一个有效高程，避免落到 0 高程穿地
       let lastHeight: number | undefined
       return points.map((p) => {
-        let height: number | undefined = p.height
-        if (clamp !== 'absolute' && height === undefined) {
-          const carto = Cesium.Cartographic.fromDegrees(p.lng, p.lat)
-          const sampled = this._sampleHeight(carto, p.lng, p.lat)
-          height = sampled !== undefined ? sampled + offset : lastHeight
-        } else if (height === undefined) {
-          height = offset
+        if (clamp === 'absolute') {
+          const height = p.height ?? offset
+          lastHeight = height
+          return Cesium.Cartesian3.fromDegrees(p.lng, p.lat, height)
+        }
+        // terrain / ground：**每个采样点都重新取地表高程**。
+        // 控制点上带的 height 来自落点拾取，而 smoothPoints 会沿样条做线性插值，
+        // 直接信任它会让路面在两个控制点之间变成一条直坡——起伏地形上就是
+        // 「悬空 / 穿山」，怎么调 `heightOffset` 都贴不上。
+        const carto = Cesium.Cartographic.fromDegrees(p.lng, p.lat)
+        const sampled = this._sampleHeight(carto, p.lng, p.lat)
+        let height: number | undefined
+        if (typeof sampled === 'number' && Number.isFinite(sampled)) {
+          height = sampled + offset
+        } else if (typeof p.height === 'number' && Number.isFinite(p.height)) {
+          // 采样不到（区域外 / 瓦片缺失）才退回落点高程
+          height = p.height + offset
+        } else {
+          height = lastHeight
         }
         if (height !== undefined) lastHeight = height
         return Cesium.Cartesian3.fromDegrees(p.lng, p.lat, height ?? 0)
@@ -2607,7 +2676,8 @@ export {
   rotatePathStart,
   transformUv,
   haversineDistance,
-  isDrawable
+  isDrawable,
+  densifyPoints
 } from './road/roadCore'
 export type { TextureUvLike } from './road/roadCore'
 export type {

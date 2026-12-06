@@ -1,5 +1,6 @@
 import type { Viewer, CesiumGlobal } from './libs/Base'
 import { reportError } from './libs/errors'
+import { resolveContainer } from './libs/container'
 
 /**
  * 注意：库内不再内置 Cesium Ion token。
@@ -134,7 +135,9 @@ class Controller {
     vConfig = Object.assign(vConfig, viewerConfig) // 后台接口配置 融合替换 默认配置
     // 如果外部传入viewer 将不再重新实例化viewer
 
-    const _viewer: Viewer = viewer || new this.Cesium.Viewer(mapID as string, { ...vConfig, ...providerConf })
+    // containerId 既可以是 dom id，也可以直接是 dom 元素，Cesium 原生支持这两种写法
+    const container = (mapID ?? '') as string | HTMLElement
+    const _viewer: Viewer = viewer || new this.Cesium.Viewer(container, { ...vConfig, ...providerConf })
     this.applyExtraConfig(_viewer, extraConfig)
 
     // 增加配置图层
@@ -150,14 +153,9 @@ class Controller {
     // 监听容器尺寸变化,自动同步 canvas 尺寸(详见 bindContainerResize 注释)
     // 外部传入的 viewer 由外部自行管理,不做绑定
     if (!viewer) {
-      // 只在浏览器环境访问 DOM；Node/SSR 下由 createContext 提前拦截
-      const containerEl =
-        typeof document === 'undefined'
-          ? null
-          : mapID && (mapID as Node).nodeType === 1
-            ? (mapID as HTMLElement)
-            : document.getElementById(mapID as string)
-      this.bindContainerResize(_viewer, containerEl)
+      // 只在浏览器环境访问 DOM；Node/SSR 下由 createContext 提前拦截。
+      // mapID 传 id 按 id 查找，传元素则原样返回（两种写法最终都落到同一个元素）
+      this.bindContainerResize(_viewer, resolveContainer(mapID))
     }
 
     this.viewer = _viewer

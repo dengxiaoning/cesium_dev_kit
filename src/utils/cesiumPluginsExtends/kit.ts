@@ -214,6 +214,34 @@ export function prototypeExtends(
  * - 返回带 `context` 的显式上下文，便于测试与依赖注入；
  * - `dispose()` 有明确契约：自己创建的 viewer 才销毁。
  *
+ * `containerId` / `threeContainerId` 既接受 dom id 字符串，也接受真实元素，
+ * 解析结果可从 `kit.context.containerEl` / `kit.context.threeContainerEl` 取用。
+ *
+ * @remarks
+ * ⚠️ **不要把 `kit` / `viewer` 交给任何「深度响应式」容器托管。**
+ *
+ * 前端框架与状态库（Vue 的 `reactive` / `data` / 深层 `ref`，MobX 的深 observable，
+ * Svelte 深度 store，以及任何基于 Proxy 递归包装对象的不可变/观察方案）会把对象
+ * 递归换成代理。此时 `kit.viewer` 拿到的是 Proxy，而 Cesium 内部大量依赖
+ * **身份恒等比较**（例如四叉树 `node.parent === stopNode`、资源池里的对象比对），
+ * proxy 与 raw 混用会让遍历永远走不到终点，最终去读 `undefined` 的字段。
+ *
+ * 典型症状（很容易被误判成地形服务/网络问题）：
+ * ```
+ * An error occurred in "CesiumTerrainProvider": Failed to obtain terrain tile
+ * X: 1 Y: 0 Level: 0. Error message: "TypeError: Cannot read properties of
+ * undefined (reading 'rectangles')"
+ * ```
+ * 以及整屏漆黑、加载后地形不出现。
+ *
+ * 这不是 Vue 专属问题，只要状态容器会「递归包代理」就会踩到；同理适用于
+ * `viewer`、`terrainProvider`、`terrainEdit`、`road`、`three` 场景等所有
+ * Cesium / three 实例，以及从它们身上取出来的子对象。
+ *
+ * 正确做法：把实例标记为非响应式后再放进组件状态，或干脆放在组件外的普通变量 /
+ * `Map` 里。Vue 用 `markRaw()` / `shallowRef()` / `toRaw()`，MobX 用
+ * `observable.ref` / `shallow`，其他框架同理。
+ *
  * @example
  * import * as Cesium from 'cesium'
  * import { createKit } from 'cesium_dev_kit'
@@ -226,6 +254,9 @@ export function prototypeExtends(
  * })
  *
  * kit.graphics.getPointGraphics({ ... })
+ *
+ * // 要放进组件状态，先标记非响应式（Vue 示例；直接塞 reactive/data() 会触发上面的坑）
+ * const state = reactive({ kit: markRaw(kit) })
  *
  * // 组件卸载时
  * kit.dispose()
@@ -259,7 +290,10 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     ? {
         threeGlobal: three,
         containerId: context.containerId,
-        threeContainerId: context.threeContainerId
+        threeContainerId: context.threeContainerId,
+        // 已解析的真实元素：容器可以传 id 也可以传元素，这里统一交给 ThreeJs
+        containerEl: context.containerEl,
+        threeContainerEl: context.threeContainerEl
       }
     : ''
   const _threeJs = new ThreeJs(_viewer, cesiumGlobal, defaultStatic, threeConf)

@@ -234,7 +234,7 @@ server.registerTool(
   'get_quickstart',
   {
     title: '获取快速开始',
-    description: '返回 cesium_dev_kit 的安装与最小可运行示例。'
+    description: '返回 cesium_dev_kit 的安装与最小可运行示例（含「不要把 kit / viewer 放进响应式状态」的硬性提醒）。'
   },
   async () => {
     const index = await loadIndex()
@@ -257,6 +257,12 @@ server.registerTool(
       '})',
       'kit.dispose()',
       '```',
+      '',
+      '> ⚠️ 不要把 `kit` / `kit.viewer` 放进会「递归包代理」的状态容器（Vue 的 `reactive` / `data()` / 深层 `ref`，MobX 深 `observable`，Svelte 深度 store 等）。',
+      '> 否则 Cesium 内部的身份比较（如四叉树 `parent` 比对）会失效，典型报错：',
+      '> `CesiumTerrainProvider: Failed to obtain terrain tile ... Cannot read properties of undefined (reading \'rectangles\')`，页面整片漆黑。',
+      '> 这不是 Vue 专属问题。Vue 用 `markRaw()` / `shallowRef()` / `toRaw()`，MobX 用 `observable.ref`，或直接放在组件外的普通变量里。',
+      '> `containerId` / `threeContainerId` 支持传 dom id 或真实元素，解析结果见 `kit.context.containerEl` / `kit.context.threeContainerEl`。',
       '',
       `在线 Demo：${index.demo}`,
       `示例索引：${index.baseUrl}/examples/`

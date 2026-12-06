@@ -209,7 +209,8 @@ export {
   reversePath,
   suggestTextureTile,
   rotatePathStart,
-  transformUv
+  transformUv,
+  densifyPoints
 } from './libs/Road'
 export {
   compareEarthwork,

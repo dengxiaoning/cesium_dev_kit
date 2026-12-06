@@ -12,6 +12,8 @@ export interface initThreeSceneInstance {
   type: string
   options: any
   cesiumViewer: any
+  /** 是否由本场景创建并负责销毁 viewer（默认 false，viewer 归 kit 管） */
+  _ownsCesiumViewer?: boolean
   ellipsoid: any
   camera: any
   cameraOffset: any
@@ -1348,7 +1350,12 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
       ;(this as any).updateSunMatrix = () => {}
       ;(this as any).updateCameraMatrix = () => {}
       ;(this as any).updateGroupMatrixWorld = () => {}
-      this.cesiumViewer.destroy()
+      // viewer 的生命周期归 kit（ownsViewer）管，这里不能销毁：
+      // 一旦提前 destroy，后面模块的清理任务（如 Base 摘 drawLayer）就全拿不到
+      // viewer.dataSources，页面切走时刷一屏 "cleanup failed"。
+      if (this._ownsCesiumViewer && this.cesiumViewer && !this.cesiumViewer.isDestroyed()) {
+        this.cesiumViewer.destroy()
+      }
       // super.dispose()
     }
 

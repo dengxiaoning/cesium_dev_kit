@@ -11,7 +11,7 @@
 
 > Cesium toolkit for business development: plotting, measurement and calculation, spatial analysis, custom materials/entities, sensors, post-processing special effects, terrain editing, and deep integration with Three.js in a single context. It can be introduced as needed and is not bound to any front-end framework.
 
-<img src="src/assets/image/preview/terrainEdit.png" alt="cesium_dev_kit 地形编辑：开挖、台阶与影像贴图" width="100%" />
+<img src="src/assets/image/preview/roadTerrain.png" alt="cesium_dev_kit terrain edit+ draw a road" width="100%" />
 
 ### Why choose it
 

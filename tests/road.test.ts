@@ -12,6 +12,9 @@ import {
   buildSegmentTimeline,
   selectAnimation,
   smoothPoints,
+  densifyPoints,
+  ROAD_MAX_SAMPLE_METERS,
+  ROAD_MAX_SAMPLE_POINTS,
   laneOffsetPoints,
   resolveSmoothSamples,
   translatePoints,
@@ -488,6 +491,52 @@ describe('roadCore 纯函数', () => {
     const mid = out[2]
     expect(mid.height).toBeGreaterThan(10)
     expect(mid.height).toBeLessThan(20)
+  })
+
+  it('densifyPoints 短段不插点，保持点数且不改入参', () => {
+    const pts = [{ lng: 104.06, lat: 30.67 }, { lng: 104.06005, lat: 30.67005 }]
+    const out = densifyPoints(pts)
+    expect(out).toHaveLength(2)
+    expect(out).not.toBe(pts)
+    expect(out[0]).not.toBe(pts[0])
+    expect(pts).toHaveLength(2)
+    expect(out[0].lng).toBeCloseTo(pts[0].lng, 10)
+    expect(out[1].lat).toBeCloseTo(pts[1].lat, 10)
+  })
+
+  it('densifyPoints 长段按最大间距补点，相邻距离不超过阈值', () => {
+    // 纬度差 0.001° ≈ 111m，按 8m 应切成 14 段 / 15 个点
+    const pts = [{ lng: 104.06, lat: 30.67, height: 100 }, { lng: 104.06, lat: 30.671, height: 140 }]
+    const out = densifyPoints(pts)
+    const dist = haversineDistance(pts[0], pts[1])
+    expect(out.length).toBe(Math.ceil(dist / ROAD_MAX_SAMPLE_METERS) + 1)
+    for (let i = 1; i < out.length; i++) {
+      expect(haversineDistance(out[i - 1], out[i])).toBeLessThanOrEqual(ROAD_MAX_SAMPLE_METERS + 0.5)
+      expect(haversineDistance(out[i - 1], out[i])).toBeGreaterThan(0)
+    }
+    // 端点保留原对象内容（含高程），插值点不带高程，交给渲染阶段重新采样地表
+    expect(out[0].height).toBe(100)
+    expect(out[out.length - 1].height).toBe(140)
+    expect(out[1].height).toBeUndefined()
+    // 单调整体制无回头：经度不变，纬度单调递增
+    expect(out.every((p) => p.lng === 104.06)).toBe(true)
+    const lats = out.map((p) => p.lat)
+    expect([...lats].sort((a, b) => a - b)).toEqual(lats)
+  })
+
+  it('densifyPoints 点数封顶，避免超长道路把采样打爆', () => {
+    const pts = [{ lng: 104.06, lat: 30.67 }, { lng: 105.06, lat: 31.67 }]
+    const out = densifyPoints(pts, 0.5)
+    expect(out.length).toBeLessThanOrEqual(ROAD_MAX_SAMPLE_POINTS)
+    expect(out.length).toBeGreaterThan(1000)
+  })
+
+  it('densifyPoints 点数不足 / 非法入参安全退化', () => {
+    expect(densifyPoints([])).toEqual([])
+    expect(densifyPoints([{ lng: 104.06, lat: 30.67 }])).toHaveLength(1)
+    const pts = [{ lng: 104.06, lat: 30.67 }, { lng: 104.06, lat: 30.671 }]
+    const out = densifyPoints(pts, 0)
+    expect(out.length).toBeGreaterThan(2)
   })
 
   it('clampCurve 缺省 / 非法回退默认，越界钳到 0~1', () => {

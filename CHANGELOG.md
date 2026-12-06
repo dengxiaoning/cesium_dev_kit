@@ -172,6 +172,128 @@
   - 选中道路 → 材质切「贴图」：材质为 `{ kind: 'image', image: '/static/data/images/Textures/road.png' }`，
     `repeat.x = 12.12`（= 8 × 503/332），俯视截图里黄虚线沿路纵向排布、线段比例正常。
 
+- `containerId` / `threeContainerId` 支持直接传 DOM 元素
+  
+  **新增**
+  
+  - `containerId`、`threeContainerId` 现在既接受 dom id 字符串，也接受真实 `HTMLElement`。
+    `createKit`、`initCesium`、singleImport 各入口走同一套解析，行为一致。
+  - `kit.context.containerEl` / `kit.context.threeContainerEl`：容器解析后的真实元素。
+    入口传 id 或传元素，拿到的都是同一个节点，不用再自己 `getElementById`。
+    id 找不到、未传、或处于 Node/SSR 时为 `undefined`。
+  
+  **修复**
+  
+  - `ThreeJs` 之前用 `document.getElementById(containerId)` 取容器，传元素时会拿到 `null`
+    并弹出 alert，three 融合整体不可用。现在统一走 `resolveContainer`，传元素可直接工作。
+  - 自动创建 three 容器时不再把容器对象写进 `div.id`，此前会产出 `id="[object HTMLDivElement]"`。
+  - `ThreeJs` 容器缺失时不再 `alert()`（阻塞 UI，SSR 下直接崩），改为 `reportError` 上报。
+  - `ThreeScene.dispose()` 不再销毁传入的 viewer。viewer 的生命周期归 `createKit`（`ownsViewer`），
+    之前提前 destroy 会让后续模块的清理拿不到 `viewer.dataSources`，切页时刷出
+    `cleanup failed: Cannot read properties of undefined (reading 'remove')`。
+  - `Base` 的 drawLayer 清理改为容忍 viewer 已销毁（`dataSources` 不存在直接跳过），销毁流程不再产生噪音。
+  
+  **示例**
+  
+  - `/tools/roadTerrain` 改为用 `ref` 传真实 DOM 元素（页面上不写 id），
+    面板同步显示容器解析结果，可直观确认「元素直传」这条路径生效。
+  - 同一示例把 `viewer` / `terrainEdit` 用 `markRaw` 存进组件。Cesium 对象一旦被 Vue 变成响应式代理，
+    `TileAvailability` 的四叉树里会混进 proxy 节点，`parent` 链永远不等于根节点，
+    `findMaxLevelFromNode` 一路走到 `undefined` 上读 `rectangles` 抛错，地形瓦片全废、页面黑屏。
+  - 世界地形改为「建 viewer 前预取 + 建好后挂载」，并监听 `scene.renderError`：地形真的坏掉时
+    退回 0 高程平面继续演示，不再把渲染循环停掉。
+  - 底图换成天地图影像 + 注记（与「地形重建」示例一致），避免部分网络下 ArcGIS 瓦片超时导致地表无贴图。
+  - 修掉面包屑 `transition-group` 上误用的 `mode="out-in"`，不再刷
+    `Extraneous non-props attributes (mode)` 的 Vue 警告。
+  
+  **测试**
+  
+  - 新增 `tests/container.test.ts`：覆盖 `resolveContainer` / `isElement` / `containerIdOf`
+    以及 `createContext` 的容器解析（id 与元素两种写法、找不到、缺参报错）。
+- 道路贴合地形修复 + `createKit` 响应式代理告警
+  
+  **修复：路面在起伏 / 横坡地形上悬空、穿山**
+  
+  - `Road._positionsFromLngLat()`：`clamp` 为 `terrain` / `ground` 时**每个采样点都重新取地表高程**
+    （`heightProvider` 优先，其次 `globe.sampleHeight` / `getHeight`），采样失败才回退控制点上带的
+    `height`，再退到上一个有效高程。以前优先信任落点高程，两个控制点之间被样条线性插值成一条直坡，
+    山地必然一段悬空、一段插进山体。
+  - `Road._centerlineLngLat()`：样条加密后再用新增的 `densifyPoints()` 按 8 m 弧长补密，
+    长直段不再出现「几十米一个采样点」。
+  - `RoadThreeSurface` 新增可选的 `left` / `right` 边线：three 后端按边线各自的高程建网格，
+    横坡上路面左右两侧分别贴地，不再共用中心线高度（一边悬空一边切进地形）。
+    断面高差同时封顶在中心线 ±`min(4, max(1, width*0.25))` 米：36 m 宽的路横穿 60 m 挖方立面时
+    两边各取真实地面高，路面会被拉成一堵竖墙，封顶后是「贴着坡的斜带」。
+    不传边线时退回原来的法线偏移行为，向后兼容。
+  - three 路面整体抬高 `ROAD_SURFACE_LIFT = 0.3 m` 并给材质加 `polygonOffset`：
+    路面高程和地形网格顶点几乎重合，共用深度缓冲时会 z-fighting —— 表现就是「路面陷进山里、
+    只剩零碎几块露出来」。30 cm 肉眼不可见，但能吃掉双线性采样与三角面插值之间的差。
+    绑定模型同步抬高，不会陷进路面。
+  - `roadCore.ts` 新增 `densifyPoints()`、`ROAD_MAX_SAMPLE_METERS = 8`、`ROAD_MAX_SAMPLE_POINTS = 4096`，
+    并从包入口导出；`tests/road.test.ts` 补 4 个用例（短段不插点、长段按间距补点、点数封顶、非法入参退化）。
+  
+  **文档：别把 kit / viewer 交给响应式容器**
+  
+  - `createKit` 的 JSDoc 增加 `@remarks` 警告：Vue `reactive` / `data()` / 深层 `ref`、MobX 深 `observable`、
+    Svelte 深度 store 等**任何递归包代理**的状态容器都会让 Cesium 内部的身份比较失效，典型症状是
+    `Failed to obtain terrain tile ... Cannot read properties of undefined (reading 'rectangles')`
+    加整屏漆黑；明确写出这不是 Vue 专属，并给出 `markRaw` / `shallowRef` / `toRaw` / 组件外变量等做法。
+  - `initCesium`（兼容入口）与 `useCesiumKit` 的文档同步该警告；`mcp` 的 `get_quickstart` 输出与
+    `mcp/README.md` 增加同一段「生成代码时的硬性提醒」，避免 AI 生成集成代码时重犯。
+  
+  **示例页 `/tools/roadTerrain`**
+  
+  - 面板补「结束笔刷（Esc）」显式入口（模板 / `Esc` 都能收笔，左键还给相机），并补复选框样式。
+  - 新增「隐藏 / 显示控制点」（`setHandlesVisible` + 收起切线杆）：几何调好后只留路面，
+    方便看贴合、材质和模型；隐藏状态在重新选中 / 新建道路后保持。
+  - 路宽 / 材质 / 抬高改动实时应用到选中道路（`setWidth` / `setSurface`），不再是「只对新画的路生效」。
+  - 新增模型演示：选模型 + 相机跟随 / 循环开关 + 「绑定并行驶 / 停止 / 看模型」，
+    走 `attachVehicle` / `stopVehicle`，并监听 `vehicleStop` 同步计数。
+  - 相机：
+    - `Road._liftCameraAboveTerrain()`：跟随机位若落到地表以下就沿铅垂方向抬到地表以上再恢复朝向。
+      沟谷 / 挖方立面旁跟随经常把相机塞进地形内部，Cesium 只渲染地球正面，画面就整片黑（只剩模型）。
+    - 「相机跟随」勾选框改为**即时生效**（`setVehicleFollow`），不再只影响之后新绑的模型。
+    - 新增「跟随距离」滑杆（10–160 m）：跟随开启时每帧 `lookAt` 会覆盖滚轮缩放，只能靠这个滑杆调远近。
+    - 新增「看模型」按钮：一次性把相机拉到模型旁边，不锁相机。
+- Road 新示例页：道路 + 地形编辑（验证「路能不能贴到改过的地形」）
+  
+  **新增**
+  
+  - `src/views/example/tools/road-terrain/index.vue`，路由 `/tools/roadTerrain`，菜单「道路+地形」：
+    同一页里先用地形笔刷 / 模板改地形，再沿地形画路，用来直观验证路面贴的是**编辑后**的表面。
+  - 模式互斥：`① 编辑地形`（左键给笔刷）与 `② 画道路`（左键给绘制），切换时自动
+    `enableBrush(false)` / `cancelDraw()`，两个左键不打架。
+  - 「贴合核对」面板：显示选中道路中点的编辑面高程（`sampleHeight`）、原始地形高程
+    （`globe.getHeight`）与高差，直接证明有没有吃到编辑面；另有「按当前地形重算道路」手动兜底。
+  - 地形改完自动重算：鼠标松开（`LEFT_UP`）、应用模板、撤销、重建区域四条路径都会重新
+    `setHeightProvider()`，路面按新地表重建。
+  
+  **接入方式（页面里就三行）**
+  
+  ```ts
+  kit.road.attachThreeRenderer({ three: THREE, scene })
+  kit.road.setHeightProvider((lng, lat) => kit.terrainEdit.sampleHeight(lng, lat) ?? undefined)
+  kit.road.setSurfacePicker((pos) => {
+    const hit = kit.terrainEdit.pickSurface(pos)
+    return hit ? { lng: hit.lng, lat: hit.lat, height: hit.height } : null
+  })
+  ```
+  
+  **真机验证（Playwright + SwiftShader，真实鼠标操作）**
+  
+  - 原始地形上画 4 点、14m 宽的道路：控制点采样 0 / 原始地形约 -0.03，差 ≈ 0。
+  - 切地形模式按住左键在路中段挖一笔（半径 130m、每级 3m），松开后同一批控制点高程变为
+    `[0, 0, -69, 0, 0]`，核对面板「编辑面 -69.00 / 原始地形 -2.05 / 高差 -66.95」。
+  - 俯视与低角度截图：沥青带顺着沟底折下去，坑壁处贴着立面走，不再横穿、不悬空。
+  - 贴图材质同样贴合：`repeat.x = 21.21`、`uv.swap = true`，黄虚线沿路纵向排布。
+  - `vue-tsc` 通过；控制台无应用错误（仅外部影像服务 401）。
+  
+  **指南**
+  
+  - `guides/road.zh.md` / `.en.md` 新增「贴着编辑后的地形画路」一章：讲清为什么必须 three 后端 +
+    两个注入，`undefined` 如何回退原生地形，以及改完地形如何让路面重算；
+    「完整示例」补上新 Demo 入口。
+
 ## 1.9.0 - 2026-12-05
 
 ### 新增 / 变更（Added / Changed）

@@ -307,6 +307,61 @@ export const ROAD_SMOOTH_DEFAULT = 6
 export const ROAD_SMOOTH_MIN = 1
 export const ROAD_SMOOTH_MAX = 32
 
+/**
+ * 沿程最大采样间距（米）。
+ *
+ * 样条只决定「形状」，不决定「密度」：一段几百米的路只放 6 个点，
+ * 相邻点之间是三维直线，在山地上必然一会儿悬空一会儿切进坡里。
+ * 渲染前按弧长再均匀插一遍，保证每 8 m 至少有一个点，高程才能真正跟着地表走。
+ */
+export const ROAD_MAX_SAMPLE_METERS = 8
+/** 稠密化的点数上限，避免超长道路把采样次数打爆 */
+export const ROAD_MAX_SAMPLE_POINTS = 4096
+
+/**
+ * 按最大间距沿弧长线性插值加密经纬度序列（只补点，不改形状）。
+ *
+ * 高程不在这里处理：插出来的点不带 `height`，由渲染阶段逐点重新采样地表，
+ * 这样加密才有意义（带高程插值等于把两点之间的高差摊平）。
+ * @param points - 原始经纬度序列（通常是样条加密后的中心线）
+ * @param maxMeters - 相邻点最大间距（米），默认 {@link ROAD_MAX_SAMPLE_METERS}
+ */
+export function densifyPoints(
+  points: RoadLngLat[],
+  maxMeters: number = ROAD_MAX_SAMPLE_METERS
+): RoadLngLat[] {
+  if (!Array.isArray(points) || points.length < 2) return points ? points.map((p) => ({ ...p })) : []
+  const step = Number.isFinite(maxMeters) && maxMeters > 0 ? maxMeters : ROAD_MAX_SAMPLE_METERS
+  const out: RoadLngLat[] = [{ ...points[0] }]
+  let count = 1
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]
+    const b = points[i]
+    // 用平均纬度修正经度方向的米数，跨纬度较长时也够准
+    const refLat = (a.lat + b.lat) / 2
+    const cosLat = Math.cos((refLat * Math.PI) / 180) || 1
+    const dx = (b.lng - a.lng) * METER_PER_DEG_LAT * cosLat
+    const dy = (b.lat - a.lat) * METER_PER_DEG_LAT
+    const dist = Math.hypot(dx, dy)
+    const parts = Math.min(Math.ceil(dist / step), ROAD_MAX_SAMPLE_POINTS - count)
+    for (let k = 1; k < parts; k++) {
+      const t = k / parts
+      const point: RoadLngLat = {
+        lng: a.lng + (b.lng - a.lng) * t,
+        lat: a.lat + (b.lat - a.lat) * t
+      }
+      // 曲线 / 切线只在控制点上有效，插值点不继承
+      out.push(point)
+      count++
+      if (count >= ROAD_MAX_SAMPLE_POINTS) break
+    }
+    out.push({ ...b })
+    count++
+    if (count >= ROAD_MAX_SAMPLE_POINTS) break
+  }
+  return out
+}
+
 /** 弧度 / 切线强度上下限（0~1） */
 export const ROAD_CURVE_MIN = 0
 export const ROAD_CURVE_MAX = 1
