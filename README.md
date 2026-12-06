@@ -611,6 +611,35 @@ const restored = applyHeightPatch({ ...field, current: field.base }, patch)
 
 > 完整用法见 [地形编辑实战](./guides/terrain-editing.zh.md)。
 
+## 道路：贴地画路，再让模型沿着路跑
+
+`kit.road` 把「点几个点 → 拖切线杆调弧度 → 换材质贴图 → 分车道 → 绑模型行走」串成一条链路：
+
+```ts
+// 切到 three.js 后端（与地形编辑同场景同深度），并接上编辑后的地形取高
+kit.road.attachThreeRenderer({ three: THREE, scene })
+kit.road.setHeightProvider((lng, lat) => kit.terrainEdit.sampleHeight(lng, lat))
+
+kit.road.startDraw({ width: 8, material: { color: '#3f444c' } }) // 左键加点、右键落定
+
+const id = kit.road.attachVehicle(roadId, {
+  model: '/static/data/model/Soldier.glb',
+  speed: 5,
+  lane: 'right',      // 右半幅中间（±width/4）
+  startOffset: 120,   // 起点里程（米）
+  reverse: false,     // true → 从终点沿原路返回
+  animation: 'Run'
+})
+
+// 模型车头方向对不上？三轴滑杆校准，按模型地址记住
+kit.road.setModelOrientation('/static/data/model/truck.glb', { yaw: -90, pitch: 0, roll: 0 })
+```
+
+存档 / 导出：`captureState()` / `applyState()` 还原整条链路，`exportJson()` 出 JSON，
+`exportGlb()` 出局部 ENU 网格（原点在 `asset.extras.origin`）。
+
+> 完整用法见 [道路：在地形上画出能跑车的路](./guides/road.zh.md)。
+
 ## Vue 组合式 API（适配器）
 
 `cesium_dev_kit/vue` 提供一个 `useCesiumKit` 组合式函数，把 kit 的创建 / 销毁接到 Vue 组件生命周期上，省去手动 `onMounted` / `onUnmounted` 的样板代码：
@@ -804,6 +833,7 @@ kit.twinScene.importScene(sceneJson)
 - [快速上手：10 分钟画出第一个三维场景](./guides/getting-started.zh.md)
 - [5 分钟搭一个能跑的数字孪生：create-twin-app](./guides/create-twin-app.zh.md)
 - [地形编辑实战：开挖基坑并导出 / 载入](./guides/terrain-editing.zh.md)
+- [道路：在地形上画出能跑车的路](./guides/road.zh.md)
 - [土方计算：把「能挖」变成「能算账」](./guides/earthwork.zh.md)
 - [性能体检实战：从「感觉卡」到「知道改哪」](./guides/performance-diagnosis.zh.md)
 - [场景文档：把「看到的」变成「存得下的」](./guides/scene-document.zh.md)

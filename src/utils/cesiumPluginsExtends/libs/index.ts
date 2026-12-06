@@ -21,6 +21,7 @@ import { TwinScene, createTerrainAdapter } from './TwinScene'
 import { Tiles, createTilesAdapter } from './Tiles'
 import { Video, createVideoAdapter } from './Video'
 import { Earthwork, createEarthworkAdapter } from './Earthwork'
+import { Road, createRoadAdapter } from './Road'
 
 
 export {
@@ -50,5 +51,7 @@ export {
   Video,
   createVideoAdapter,
   Earthwork,
-  createEarthworkAdapter
+  createEarthworkAdapter,
+  Road,
+  createRoadAdapter
 }

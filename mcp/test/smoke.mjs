@@ -118,7 +118,7 @@ try {
 
   // 索引快照过期时最容易悄无声息：新模块查不到，但工具照常返回「找不到类」。
   // 这里挑 1.6 / 1.7 新增的 Tiles、Video 做守门。
-  for (const name of ['Tiles', 'Video', 'TwinScene']) {
+  for (const name of ['Tiles', 'Video', 'TwinScene', 'Road']) {
     const doc = await callTool('get_class_doc', { name })
     assert.ok(!doc.text.includes('找不到类'), `API 索引缺 ${name} 类，快照可能过期`)
   }
@@ -129,7 +129,12 @@ try {
     const hit = await callTool('search', { query: api })
     assert.ok(hit.text.includes(api), `API 索引缺 ${api}，快照可能过期（跑 npm run docs:all）`)
   }
-  console.log('✔ 索引新鲜度：Tiles / Video / TwinScene / 地形贴地与材质 可查')
+  // 道路插件：车道 / 起点里程 / 反转 / 朝向校准都得能被搜到
+  for (const api of ['attachVehicle', 'setModelOrientation', 'setVehicleAnimation']) {
+    const hit = await callTool('search', { query: api })
+    assert.ok(hit.text.includes(api), `API 索引缺 ${api}，快照可能过期（跑 npm run docs:all）`)
+  }
+  console.log('✔ 索引新鲜度：Tiles / Video / TwinScene / 地形贴地与材质 / 道路绑定可查')
 
   // 2.5 地形计划：不给范围也要能提示清楚，给了范围要产出可执行 JSON
   const planBad = await callTool('terrain_plan', {

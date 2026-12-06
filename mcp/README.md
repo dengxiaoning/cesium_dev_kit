@@ -25,8 +25,9 @@ API 索引来源（按优先级）：
 | `get_example` | 获取某个在线示例的源码 / 示例页 / 在线 Demo 链接 |
 | `get_quickstart` | 安装命令 + 最小可运行示例 |
 
-索引覆盖主仓库全部子路径模块，含地形编辑（`TerrainEdit`）、3D Tiles（`Tiles`）、视频融合（`Video`）、
-场景文档（`TwinScene`）与性能体检（`Perf`）；`search` 也能搜到对应的在线示例（`terrainEdit` / `tiles` / `video` / `twinScene`）。
+索引覆盖主仓库全部子路径模块，含道路（`Road`：贴地绘制、切线杆改弧、车道侧、沿路模型行走与三轴朝向校准）、
+地形编辑（`TerrainEdit`）、3D Tiles（`Tiles`）、视频融合（`Video`）、
+场景文档（`TwinScene`）与性能体检（`Perf`）；`search` 也能搜到对应的在线示例（`terrainEdit` / `tiles` / `video` / `twinScene` / `road`）。
 
 ### 读 / 改场景、诊断性能
 

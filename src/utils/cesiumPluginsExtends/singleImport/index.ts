@@ -15,6 +15,7 @@ import { TwinScene } from './TwinScene'
 import { Tiles } from './Tiles'
 import { Video } from './Video'
 import { Earthwork } from './Earthwork'
+import { Road } from './Road'
 
 export type { SingleImportOptions, SingleImportConstructor } from './Base'
 export {
@@ -38,5 +39,6 @@ export {
   TwinScene,
   Tiles,
   Video,
-  Earthwork
+  Earthwork,
+  Road
 }

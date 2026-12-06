@@ -642,6 +642,36 @@ height field from 4 bytes/point to 2 bytes/point.
 
 > See the full walkthrough in [Terrain editing](./guides/terrain-editing.en.md).
 
+## Roads: draw a road on the terrain, then let a model run it
+
+`kit.road` chains "drop a few points → drag tangent handles for curvature → swap material and
+texture → split lanes → bind a model" into one flow:
+
+```ts
+// move the road onto three.js (same scene and depth as the terrain editor), sampling edited terrain
+kit.road.attachThreeRenderer({ three: THREE, scene })
+kit.road.setHeightProvider((lng, lat) => kit.terrainEdit.sampleHeight(lng, lat))
+
+kit.road.startDraw({ width: 8, material: { color: '#3f444c' } }) // click to add, right click to commit
+
+const id = kit.road.attachVehicle(roadId, {
+  model: '/static/data/model/Soldier.glb',
+  speed: 5,
+  lane: 'right',      // middle of the right half (±width/4)
+  startOffset: 120,   // start mileage in meters
+  reverse: false,     // true → walk back from the far end
+  animation: 'Run'
+})
+
+// Nose pointing the wrong way? Calibrate three axes, remembered per model URL
+kit.road.setModelOrientation('/static/data/model/truck.glb', { yaw: -90, pitch: 0, roll: 0 })
+```
+
+Saving / export: `captureState()` / `applyState()` restore the whole chain, `exportJson()` writes
+JSON, `exportGlb()` emits a local ENU mesh (origin in `asset.extras.origin`).
+
+> Full walkthrough: [Roads: draw a driveable road on the terrain](./guides/road.en.md).
+
 ## Vue Composition API (adapter)
 
 `cesium_dev_kit/vue` provides a `useCesiumKit` composable that ties the kit's create / dispose lifecycle to a Vue component, saving you the manual `onMounted` / `onUnmounted` boilerplate:
@@ -836,6 +866,7 @@ sample and it does not mutate a running scene — it produces documents, and you
 - [Getting started with cesium_dev_kit: your first 3D scene in 10 minutes](./guides/getting-started.en.md)
 - [A runnable digital twin in five minutes: create-twin-app](./guides/create-twin-app.en.md)
 - [Terrain editing in practice: dig a foundation pit and save/reload it](./guides/terrain-editing.en.md)
+- [Roads: draw a driveable road on the terrain](./guides/road.en.md)
 - [Performance diagnostics in practice: from "it feels laggy" to "here is what to change"](./guides/performance-diagnosis.en.md)
 - [Scene documents: turning "what you see" into "what you can save"](./guides/scene-document.en.md)
 - [The 3D Tiles keeper: from "it will not load" to "I know what is wrong"](./guides/3d-tiles.en.md)

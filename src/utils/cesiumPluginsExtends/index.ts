@@ -24,6 +24,7 @@ import {
   Tiles,
   Video,
   Earthwork,
+  Road,
 } from './singleImport/index'
 
 export type { CreateKitOptions, ResModulesType } from './indexOld'
@@ -170,6 +171,7 @@ export type {
   VideoPose
 } from './libs/videoCore'
 export { createEarthworkAdapter, earthworkTextureToDataUrl } from './libs/Earthwork'
+export { createRoadAdapter } from './libs/Road'
 export type {
   EarthworkInstance,
   EarthworkConstructor,
@@ -180,6 +182,35 @@ export type {
   EarthworkState,
   EarthworkRestoreResult
 } from './libs/Earthwork'
+export type {
+  RoadInstance,
+  RoadConstructor,
+  RoadApplyResult,
+  RoadEventPayload,
+  RoadEventHandler,
+  RoadEventType,
+  RoadLngLat,
+  RoadState,
+  RoadStateInput,
+  RoadSurfaceConfig,
+  RoadSurfaceMaterial,
+  VehicleBindConfig,
+  VehicleFollowConfig,
+  RoadHeightProvider,
+  RoadSurfacePicker,
+  RoadSurfacePick,
+  RoadThreeAttachOptions,
+  RoadModelOrientation,
+  RoadClampMode
+} from './libs/Road'
+export {
+  roadLength,
+  laneSideOffset,
+  reversePath,
+  suggestTextureTile,
+  rotatePathStart,
+  transformUv
+} from './libs/Road'
 export {
   compareEarthwork,
   deltaTexture,
@@ -282,4 +313,5 @@ export {
   Tiles,
   Video,
   Earthwork,
+  Road,
 };

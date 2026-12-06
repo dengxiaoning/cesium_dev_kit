@@ -6,6 +6,172 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.10.0 - 2026-12-06
+
+### 新增 / 变更（Added / Changed）
+
+- Road 道路插件：跟随相机固定在行进方向正后方，修掉「反转后镜头跑到模型前面」
+  
+  **修复**
+  
+  - `followCamera` 之前把 `HeadingPitchRange.heading` 写死成固定值（默认 0），相机方位与行进方向无关：
+    正向朝东时相机在正北还看得过去，一反转朝西，相机就停在车头前侧。现在机位统一取
+    「当前行进方位 + 180°」，转弯、换车道、`reverse` 之后镜头都会自动绕回模型背后。
+  - 同时修掉 Cesium 的 180° 语义坑：`HeadingPitchRange.heading` 是相机**视线方向**（相机 → 目标），
+    和「相机所在方位」相差 180°。`_followOffset(follow, cameraAzimuthDeg)` 内部统一折成视线角度，
+    外部只按「相机站在哪个方位」理解。
+  - `focusVehicle` 三个分支（three / Cesium 带朝向 / Cesium 无朝向）同样按行进方位选机位，
+    非 three 分支改用模型自身旋转矩阵当参照系，0° 即正后方。
+  
+  **新增**
+  
+  - `RoadThreeLayer.vehicleHeading(id)`：按当前里程与 +2 m 采样点求路径切线方位角（0 = 正北、90 = 正东）。
+    用切线而非资产朝向，反转与左右车道已包含在采样点里。
+  - `followCamera.heading` 语义改为「相对行进方向的偏航偏移」：0（默认）= 正后方，30 = 往左偏 30°，
+    180 = 绕到正前方看车头。类型注释同步。
+  
+  **示例页**
+  
+  - 模型朝向校准面板的提示补一句：跟随时若看到的是模型正面，说明该资产车头方向要校准一次（按模型地址保存）。
+  
+  **真机验证（Playwright + SwiftShader，Soldier.glb 沿东西向道路行走）**
+  
+  - 正向 `heading: 0`：行进方位 90°（东），相机方位 -90.0000°（西），差 180.0000°。
+  - 反转 `heading: 0`：行进方位 -90°（西），相机方位 +90.0000°（东），差 180.0000°。
+  - 截图复核：两种情况都是「模型背影 + 道路向前延伸」；把模型校准为 `yaw: 180` 后看到的是纯背影。
+  - 结论记录：`Soldier.glb` 本体是 -Z 朝前，插件基准是 +Z 朝行进方向，直接绑定会倒着跑，
+    属于资产朝向问题，用「前后翻转」校准一次即可（已写进研究文档 §12.9 与指南）。
+  
+  **指南**
+  
+  - `guides/road.zh.md` / `guides/road.en.md` 在车道 / 起点 / 反转一章新增「相机跟随始终在正后方」小节，
+    说明 `heading` 的相对语义与 Cesium 视线角差 180° 的换算。
+- Road 道路插件：车道侧绑定、起点里程与贴图 UV 方向修正
+  
+  **新增**
+  
+  - `VehicleBindConfig.lane: 'left' | 'center' | 'right'`：按道路宽度平分选车道，模型走在「该半幅的中间」（左 `+width/4`、右 `-width/4`），不再是整条路的中线；`laneOffset`（米）改为叠加在车道基准上的微调。
+  - `VehicleBindConfig.startOffset`（米）：模型从道路上距起点该里程处出发；实现为 `rotatePathStart()`，把路径旋到该里程后继续行走，循环时首尾自然衔接。
+  - 贴图 UV 方向修正：`material.uv = { swap, flipU, flipV, rotate }`，配合 `repeat` 解决「本地贴图上路后黄线横着长」的问题（`swap` 交换 U/V 让贴图的长度方向顺着道路走）。纯函数 `transformUv()` 可单测。
+  - 导出 `roadLength / laneSideOffset / rotatePathStart / transformUv` 与类型 `TextureUvLike`，供业务侧自行计算车道中心与里程。
+  
+  **示例页**
+  
+  - 绑定区新增「车道（居中 / 左幅 / 右幅）」「起点（百分比，显示实际里程）」「微调偏移」。
+  - 贴图材质新增「贴图方向（交换 U/V / 水平镜像 / 垂直镜像）」「贴图旋转」「平铺（每几米一次）」，切换即时重建路面材质。
+  
+  **真机验证**
+  
+  - 33m 宽道路、`lane: left` / `right`：模型距起点横向 8.250 m（= 33/4），左右分列中线两侧；`center` 为 0（仅 0.08m 行走漂移）。
+  - `startOffset = 总长 50%`：出发点距道路起点 978.6 m（总长 1957.1 m）。
+  - 竖向黄虚线贴图切换 `swap` 前后对比：切换前黄线段横穿路面，切换后沿道路中线纵向排列。
+- Road 道路插件：起点里程改米制输入 + 行进反转，并同步文档 / MCP / 指南
+  
+  **新增**
+  
+  - `VehicleBindConfig.reverse`：反转行进方向，模型从道路终点一侧出发沿「终点 → 起点」行走；
+    车道侧按新行进方向重新解释，所以 `lane: 'right' + reverse: true` 会落在物理上的另一半幅（符合靠右行驶直觉）。
+    实现为纯函数 `reversePath()` 翻点序，再叠加车道偏移与起点里程，两条渲染后端共用同一套取点逻辑。
+  - 导出 `reversePath` 供业务侧复用。
+  
+  **示例页**
+  
+  - 「起点」由百分比滑杆改成**米制输入框 + 滑杆联动**：可直接输入里程，超长自动钳到道路长度，
+    旁边显示道路总长上限。
+  - 新增「反转」开关（终点 → 起点），并补一行说明文案。
+  - 车道 / 起点 / 反转变更后**自动重绑**选中道路上的全部绑定（沿用每条原有模型、动画、速度），
+    不用再点一次「绑定沿路行走」才能看到变化。
+  
+  **文档 / MCP 同步**
+  
+  - `npm run docs:all` 重新生成 API 文档：`Road` 类（40 个成员）正式进入 `docs/api-index.json`。
+  - `mcp/assets/api-index.json` 同步为新索引；MCP 的 `search` / `get_class_doc` / `get_example` 现在能查到
+    `Road`、`attachVehicle`、`setModelOrientation`、`setVehicleAnimation` 与 `road` 示例，工具描述与 README 覆盖段一并更新。
+  - MCP 冒烟测试加守门用例：索引缺 `Road` 或上述方法即失败。
+  - 新增指南 `guides/road.zh.md` / `guides/road.en.md`（原理、初始化、切线杆、材质 UV、车道/起点/反转、
+    朝向校准、动画、导出、排查清单），中英 README 增加道路章节与指南入口。
+  
+  **真机验证**
+  
+  - 344 m 长道路、`lane: 'right'`、起点 0：从起点一侧出发，经度递增（正向），横向落在行进方向的右侧。
+  - 打开反转：出发点移到终点一侧（经度 104.0636 附近），行进方向反向（经度递减），车道随之换到另一侧。
+  - 起点输入框填 300 m 后自动重绑：出发点里程 ≈ 300 m 处，无需二次点击绑定。
+  - 单测 375 条全绿（新增 `reversePath` 用例），`tsc` / `vue-tsc` 通过，MCP 42 条单测 + 冒烟通过。
+- Road 道路插件：贴图平铺按原图宽高比自适应，修掉「路面被拉伸、黄虚线缩成小方块」
+  
+  **修复**
+  
+  - 之前 `repeat.x` 虽然语义是「沿路每多少米铺一遍」，但示例页默认写死 8m：451×569 的竖版路面图被整张塞进
+    8m，黄虚线被压成一排小方块、沥青糊成一片（横向 28m 与纵向 8m 的像素密度差了 4~5 倍）。
+    现在按 `tile = 路宽 × (沿路方向图片边长 / 横向图片边长)` 推算，横向与纵向像素密度一致。
+  - 补齐 Cesium 兜底后端的语义：`repeat.x` 统一按「米/遍」解释，渲染时换算成 Cesium 需要的平铺次数，
+    同一份存档切后端贴图密度不再差一大截（`_buildMaterial` 增加道路长度入参）。
+  
+  **新增**
+  
+  - 纯函数 `suggestTextureTile(widthMeters, imageWidth, imageHeight, swap?, fallback?)`：
+    按原图宽高比给出沿路平铺长度，非法尺寸回退，极端比例钳到 1~120m。
+  - `RoadTextureUv.auto`：标记「按原图比例」，随材质一起存档，还原后重建仍保持自动推导。
+  - 导出 `suggestTextureTile`（值导出），业务侧改路宽时按同一公式重算即可。
+  
+  **示例页**
+  
+  - 贴图区新增「按原图比例」开关（默认开），显示当前沿路平铺米数；关闭后才出现手工「贴图长度」滑杆，
+    切换时把推算值落到滑杆、不跳变。
+  - 选择 / 上传 / 手填图片地址后，先 `new Image()` 量原图尺寸再应用材质；改道路宽度、交换 UV 都会重算平铺。
+  - 修正文案：「平铺」不再写成「每 N m 一次」的固定值，改为明确「沿路每 X m 一遍，横向铺满路宽」。
+  
+  **真机验证（28m 宽、100m 路、451×569 竖版贴图，开启交换 UV）**
+  
+  - 自动比例：`repeat.x = 35.33`（= 28 × 569/451），黄虚线沿路纵向排布，长度与间隔和原图比例一致。
+  - 关闭自动、手工 8m：同一张图黄线变成长宽接近的小方块，沥青明显横向拉丝——即用户反馈的现象。
+  - 路宽 28 → 14：`repeat.x` 自动 35.33 → 17.66（= 14 × 569/451），贴图不被重新拉扁。
+  - 单测 80 条（道路）覆盖 `suggestTextureTile` 的竖版 / 交换 / 正方形 / 非法尺寸 / 极端长条。
+  
+  **指南**
+  
+  - `guides/road.zh.md` / `guides/road.en.md` 的贴图章节改写：讲清「横向铺满路宽、纵向由米/遍决定」，
+    给出 `suggestTextureTile` 用法与系数公式，并补一条「素材自带黑边会在接缝处出现暗带」的说明。
+- Road 道路插件：three.js 渲染后端、模型朝向校准与动画选择
+  
+  **新增**
+  
+  - `attachThreeRenderer({ three, scene, gltfLoader, modelForward, persistOrientation })` / `detachThreeRenderer()` / `isThreeRenderer()`：道路渲染后端可整体切到 three.js，与地形编辑器的 three 网格共用同一渲染器与深度（解决 Cesium `corridor + CLAMP_TO_GROUND` 与 three 编辑地形错层、骨骼模型在 Cesium 下不渲染的问题）。不接入 three 时仍走 Cesium 后端，行为不变。
+  - 模型朝向校准：`setModelOrientation(url, { yaw, pitch, roll })`、`previewModelOrientation()`、`getModelOrientation()`、`resetModelOrientation()`、`suggestVehicleOrientation(bindingId)`。角度按模型地址存入 `localStorage`（键 `road-three-model-orientation-v1`），下次绑定或刷新自动套用；`VehicleBindConfig.modelOrientation` 会随道路存档一起导出 / 还原。
+  - 动画读取与切换：`getVehicleAnimations(bindingId)`、`setVehicleAnimation(bindingId, name)`，切换即生效且写回绑定配置，无需重新加载模型。
+  - 地表注入：`setHeightProvider()` / `setSurfacePicker()`，可把 three.js 地形编辑器的编辑结果作为道路高程与拾取来源。
+  
+  **修复**
+  
+  - 绑定模型「自带奔跑动画不播放」：原实现直接取 glTF 动画列表第一个，而多数资产把 `Idle` / `TPose` 排在首位，绑到路上看起来就是站着不动。新增 `pickLocomotionAnimation()`，按 run / jog / walk / drive / move 优先挑运动类动画，并跳过 t-pose / bind / idle，用户显式指定的动画名仍最高优先级。
+  - 模型「躺平 / 方向不对」：`placeVehicle` 的铅垂方向原用「ECEF − 场景原点」坐标直接归一化，得到的是相对场景原点的方向而非当地法线，已改为 `(pos + origin).normalize()`。
+  - 模型「完全看不见」：glTF 为 PBR 材质，无光源场景下全黑，补充 HemisphereLight + DirectionalLight 兜底；按包围盒将模型底面拉到原点避免陷进路面；未指定 `scale` 时按包围盒自动缩放到 2m 量级。
+  - 切线杆拖拽无响应：`_pickLngLat` 的椭球兜底改用 `IntersectionTests.rayEllipsoid`（Cesium 1.10+ 已移除 `Ellipsoid.prototype.pick`）。
+  - 控制点手柄尺寸：改为按相机高度逐帧注入 `setHandleScale(height * 0.006)`，高空视角下不再缩成 1~2px。
+  
+  **示例页**
+  
+  - `views/example/tools/road/index.vue` 切到 three 融合模式，新增「模型朝向校准」面板与动画下拉，移除旧的能力说明块。
+
+### 修复（Fixed）
+
+- Road 示例页：「贴图」材质默认图片改为内置 road.png
+  
+  **示例页**
+  
+  - 材质下拉选「贴图」时的默认图从「运行时 canvas 生成的 64×64 灰噪点」换成内置素材
+    `public/static/data/images/Textures/road.png`（332×503 竖版沥青 + 黄虚线），
+    不用先手填地址就能直接看效果、也能直接导出 GLB。
+  - 绘制面板的贴图地址默认预填该素材，进入「贴图」即可落图；输入框占位文案同步为「默认内置 road.png」。
+  - 页面挂载时先量一次默认贴图像素尺寸，`按原图比例` 的沿路平铺长度才能直接算出来（8m 宽 → 12.12m）。
+  - 默认 UV 交换打开（`uvSwap: true`）：该素材是竖版、长边沿路，不交换会让黄虚线横穿路面。
+  - 属性区「材质 → 贴图」在道路还没有贴图时也落到这张默认图，下拉不会再跳回「土路」。
+  
+  **真机验证（8m 宽、约 170m 长的道路）**
+  
+  - 选中道路 → 材质切「贴图」：材质为 `{ kind: 'image', image: '/static/data/images/Textures/road.png' }`，
+    `repeat.x = 12.12`（= 8 × 503/332），俯视截图里黄虚线沿路纵向排布、线段比例正常。
+
 ## 1.9.0 - 2026-12-05
 
 ### 新增 / 变更（Added / Changed）

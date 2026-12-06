@@ -195,9 +195,9 @@ server.registerTool(
   {
     title: '获取类文档',
     description:
-      '获取某个类的完整文档：方法签名、参数表、返回值和示例。类名如 Graphics、Analysis、TerrainEdit、Tiles、Video、TwinScene、Perf。',
+      '获取某个类的完整文档：方法签名、参数表、返回值和示例。类名如 Graphics、Analysis、Road、TerrainEdit、Tiles、Video、TwinScene、Perf。',
     inputSchema: {
-      name: z.string().describe('类名，如 Graphics / Analysis / TerrainEdit / Tiles / Video / TwinScene / Perf')
+      name: z.string().describe('类名，如 Graphics / Analysis / Road / TerrainEdit / Tiles / Video / TwinScene / Perf')
     }
   },
   async ({ name }) => {
@@ -217,7 +217,7 @@ server.registerTool(
     title: '获取示例',
     description: '获取某个在线示例的入口（源码、示例页、在线 Demo 链接）。',
     inputSchema: {
-      name: z.string().describe('示例 name，如 radarScan / floatingCone / terrainEdit / tiles / video / twinScene')
+      name: z.string().describe('示例 name，如 radarScan / floatingCone / road / terrainEdit / tiles / video / twinScene')
     }
   },
   async ({ name }) => {

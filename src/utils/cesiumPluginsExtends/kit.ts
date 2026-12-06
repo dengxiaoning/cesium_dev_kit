@@ -22,10 +22,12 @@ import {
   Tiles,
   Video,
   Earthwork,
+  Road,
   createTerrainAdapter,
   createTilesAdapter,
   createVideoAdapter,
-  createEarthworkAdapter
+  createEarthworkAdapter,
+  createRoadAdapter
 } from './libs'
 import type { BaseInstance } from './libs/Base'
 import { disposeModule, resolveScopedConstructor, transferCleanups, disposeViewer } from './libs/Base'
@@ -51,6 +53,7 @@ import type { TwinSceneInstance } from './libs/TwinScene'
 import type { TilesInstance } from './libs/Tiles'
 import type { VideoInstance } from './libs/Video'
 import type { EarthworkInstance } from './libs/Earthwork'
+import type { RoadInstance } from './libs/Road'
 import { createContext, disposeContext } from './libs/context'
 import type { CesiumContext, CesiumContextOptions } from './libs/context'
 import { reportError } from './libs/errors'
@@ -144,6 +147,11 @@ export interface ResModulesType {
    * 任务参数会随场景文档一起保存，还原时按当前地形重算。
    */
   earthwork: EarthworkInstance
+  /**
+   * 道路模块：在地图上绘制贴地道路，调整走向/弧度/宽度、更换路面材质，
+   * 并可绑定车辆 / 人物模型沿程行走、触发动画。
+   */
+  road: RoadInstance
 }
 
 /**
@@ -266,6 +274,8 @@ export function createKit(options: CreateKitOptions): ResModulesType {
   // 土方：把设计面推给地形编辑模块预览，任务参数进入场景文档
   const _earthwork = new Earthwork(_viewer, cesiumGlobal)
   _earthwork.bindTerrainEdit(_terrainEdit)
+  // 道路：贴地绘制、材质与沿程行走（骨架阶段先接通模块与场景文档适配器）
+  const _road = new Road(_viewer, cesiumGlobal)
   // 场景文档：把地形编辑的结果接成 custom 节点，场景导出时一并保存
   const _twinScene = new TwinScene(_viewer, cesiumGlobal)
   try {
@@ -273,6 +283,7 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     _twinScene.registerAdapter(createTilesAdapter(_tiles))
     _twinScene.registerAdapter(createVideoAdapter(_video))
     _twinScene.registerAdapter(createEarthworkAdapter(_earthwork))
+    _twinScene.registerAdapter(createRoadAdapter(_road))
   } catch (err) {
     reportError(err, { scope: 'createKit.twinSceneAdapter' })
   }
@@ -282,6 +293,7 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     _twinScene,
     _perf,
     _earthwork,
+    _road,
     _video,
     _tiles,
     _terrainEdit,
@@ -351,6 +363,7 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     tiles: _tiles,
     video: _video,
     earthwork: _earthwork,
+    road: _road,
     dispose,
     isDisposed: () => disposed
   }

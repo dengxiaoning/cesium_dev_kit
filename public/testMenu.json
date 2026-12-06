@@ -1088,6 +1088,22 @@
         }
       },
       {
+        "name": "road",
+        "path": "road",
+        "component": "example/tools/road/index",
+        "meta": {
+          "auth": [
+            "admin",
+            "test"
+          ],
+          "title": "道路绘制",
+          "icon": "mdi:road-variant",
+          "isAffix": false,
+          "isHide": false,
+          "isKeepAlive": true
+        }
+      },
+      {
         "name": "drag",
         "path": "drag",
         "component": "example/tools/drag/index",
