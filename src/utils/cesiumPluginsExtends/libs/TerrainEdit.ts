@@ -26,6 +26,7 @@ import {
   terrainVertexColor
 } from './terrain/terrainGrid'
 import { buildImageryTextureFromLayers, slopeDrapeOffset } from './terrain/terrainTexture'
+import { buildEditMask } from './terrain/terrainEditMask'
 import { packHeights, unpackHeights } from './terrain/terrainData'
 import type { TerrainHeightsPayload } from './terrain/terrainData'
 import { applyTerrainTemplate } from './terrain/terrainTemplates'
@@ -773,6 +774,16 @@ export interface TerrainEditModuleOptions {
    */
   cutTerrain?: boolean
   /**
+   * 陡壁贴图的「弧长展开」强度 0~1，默认 `0`（不做偏移）。
+   *
+   * 早期为了让立面不出现竖条拉伸，把斜面上的 UV 沿坡向推移了 `|高差|·tan(坡角/2)`：
+   * 30° 坡、下挖 20m 就是 5.4m 的横向偏移，影像和周围直接对不上，
+   * 这正是「编辑区贴图还原不回去」的主要原因之一。现在默认 0，
+   * UV 严格按经纬度一一对应；近垂直立面交给默认开启的程序化岩土材质。
+   * 只有关掉岩土材质、又必须压住立面竖条时才建议给 0.2~0.5。
+   */
+  textureDrape?: number
+  /**
    * 裁剪多边形相对编辑区内缩的距离（米），默认取 `feather` 的值。
    *
    * 内缩是为了让编辑块最外圈的渐隐带仍然盖在真实地形上：羽化带需要底下的地形
@@ -1344,10 +1355,18 @@ export function createTerrainEditModule() {
   const EDIT_EPS = 0.05
   /** 编辑区出现后，外圈再保持不透明的一格数（保证裁剪洞边被完全盖住） */
   const EDIT_PLATEAU_CELLS = 1
-  /** 编辑范围向外额外扩几格再裁：让裁剪边落在未编辑的原始地面上，避免洞边高差 */
-  const EDIT_PAD_CELLS = 3
-  /** 从不透明边缘向外渐隐的格数 */
-  const EDIT_FADE_CELLS = 3
+  /**
+   * 掩膜在笔迹外保持不透明的格数。
+   *
+   * 不能取 0：地形洞是沿「改过的格子」内缩一格挖的，若掩膜正好停在洞边上，
+   * 洞沿那一圈网格 alpha 已经降到 0，透视过去就是一道黑缝（看起来像被撕开）。
+   * 留 1 格实心平台就能把洞沿完全压住；格距 1.7m 时这一格代价可以忽略。
+   */
+  const EDIT_MASK_PAD_CELLS = 1
+  /** 掩膜从平台向外渐隐的格数（越小，未编辑的真实影像保留得越多） */
+  const EDIT_MASK_FADE_CELLS = 1
+  /** 洞口相对掩膜平台再内缩的格数：保证洞边一定压在 alpha=1 的实心区域里 */
+  const EDIT_MASK_CLIP_INSET = 1
   /** 非区域模式下，对齐量向内扩散的圈数 */
   const STITCH_SPREAD_PASSES = 10
   /** 每向内扩散一圈的衰减 */
@@ -1480,8 +1499,12 @@ export function createTerrainEditModule() {
     this._editAlpha = null
     this._editActive = false
     this._editRange = null
+    this._editCells = null
     this._editClipBounds = null
+    this._editClipRings = null
     this._editClipSig = ''
+    // 陡壁 UV 弧长展开强度：默认 0，UV 与经纬度严格一一对应（见 textureDrape 选项）
+    this._drapeStrength = Math.max(0, Math.min(1, Number(this._options.textureDrape) || 0))
     this._hideWhenUnderground = this._options.hideWhenUnderground !== false
     this._followUninstall = null
     this._tileProgressRemove = null
@@ -2889,6 +2912,11 @@ export function createTerrainEditModule() {
       const positions = new Float32Array(grid.vertexCount * 3)
       const colors = new Float32Array(grid.vertexCount * 3)
       const uvs = new Float32Array(grid.vertexCount * 2)
+      // 格网归一化坐标（0~1），只用来采样编辑掩膜贴图。和影像 uv 不是一回事：
+      // 影像 uv 是瓦片坐标系，掩膜必须按「第几行第几列」对齐到格网。
+      // 做成顶点属性（而不是每帧算），是为了让掩膜贴图和几何体解耦：
+      // 改掩膜只更新一张 stride×stride 的贴图，不用碰顶点缓冲。
+      const maskUvs = new Float32Array(grid.vertexCount * 2)
       // 每顶点的「开挖量」：-1 是挖到底、+1 是堆到顶、0 是没动过。
       // 片元着色器按它把影像渐变成岩土（见 EARTH_APPLY_GLSL），值在 _bakeShading 里写。
       const cuts = new Float32Array(grid.vertexCount)
@@ -2914,6 +2942,8 @@ export function createTerrainEditModule() {
           uvs[i * 2] = pair[0]
           uvs[i * 2 + 1] = pair[1]
         }
+        maskUvs[i * 2] = col / grid.segments
+        maskUvs[i * 2 + 1] = row / grid.segments
         const ratio = (stats.maxHeight - h) / span
         const underwater = waterLevel != null && grid.current[i] < waterLevel
         // 有贴图时顶点色只负责「明暗」，颜色交给影像；没贴图时才用岩土色
@@ -2955,6 +2985,7 @@ export function createTerrainEditModule() {
       geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
       geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
       geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
+      geometry.setAttribute('aMaskUv', new THREE.BufferAttribute(maskUvs, 2))
       geometry.setAttribute('aCut', new THREE.BufferAttribute(cuts, 1))
       // 「这块顶点被真动过多少」（0~1，按 |高差| 归一）。只给材质门控用：
       // 坑底 / 坑壁材质只铺在挖填过的地方，编辑区里没动过的平地保持影像原样。
@@ -3061,111 +3092,85 @@ export function createTerrainEditModule() {
      * 颜色不同的贴片」。这里把没动过的顶点 alpha 置 0，three 网格只在编辑过的
      * 地方可见；配合只挖掉编辑区域底下的地形，未编辑的地方完全就是真实地球。
      *
-     * 掩膜向编辑区外保持 `EDIT_PLATEAU_CELLS` 格不透明、再渐隐 `EDIT_FADE_CELLS`
-     * 格；裁剪矩形就取在这圈不透明平台内，确保洞边永远被网格盖住，不会透空。
+     * **掩膜按笔迹做，不按包围盒做**（见 `terrainEditMask`）：平台外扩
+     * `EDIT_MASK_PAD_CELLS` 格、再渐隐 `EDIT_MASK_FADE_CELLS` 格，
+     * 洞口轮廓沿「平台内缩一圈」的等距线追踪，斜着刷出来的笔迹就是一条斜带，
+     * 不会再变成一整块矩形贴片。
      * @private
      */
     _refreshEditRegion(this: TerrainEditInstance & Record<string, any>, geometry?: any) {
       const grid: TerrainGrid | null = this._grid
       if (!grid) return this
       const seg = grid.segments
-      const stride = grid.stride
       const count = grid.vertexCount
       let alpha = this._editAlpha
       if (!alpha || alpha.length !== count) alpha = this._editAlpha = new Float32Array(count)
 
-      // 手绘多边形模式沿用旧行为：多边形本身就是用户圈定的编辑范围
-      if (!this._areaMode) {
+      // 两种模式统一按「真实改过的格子」做掩膜：
+      // 手绘多边形只是圈定「允许编辑的范围」，不等于「整块重新贴图」。
+      // 旧实现在多边形模式下 alpha.fill(1)，一笔下去整块都被块面贴图盖住、
+      // 底下真实影像全丢，近距离就是一大块错位发虚的贴片。
+      if (!this._areaMode && !this._polygon.length) {
         alpha.fill(1)
         this._editActive = false
         this._editRange = null
+        this._editCells = null
         this._editClipBounds = null
+        this._editClipRings = null
+        this._updateEditMaskTexture(alpha, grid.stride)
         this._writeEditAlpha(geometry)
         return this
       }
 
-      const base = grid.base
-      const cur = grid.current
-      let minR = seg
-      let maxR = -1
-      let minC = seg
-      let maxC = -1
-      for (let r = 0; r < seg; r++) {
-        for (let c = 0; c < seg; c++) {
-          const i = r * stride + c
-          if (!grid.inside[i]) continue
-          const d0 = Math.abs(cur[i] - base[i])
-          const d1 = Math.abs(cur[i + 1] - base[i + 1])
-          const d2 = Math.abs(cur[i + stride] - base[i + stride])
-          const d3 = Math.abs(cur[i + stride + 1] - base[i + stride + 1])
-          if (d0 > EDIT_EPS || d1 > EDIT_EPS || d2 > EDIT_EPS || d3 > EDIT_EPS) {
-            if (r < minR) minR = r
-            if (r > maxR) maxR = r
-            if (c < minC) minC = c
-            if (c > maxC) maxC = c
-          }
-        }
-      }
-
-      const active = maxR >= 0
-      this._editActive = active
-      this._editRange = active ? { minR, maxR, minC, maxC } : null
-
-      if (!active) {
-        alpha.fill(0)
-        this._editClipBounds = null
-        this._writeEditAlpha(geometry)
-        this._syncTerrainClip()
-        return this
-      }
-
-      // 裁剪矩形 = 活动范围外扩几格，并避开块边界（边界那圈有羽化 alpha，挖掉会透空）。
-      // alpha 在整块裁剪矩形内都保持 1（不能只贴着编辑单元），否则矩形的
-      // 四个角会透出裁剪洞；矩形外再渐隐 EDIT_FADE_CELLS 格融进真实地球。
-      const pad = EDIT_PAD_CELLS
       const cellM = grid.cellSize > 0 ? grid.cellSize : 1
-      const edgeInset = Math.max(EDIT_PLATEAU_CELLS, Math.ceil(this._clipInsetMeters() / cellM))
-      let cMinR = Math.max(edgeInset, minR - pad)
-      let cMaxR = Math.min(seg - edgeInset, maxR + pad)
-      let cMinC = Math.max(edgeInset, minC - pad)
-      let cMaxC = Math.min(seg - edgeInset, maxC + pad)
-      // 编辑范围几乎铺满整块：退回「整块内缩」的裁剪方式
-      if (cMinR > cMaxR - 2 || cMinC > cMaxC - 2) {
-        cMinR = edgeInset
-        cMaxR = seg - edgeInset
-        cMinC = edgeInset
-        cMaxC = seg - edgeInset
-      }
-      if (cMaxR <= cMinR || cMaxC <= cMinC) {
-        // 范围太小（例如只有零星几格且贴边），不挖地形，保证不会露出洞
-        alpha.fill(0)
+      const mask = buildEditMask({
+        segments: seg,
+        stride: grid.stride,
+        current: grid.current,
+        base: grid.base,
+        inside: grid.inside,
+        eps: EDIT_EPS,
+        padCells: EDIT_MASK_PAD_CELLS,
+        fadeCells: EDIT_MASK_FADE_CELLS,
+        clipInsetCells: EDIT_MASK_CLIP_INSET,
+        // 块最外圈是羽化带（半透明），那里不显示也不挖洞，否则洞会挖到羽化带上透空
+        marginCells: Math.max(1, Math.ceil(this._clipInsetMeters() / cellM))
+      })
+      ;(alpha as Float32Array).set(mask.alpha)
+      this._editActive = mask.active
+      this._editRange = mask.range
+      this._editCells = mask.active ? mask.cells : null
+      this._updateEditMaskTexture(mask.alpha, grid.stride)
+      this._writeEditAlpha(geometry)
+      // 掩膜为空时连 draw call 都省掉；有编辑时再打开
+      if (this._surface) this._surface.visible = true
+
+      if (!mask.active) {
         this._editClipBounds = null
-        this._writeEditAlpha(geometry)
+        this._editClipRings = null
         this._syncTerrainClip()
         return this
       }
-      const vMinR = cMinR
-      const vMaxR = Math.min(seg, cMaxR + 1)
-      const vMinC = cMinC
-      const vMaxC = Math.min(seg, cMaxC + 1)
-      for (let r = 0; r <= seg; r++) {
-        const dr = r < vMinR ? vMinR - r : r > vMaxR ? r - vMaxR : 0
-        for (let c = 0; c <= seg; c++) {
-          const dc = c < vMinC ? vMinC - c : c > vMaxC ? c - vMaxC : 0
-          const dist = Math.max(dr, dc)
-          alpha[r * stride + c] =
-            dist === 0 ? 1 : Math.max(0, 1 - dist / (EDIT_FADE_CELLS + 1))
-        }
-      }
-      this._writeEditAlpha(geometry)
 
+      // 洞环：格坐标 -> 经纬度。多笔互不相连时会有多个环，一并交给裁剪集合。
       const b = grid.bounds
-      this._editClipBounds = {
-        minLng: b.minLng + cMinC * grid.dLng,
-        maxLng: b.minLng + (cMaxC + 1) * grid.dLng,
-        minLat: b.minLat + cMinR * grid.dLat,
-        maxLat: b.minLat + (cMaxR + 1) * grid.dLat
+      const dLng = grid.dLng
+      const dLat = grid.dLat
+      const rings: Array<Array<[number, number]>> = []
+      for (const ring of mask.rings) {
+        const lngLat: Array<[number, number]> = []
+        for (const p of ring) lngLat.push([b.minLng + p[0] * dLng, b.minLat + p[1] * dLat])
+        if (lngLat.length >= 3) rings.push(lngLat)
       }
+      this._editClipRings = rings.length ? rings : null
+      this._editClipBounds = mask.range
+        ? {
+            minLng: b.minLng + mask.range.minC * dLng,
+            maxLng: b.minLng + (mask.range.maxC + 1) * dLng,
+            minLat: b.minLat + mask.range.minR * dLat,
+            maxLat: b.minLat + (mask.range.maxR + 1) * dLat
+          }
+        : null
       this._syncTerrainClip()
       return this
     },
@@ -3189,30 +3194,91 @@ export function createTerrainEditModule() {
     },
 
     /**
-     * 让地形裁剪跟着「编辑区域」走：有编辑就只挖编辑范围底下，没有编辑就把地形还回去。
+     * 1×1 全 0 的掩膜贴图：还没编辑时用它，保证整块地表 alpha=0（不显示）。
      * @private
      */
+    _emptyMaskTexture(this: TerrainEditInstance & Record<string, any>) {
+      if (this._emptyMaskTex) return this._emptyMaskTex
+      const tex = new THREE.DataTexture(new Uint8Array([0]), 1, 1, THREE.RedFormat, THREE.UnsignedByteType)
+      tex.minFilter = THREE.LinearFilter
+      tex.magFilter = THREE.LinearFilter
+      tex.wrapS = THREE.ClampToEdgeWrapping
+      tex.wrapT = THREE.ClampToEdgeWrapping
+      tex.generateMipmaps = false
+      tex.unpackAlignment = 1
+      tex.needsUpdate = true
+      this._emptyMaskTex = tex
+      return tex
+    },
+
+    /**
+     * 把格网掩膜写成一张 `stride×stride` 的单通道贴图。
+     *
+     * 之前用顶点属性 `aEdit` 传掩膜，问题在于：几何体每次重建都会生成一份新的
+     * 属性缓冲，写属性和重建之间的时序一旦错开（异步重建、材质重建、程序缓存），
+     * 屏幕上就会出现「整块地表都被贴图盖住」。贴图方案不吃这些时序：掩膜只跟
+     * `this._editMaskTex` 绑定，几何体重建后新材质从同一个贴图取值。
+     * @private
+     */
+    _updateEditMaskTexture(
+      this: TerrainEditInstance & Record<string, any>,
+      alpha: Float32Array | null,
+      stride: number
+    ) {
+      const size = Math.max(1, stride | 0)
+      const data = new Uint8Array(size * size)
+      if (alpha) {
+        const n = Math.min(alpha.length, data.length)
+        for (let i = 0; i < n; i++) {
+          const v = alpha[i]
+          data[i] = v > 0 ? (v >= 1 ? 255 : Math.round(v * 255)) : 0
+        }
+      }
+      let tex = this._editMaskTex
+      if (!tex || tex.image.width !== size || tex.image.height !== size) {
+        tex = new THREE.DataTexture(data, size, size, THREE.RedFormat, THREE.UnsignedByteType)
+        tex.minFilter = THREE.LinearFilter
+        tex.magFilter = THREE.LinearFilter
+        tex.wrapS = THREE.ClampToEdgeWrapping
+        tex.wrapT = THREE.ClampToEdgeWrapping
+        tex.generateMipmaps = false
+        tex.unpackAlignment = 1
+        tex.needsUpdate = true
+        this._editMaskTex = tex
+        // 尺寸变了要换 uniform 指向；材质已经编译过，直接改 uniform 值即可
+        const uniforms = this._surface && this._surface.material && this._surface.material.userData
+          ? this._surface.material.userData.terrainUniforms
+          : null
+        if (uniforms) this._fillMaterialUniforms(uniforms)
+      } else {
+        ;(tex.image.data as Uint8Array).set(data)
+        tex.needsUpdate = true
+      }
+      return tex
+    },
     _syncTerrainClip(this: TerrainEditInstance & Record<string, any>) {
-      if (!this._areaMode) return this
       const bounds = this._editClipBounds
-      if (!bounds) {
+      const rings: Array<Array<[number, number]>> | null = this._editClipRings || null
+      if (!bounds || !rings || !rings.length) {
         if (this._clip || this._editClipSig) {
           this._editClipSig = ''
           this._clearTerrainClip()
         }
         return this
       }
-      const sig = [
-        bounds.minLng.toFixed(6),
-        bounds.maxLng.toFixed(6),
-        bounds.minLat.toFixed(6),
-        bounds.maxLat.toFixed(6)
-      ].join(',')
+      // 签名用环本身：笔迹每扩一格，环就会变，裁剪必须重建。
+      // 只比对包围盒会出现「环变形但包围盒没变」→ 洞还留在旧位置的情况。
+      let sig = ''
+      for (const ring of rings) {
+        sig += ring.length + ':'
+        for (const p of ring) sig += p[0].toFixed(5) + ',' + p[1].toFixed(5) + ';'
+        sig += '|'
+      }
       // 外部 clear()/setPolygon() 可能已经把裁剪撤掉了，这里用 _clip 兜底判断，
       // 避免签名相同却不再重新挖洞。
       if (sig === this._editClipSig && this._clip) return this
       this._editClipSig = sig
-      this._applyTerrainClip(bounds)
+      this._applyTerrainClip(bounds, rings)
       return this
     },
 
@@ -3242,15 +3308,16 @@ export function createTerrainEditModule() {
      * 是另一层。相机压低视角时，原地形从块面里穿出来，看着就是「编辑区域贴在
      * 地图上」；挖掉之后这个区域只剩编辑块一层地表，和地图真正连成一片。
      *
-     * 只对矩形「区域」模式生效：手绘多边形模式下块面被 `inside` 掩膜裁过，
-     * 用矩形去挖会多挖掉多边形外的一圈地形。
+     * 两种模式都按「掩膜轮廓」挖洞：矩形区域和手绘多边形只是圈定范围，
+     * 真正被改过的是掩膜里那一块，洞也就只挖那一块。
      * @private
      */
     _applyTerrainClip(
       this: TerrainEditInstance & Record<string, any>,
-      boundsOverride?: { minLng: number; maxLng: number; minLat: number; maxLat: number }
+      boundsOverride?: { minLng: number; maxLng: number; minLat: number; maxLat: number },
+      ringOverride?: Array<Array<[number, number]>> | null
     ) {
-      if (!this._cutTerrain || !this._grid || !this._areaMode) return this
+      if (!this._cutTerrain || !this._grid) return this
       const viewer = this._viewer
       const scene = viewer && !viewer.isDestroyed() ? viewer.scene : null
       const globe = scene && scene.globe
@@ -3275,6 +3342,24 @@ export function createTerrainEditModule() {
       const current = globe.clippingPolygons
       if (current && (!this._clip || current !== this._clip.collection)) return this
 
+      // 优先按掩膜轮廓挖：形状跟着笔迹走，斜向笔画不会再拉出一整块矩形洞。
+      // 环可能有多个（多笔互不相连），Cesium 会取它们的并集。
+      const rings: any[] = []
+      if (ringOverride && ringOverride.length) {
+        for (const ring of ringOverride) {
+          if (!ring || ring.length < 3) continue
+          const positions: any[] = []
+          for (const p of ring) positions.push(Cesium.Cartesian3.fromDegrees(p[0], p[1], 0))
+          // 首尾重复会被当成退化边，去掉
+          if (positions.length > 3) {
+            const first = positions[0]
+            const last = positions[positions.length - 1]
+            if (Cesium.Cartesian3.equalsEpsilon(first, last, 1e-9)) positions.pop()
+          }
+          if (positions.length >= 3) rings.push(new Cesium.ClippingPolygon({ positions }))
+        }
+      }
+
       let minLng: number
       let maxLng: number
       let minLat: number
@@ -3298,22 +3383,24 @@ export function createTerrainEditModule() {
       }
       if (!(maxLng > minLng) || !(maxLat > minLat)) return this
 
-      // 每条边多打几个点：几公里见方的范围，地球曲率已经不能忽略，
-      // 只用四个角的话洞的边会往内凹一点，接缝就对不齐了
-      const positions: any[] = []
-      const add = (lng: number, lat: number) => {
-        positions.push(Cesium.Cartesian3.fromDegrees(lng, lat, 0))
-      }
-      const N = 6
-      for (let i = 0; i < N; i++) add(minLng + ((maxLng - minLng) * i) / N, minLat)
-      for (let i = 0; i < N; i++) add(maxLng, minLat + ((maxLat - minLat) * i) / N)
-      for (let i = 0; i < N; i++) add(maxLng - ((maxLng - minLng) * i) / N, maxLat)
-      for (let i = 0; i < N; i++) add(minLng, maxLat - ((maxLat - minLat) * i) / N)
-
       try {
-        const collection = new Cesium.ClippingPolygonCollection({
-          polygons: [new Cesium.ClippingPolygon({ positions })]
-        })
+        let polygons = rings
+        if (!polygons.length) {
+          // 没有轮廓（极小的编辑 / 轮廓退化）：退回矩形，保证不会两层地表穿模
+          // 每条边多打几个点：几公里见方的范围，地球曲率已经不能忽略，
+          // 只用四个角的话洞的边会往内凹一点，接缝就对不齐了
+          const positions: any[] = []
+          const add = (lng: number, lat: number) => {
+            positions.push(Cesium.Cartesian3.fromDegrees(lng, lat, 0))
+          }
+          const N = 6
+          for (let i = 0; i < N; i++) add(minLng + ((maxLng - minLng) * i) / N, minLat)
+          for (let i = 0; i < N; i++) add(maxLng, minLat + ((maxLat - minLat) * i) / N)
+          for (let i = 0; i < N; i++) add(maxLng - ((maxLng - minLng) * i) / N, maxLat)
+          for (let i = 0; i < N; i++) add(minLng, maxLat - ((maxLat - minLat) * i) / N)
+          polygons = [new Cesium.ClippingPolygon({ positions })]
+        }
+        const collection = new Cesium.ClippingPolygonCollection({ polygons })
         this._clearTerrainClip()
         globe.clippingPolygons = collection
         this._clip = { globe, collection }
@@ -3540,18 +3627,31 @@ export function createTerrainEditModule() {
       const segs = buildContourSegments(grid, interval, grid.current)
       if (!segs.length) return this
 
+      const cells: Uint8Array | null = this._editCells || null
       const range = this._editRange
       const margin = EDIT_PLATEAU_CELLS
+      const segCount = grid.segments
+      // 等高线只画在编辑过的格上：按格掩膜判断（包围盒会让一笔斜刷拉出整块矩形轮廓）
+      const covered = (row: number, col: number) => {
+        if (cells) {
+          const r = Math.max(0, Math.min(segCount - 1, Math.floor(row)))
+          const c = Math.max(0, Math.min(segCount - 1, Math.floor(col)))
+          return (
+            cells[r * segCount + c] === 1 ||
+            cells[r * segCount + Math.min(segCount - 1, c + 1)] === 1 ||
+            cells[Math.min(segCount - 1, r + 1) * segCount + c] === 1 ||
+            cells[Math.min(segCount - 1, r + 1) * segCount + Math.min(segCount - 1, c + 1)] === 1
+          )
+        }
+        if (!range) return true
+        const outRow = row < range.minR - margin || row > range.maxR + margin
+        const outCol = col < range.minC - margin || col > range.maxC + margin
+        return !outRow && !outCol
+      }
       const positions: number[] = []
       const offset = Math.max(0.35, interval * 0.03)
       for (let i = 0; i < segs.length; i += 4) {
-        if (range) {
-          const r0 = segs[i]
-          const c0 = segs[i + 1]
-          const outRow = r0 < range.minR - margin || r0 > range.maxR + margin
-          const outCol = c0 < range.minC - margin || c0 > range.maxC + margin
-          if (outRow || outCol) continue
-        }
+        if (!covered(segs[i], segs[i + 1])) continue
         for (let k = 0; k < 2; k++) {
           const row = segs[i + k * 2]
           const col = segs[i + k * 2 + 1]
@@ -3689,13 +3789,15 @@ export function createTerrainEditModule() {
      * 这里把 UV 沿坡面方向补上「弧长比平面投影多出来的那一段」，
      * 于是纹理在立面上按 1:1 的尺度铺开，而不是被拉成竖条。
      *
-     * 关键点：
-     * - 只补偿 `L - R`（弧长 - 水平投影），不是把整条立面重新展开到外侧，
-     *   所以缓坡上补偿量趋于 0，不会把原本正常的平地/缓坡纹理拉花；
-     * - 补偿方向取「从参考边（坑口 / 坡脚）指向当前顶点」的一侧，
-     *   也就是把纹理顺着立面往里续，接缝落在坑底 / 平台内侧这种硬折边上；
-     * - 近垂直立面（约 49°~64° 起）逐渐淡出：竖直面上网格法线容易左右跳，
-     *   继续展开会把纹理折成锯齿；这一段交给默认开启的程序化岩土材质。
+     * **默认关闭（`textureDrape = 0`）**：这个补偿的代价是 UV 与经纬度不再一一对应，
+     * 30° 坡下挖 20m 就会横向偏移 `20·tan15° ≈ 5.4m`，编辑区和周围影像直接对不上。
+     * 现在近垂直立面由程序化岩土材质接管，缓坡保留原影像，所以默认不做任何偏移，
+     * 让「编辑区的贴图 = 该经纬度上的原始影像」。需要压立面竖条时才把强度开到 0.2~0.5。
+     *
+     * 开启后的行为：
+     * - 只补偿 `L - R`（弧长 - 水平投影），缓坡上补偿量趋于 0；
+     * - 补偿方向取「从参考边（坑口 / 坡脚）指向当前顶点」的一侧；
+     * - 近垂直立面（约 49° 起）逐渐淡出，交给岩土材质。
      * @private
      */
     _updateSurfaceUVs(this: TerrainEditInstance & Record<string, any>, geometry?: any) {
@@ -3718,7 +3820,10 @@ export function createTerrainEditModule() {
       const dLat = grid.dLat
       const b = grid.bounds
       const mPerDegLat = 111319.49079327358
-      // 每纬度 1 度的经度米数只随行变化，按行缓存一次即可（涂抹时每帧都会跑）
+      // 弧长展开强度：0 时 UV 就是纯经纬度映射，逐顶点直接算完，连法线都不用读
+      const drape = Math.max(0, Math.min(1, Number(this._drapeStrength) || 0))
+      // 每纬度 1 度的经度米数只随行变化，按行缓存一次即可（涂抹时每帧都会跑），
+      // 只有真正要做弧长展开时才需要它
       let mLng = metersPerDegLng(b.minLat)
       // 复用同一个对象，避免每个顶点都新建一个 { east, north }
       const off = { east: 0, north: 0 }
@@ -3727,23 +3832,25 @@ export function createTerrainEditModule() {
         const col = i % stride
         const lng = b.minLng + col * dLng
         const lat = b.minLat + row * dLat
-        if (col === 0) mLng = metersPerDegLng(lat)
         let dlng = 0
         let dlat = 0
-        const d = current[i] - origin[i]
-        if (Math.abs(d) > 1e-3) {
-          const nx = normals.getX(i)
-          const ny = normals.getY(i)
-          const nz = normals.getZ(i)
-          // 法线在「东 / 北 / 上」三个方向的分量
-          const nLng = nx * east.x + ny * east.y + nz * east.z
-          const nLat = nx * north.x + ny * north.y + nz * north.z
-          const nUp = Math.abs(nx * up.x + ny * up.y + nz * up.z)
-          // 平面投影比坡面弧长短走的那一段，按米算好后换成经纬度偏移。
-          // 缓坡上这个量趋于 0，陡壁上约等于高差，过渡是连续的。
-          slopeDrapeOffset(d, nLng, nLat, nUp, off)
-          dlng = off.east / mLng
-          dlat = off.north / mPerDegLat
+        if (drape > 0) {
+          const d = current[i] - origin[i]
+          if (Math.abs(d) > 1e-3) {
+            if (col === 0) mLng = metersPerDegLng(lat)
+            const nx = normals.getX(i)
+            const ny = normals.getY(i)
+            const nz = normals.getZ(i)
+            // 法线在「东 / 北 / 上」三个方向的分量
+            const nLng = nx * east.x + ny * east.y + nz * east.z
+            const nLat = nx * north.x + ny * north.y + nz * north.z
+            const nUp = Math.abs(nx * up.x + ny * up.y + nz * up.z)
+            // 平面投影比坡面弧长短走的那一段，按米算好后换成经纬度偏移。
+            // 缓坡上这个量趋于 0，陡壁上约等于高差，过渡是连续的。
+            slopeDrapeOffset(d, nLng, nLat, nUp, off)
+            dlng = (off.east / mLng) * drape
+            dlat = (off.north / mPerDegLat) * drape
+          }
         }
         const pair = texture.uv(lng + dlng, lat + dlat)
         arr[i * 2] = pair[0]
@@ -3793,22 +3900,28 @@ export function createTerrainEditModule() {
         // 材质只依赖 position / normal，不依赖 map。所以即使关掉影像贴图
         // （顶点着色模式、没有 vMapUv），底部 / 边坑材质也照样生效。
         const vertexDecl =
-          '\nattribute float aEdit;\nattribute float aMoved;\nattribute float aSteep;\nvarying float vEdit;\nvarying float vMoved;\nvarying float vSteep;\nvarying vec3 vLocalPos;\nvarying vec3 vNormalL;' +
+          '\nattribute float aEdit;\nattribute vec2 aMaskUv;\nattribute float aMoved;\nattribute float aSteep;\nvarying float vEdit;\nvarying vec2 vMaskUv;\nvarying float vMoved;\nvarying float vSteep;\nvarying vec3 vLocalPos;\nvarying vec3 vNormalL;' +
           (canvas ? '\nattribute float aCut;\nvarying float vCut;' : '')
         const vertexBody =
-          '\nvEdit = aEdit;\nvMoved = aMoved;\nvSteep = aSteep;\nvLocalPos = position;\nvNormalL = normalize(normal);' +
+          '\nvEdit = aEdit;\nvMaskUv = aMaskUv;\nvMoved = aMoved;\nvSteep = aSteep;\nvLocalPos = position;\nvNormalL = normalize(normal);' +
           (canvas ? '\nvCut = aCut;' : '')
         shader.vertexShader = shader.vertexShader
           .replace('#include <common>', '#include <common>' + vertexDecl)
           .replace('#include <begin_vertex>', '#include <begin_vertex>' + vertexBody)
         // vLocalPos 已经由 EARTH_COMMON_GLSL 声明过一次，别再声明第二遍
         const fragCommon =
-          '\nvarying float vEdit;\nvarying float vMoved;\nvarying float vSteep;' +
+          '\nuniform sampler2D uEditMask;\nvarying float vEdit;\nvarying vec2 vMaskUv;\nvarying float vMoved;\nvarying float vSteep;' +
           (canvas ? '\n' + EARTH_COMMON_GLSL : '\nvarying vec3 vLocalPos;') +
           TERRAIN_MATERIAL_COMMON_GLSL
         shader.fragmentShader = shader.fragmentShader
           .replace('#include <common>', '#include <common>' + fragCommon)
-          .replace('#include <alphamap_fragment>', '#include <alphamap_fragment>\ndiffuseColor.a *= vEdit;')
+          // 编辑范围由掩膜贴图决定（不是顶点属性）：笔迹每扩一格只更新一张
+          // stride×stride 的单通道贴图，几何体重建、属性上传时序都不会再把
+          // 整块地表误显示出来。未刷过的地方贴图为 0 → alphaTest 直接丢弃。
+          .replace(
+            '#include <alphamap_fragment>',
+            '#include <alphamap_fragment>\ndiffuseColor.a *= texture2D(uEditMask, vMaskUv).r;'
+          )
         {
           // 注入顺序决定图层顺序：影像 → 底部材质 → 开挖岩土 → 边坑材质。
           // `EARTH_APPLY_GLSL` 夹在中间是刻意的，见 WALL_APPLY_GLSL 的注释。
@@ -3847,6 +3960,7 @@ export function createTerrainEditModule() {
           shader.uniforms.uWallPlanar = { value: 0 }
           shader.uniforms.uWallAvg = { value: new THREE.Color(0.4, 0.4, 0.4) }
           shader.uniforms.uPatchMask = { value: null }
+          shader.uniforms.uEditMask = { value: null }
           shader.uniforms.uPatchStrength = { value: 0 }
           shader.uniforms.uFloorPatch = { value: 1 }
           shader.uniforms.uWallPatch = { value: 1 }
@@ -4039,6 +4153,7 @@ export function createTerrainEditModule() {
       fill(this._materials.wall, 'uWall')
 
       if (uniforms.uPatchMask) uniforms.uPatchMask.value = this._patchMaskTexture || white
+      if (uniforms.uEditMask) uniforms.uEditMask.value = this._editMaskTex || this._emptyMaskTexture()
       if (uniforms.uPatchStrength) {
         uniforms.uPatchStrength.value =
           this._patches.length && this._patchMaskTexture ? 1 : 0
@@ -4546,12 +4661,15 @@ export function createTerrainEditModule() {
         (b.maxLng - b.minLng) * 111319.49 * Math.cos((centerLat * Math.PI) / 180),
         (b.maxLat - b.minLat) * 111319.49
       )
-      const texPreset =
-        longSide > 3500
-          ? { maxSize: 4096, maxTiles: 256, metersPerPixel: 0.9 }
-          : longSide > 1200
-            ? { maxSize: 3072, maxTiles: 144, metersPerPixel: 0.8 }
-            : { maxSize: 2048, maxTiles: 96, metersPerPixel: 0.5 }
+      // 目标分辨率对齐「原生影像同一档」：satellite 瓦片在本地纬度最高到 18 级
+      // （≈0.53 m/像素），再往上要也没有，只会让瓦片张数暴涨、被服务端 429。
+      // 所以按 0.5 m/像素定层级，画布只负责把瓦片放大到块面大小：
+      // 900m 的块要 2048（0.44 m/像素，和原生几乎一致），大块才用 4096。
+      const texPreset = {
+        maxSize: longSide > 1400 ? 4096 : 2048,
+        maxTiles: 400,
+        metersPerPixel: 0.5
+      }
       let result = null
       // 刚进页面时影像图层可能还没 ready，取瓦片会全部落空；
       // 这里退避重试几次，避免「第一次进来看不到地表纹理、点一下才有」。
@@ -6047,7 +6165,7 @@ export function createTerrainEditModule() {
         throw new CesiumDevKitError('INVALID_ARGUMENT', '缺少高度场数据')
       }
       const segments = Math.round(field.segments)
-      if (!Number.isFinite(segments) || segments < 8 || segments > 256) {
+      if (!Number.isFinite(segments) || segments < 8 || segments > 1024) {
         throw new CesiumDevKitError('INVALID_ARGUMENT', `格网分段非法：${field.segments}`)
       }
       const expected = (segments + 1) * (segments + 1)

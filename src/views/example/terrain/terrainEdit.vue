@@ -48,7 +48,7 @@
 
       <div class="slider">
         <label>笔刷半径 <b>{{ brush.radius }} m</b></label>
-        <input type="range" min="20" max="400" step="10" v-model.number="brush.radius" @input="syncBrush" />
+        <input type="range" min="2" max="400" step="2" v-model.number="brush.radius" @input="syncBrush" />
       </div>
 
       <div class="slider">
@@ -129,12 +129,7 @@
         <button class="btn ghost" :disabled="!ready" @click="fillDemoPlan">填示例</button>
         <button class="btn" :disabled="!ready" @click="runPlanText">执行计划</button>
       </div>
-      <textarea
-        class="plan-text"
-        v-model="planText"
-        spellcheck="false"
-        placeholder='粘贴 AI 产出的计划 JSON：{ "kind": "cesium-dev-kit/terrain-plan", "steps": [{ "op": "apply", "mode": "sink", "depth": 40 }] }'
-      ></textarea>
+      <textarea class="plan-text" v-model="planText" spellcheck="false" placeholder='粘贴 AI 产出的计划 JSON：{ "kind": "cesium-dev-kit/terrain-plan", "steps": [{ "op": "apply", "mode": "sink", "depth": 40 }] }'></textarea>
       <span class="hint">走 runPlan()：步骤单只描述做什么，形变仍由库里的 deformTerrain 算</span>
 
       <input ref="floorMaterialInput" class="file" type="file" accept="image/*" @change="onMaterialFile('floor', $event)" />
@@ -169,7 +164,7 @@ import {
 import { defaultStatic } from '../defaultStaticConf'
 
 /** 默认观察位置：泰山一带，地形起伏明显，适合演示开挖 */
-const DEFAULT_CENTER = [117.1, 36.25]
+const DEFAULT_CENTER = [101.011947, 28.394003]
 
 export default {
   data () {
@@ -183,7 +178,7 @@ export default {
       cutSurface: true,
       targetHeight: null,
       activeTemplate: null,
-      brush: { mode: 'lower', radius: 110, maxDelta: 3 },
+      brush: { mode: 'lower', radius: 12, maxDelta: 3 },
       stats: null,
       /* 材质替换：贴图直接从本地选，不内置素材，避免仓库里塞几 MB 的图 */
       materialTileSize: 30,
@@ -292,9 +287,35 @@ export default {
       await this.addTerrain()
       this.ready = true
       await this.buildArea({ lng: DEFAULT_CENTER[0], lat: DEFAULT_CENTER[1] })
-      this.focusArea()
+      // this.focusArea()
+      this.firstFlyTo()
       // 涂抹过程中统计不需要每帧刷新，按固定间隔采样即可
       this.statsTimer = setInterval(() => this.updateStats(), 700)
+    },
+    //Test： 左键点击后位置
+    getClickPosition () {
+      var $this = this;
+      this.kit.base.bindHandelEvent({
+        leftClick: function click (event, _handlers) {
+          const pos = $this.kit.base.getHandlerClickPosition(event);
+          console.log(pos);
+        }
+      })
+    },
+    firstFlyTo () {
+      this.viewer.camera.flyTo({
+        destination: {
+          "x": -1073049.3050810986,
+          "y": 5515240.877766245,
+          "z": 3016510.1796911824
+        },
+
+        orientation: {
+          "heading": 0.3140581158007514,
+          "pitch": -0.8034614522646346,
+          "roll": 6.283184693963751
+        }
+      })
     },
     /** 把镜头对准编辑区：用包围球 + 俯角偏移，避免只朝某个方向看而没框住区域 */
     focusArea () {
@@ -341,9 +362,12 @@ export default {
       this.tip = '正在采样地形高度并取地表贴图…'
       try {
         await this.terrainEdit.setArea(center, {
-          size: 2400,
-          segments: 160,
-          feather: 90,
+          // 块大小 / 分段决定格距：900m ÷ 600 段 ≈ 1.68m 一格（含 6% 外边距后）。
+          // 之前 2400m ÷ 160 段 = 16.8m 一格，一个顶点就管 16.8m，
+          // 12m 的笔刷连一个格子都盖不满，落笔却必须整格抬/降 → 一按就是 84m 的方块。
+          size: 900,
+          segments: 600,
+          feather: 40,
           texture: this.useTexture,
           cutSurface: this.cutSurface
         })
@@ -1125,7 +1149,11 @@ export default {
   display: flex;
   align-items: center;
   padding: 0 10px;
-  background: linear-gradient(180deg, rgba(32, 122, 158, 0.9), rgba(20, 78, 104, 0.9));
+  background: linear-gradient(
+    180deg,
+    rgba(32, 122, 158, 0.9),
+    rgba(20, 78, 104, 0.9)
+  );
   color: #eafaff;
   font-size: 12px;
   white-space: nowrap;

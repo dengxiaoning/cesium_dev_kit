@@ -36,6 +36,8 @@ export interface TerrainTextureResult {
   level: number
   /** 成功绘制的瓦片数 */
   tiles: number
+  /** 重试后仍失败的瓦片数（>0 说明这块贴图有缺口，会露出画布底色） */
+  missing: number
   /** 经纬度 -> 纹理 UV（v 已按 three 的 flipY 约定处理） */
   uv: (lng: number, lat: number) => [number, number]
 }
@@ -139,7 +141,9 @@ export async function buildImageryTexture(
   if (!(dLng > 0) || !(dLat > 0)) return null
 
   const maxSize = clamp(Math.round(options.maxSize ?? 2048), 256, 4096)
-  const maxTiles = clamp(Math.round(options.maxTiles ?? 64), 1, 256)
+  // 上限放到 1024：2400m 的范围要 level 17（22×22=484 张瓦片）才够 1m/像素，
+  // 之前的 256 会把层级压到 16，洞内贴图放大 2 倍多，凑近必糊。
+  const maxTiles = clamp(Math.round(options.maxTiles ?? 64), 1, 1024)
   const targetMpp = Math.max(0.05, options.metersPerPixel ?? 1.2)
   const centerLat = (bounds.minLat + bounds.maxLat) / 2
   const widthMeters = dLng * 111319.49 * Math.cos((centerLat * Math.PI) / 180)
@@ -192,7 +196,8 @@ export async function buildImageryTexture(
   ctx.fillRect(0, 0, canvas.width, canvas.height)
 
   const toDeg = (rad: number) => (rad * 180) / Math.PI
-  const jobs: Promise<void>[] = []
+  /** 待取瓦片 */
+  const tasks: Array<{ x: number; y: number; px: number; py: number; pw: number; ph: number }> = []
   let tiles = 0
   for (let y = range.y0; y <= range.y1; y++) {
     for (let x = range.x0; x <= range.x1; x++) {
@@ -209,26 +214,47 @@ export async function buildImageryTexture(
       const ph = ((north - south) / dLat) * canvas.height
       // 完全落在画布外的瓦片直接跳过
       if (px + pw < 0 || px > canvas.width || py + ph < 0 || py > canvas.height) continue
-      jobs.push(
-        Promise.resolve()
-          .then(() => provider.requestImage(x, y, level))
-          .then((image: any) => {
-            if (!image) return
-            const iw = image.width || image.naturalWidth || 0
-            const ih = image.height || image.naturalHeight || 0
-            if (!iw || !ih) return
-            try {
-              ctx.drawImage(image, 0, 0, iw, ih, px, py, pw, ph)
-              tiles++
-            } catch (e) {
-              /* 单张瓦片失败就算了，别影响整体 */
-            }
-          })
-          .catch(() => undefined)
-      )
+      tasks.push({ x, y, px, py, pw, ph })
     }
   }
-  await Promise.all(jobs)
+
+  // 并发必须限流：一次把几百张瓦片同时甩给天地图，服务端直接回 429，
+  // 失败的瓦片会留下画布底色（灰绿），拼出来就是一块发白发糊的补丁 ——
+  // 这正是「编辑区贴图和周围对不上」最直观的来源。
+  // 这里改成小并发 + 失败重试，宁可慢几百毫秒也要把瓦片拿全。
+  const concurrency = 10
+  let cursor = 0
+  let failed = 0
+  const drawTile = async (task: (typeof tasks)[number]) => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const image: any = await Promise.resolve().then(() =>
+          provider.requestImage(task.x, task.y, level)
+        )
+        const iw = image && (image.width || image.naturalWidth)
+        const ih = image && (image.height || image.naturalHeight)
+        if (iw && ih) {
+          ctx.drawImage(image, 0, 0, iw, ih, task.px, task.py, task.pw, task.ph)
+          tiles++
+          return
+        }
+      } catch (e) {
+        /* 单张失败重试 */
+      }
+      // 退避：429 / 网络抖动都能靠这一下缓过来
+      await new Promise((r) => setTimeout(r, 120 * (attempt + 1)))
+    }
+    failed++
+  }
+  const worker = async () => {
+    while (cursor < tasks.length) {
+      const task = tasks[cursor++]
+      await drawTile(task)
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker())
+  )
   if (!tiles) return null
 
   // 跨域瓦片会「污染」画布：之后 THREE.CanvasTexture 上传时 texImage2D 会抛 SecurityError，
@@ -245,7 +271,7 @@ export async function buildImageryTexture(
     (lat - bounds.minLat) / dLat
   ]
 
-  return { canvas, width: canvas.width, height: canvas.height, level, tiles, uv }
+  return { canvas, width: canvas.width, height: canvas.height, level, tiles, missing: failed, uv }
 }
 
 /**

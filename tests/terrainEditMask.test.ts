@@ -1,0 +1,197 @@
+import { describe, it, expect } from 'vitest'
+import { buildEditMask, traceMaskRings } from '../src/utils/cesiumPluginsExtends/libs/terrain/terrainEditMask'
+
+/** 建一个全平的格网，返回 current/base 两份高度 */
+function flatGrid(segments: number, height = 100) {
+  const stride = segments + 1
+  const count = stride * stride
+  const current = new Float32Array(count).fill(height)
+  const base = new Float32Array(count).fill(height)
+  return { segments, stride, current, base }
+}
+
+/** 把 [r0, r1) × [c0, c1) 的格整体下沉 depth 米（四个角都改） */
+function sinkCellBlock(
+  grid: { segments: number; stride: number; current: Float32Array },
+  r0: number,
+  r1: number,
+  c0: number,
+  c1: number,
+  depth: number
+) {
+  for (let r = r0; r <= r1; r++) {
+    for (let c = c0; c <= c1; c++) {
+      grid.current[r * grid.stride + c] -= depth
+    }
+  }
+}
+
+const countOnes = (arr: Uint8Array) => arr.reduce((sum, v) => sum + (v ? 1 : 0), 0)
+
+describe('buildEditMask', () => {
+  it('没有任何高差时不激活', () => {
+    const grid = flatGrid(32)
+    const mask = buildEditMask(grid)
+    expect(mask.active).toBe(false)
+    expect(mask.range).toBeNull()
+    expect(mask.rings.length).toBe(0)
+    expect(countOnes(mask.cells)).toBe(0)
+  })
+
+  it('微小抖动不算编辑（低于 eps）', () => {
+    const grid = flatGrid(32)
+    grid.current[10 * grid.stride + 10] -= 0.01
+    const mask = buildEditMask({ ...grid, eps: 0.05 })
+    expect(mask.active).toBe(false)
+  })
+
+  it('掩膜只覆盖笔迹附近，而不是整块包围盒', () => {
+    // 64×64 的格网里沿对角线刷一条窄带
+    const grid = flatGrid(64)
+    for (let k = 8; k < 56; k++) {
+      sinkCellBlock(grid, k, k + 1, k, k + 1, 20)
+    }
+    const mask = buildEditMask({ ...grid, padCells: 2, fadeCells: 2 })
+    expect(mask.active).toBe(true)
+    const covered = countOnes(mask.cells)
+    const bboxArea =
+      (mask.range!.maxR - mask.range!.minR + 1) * (mask.range!.maxC - mask.range!.minC + 1)
+    // 包围盒是 50×50 量级，笔迹只占一条带：覆盖面积应远小于包围盒
+    expect(covered / bboxArea).toBeLessThan(0.4)
+    // 笔迹本身 48 格 × 2 格；切比雪夫外扩 pad + fade 后仍应是一条窄带，而不是整块矩形
+    expect(covered).toBeLessThan(48 * 24)
+  })
+
+  it('alpha 平台为 1，向外单调渐隐到 0', () => {
+    const grid = flatGrid(32)
+    sinkCellBlock(grid, 15, 16, 15, 16, 30)
+    const mask = buildEditMask({ ...grid, padCells: 2, fadeCells: 2 })
+    const i = 16 * grid.stride + 16
+    expect(mask.alpha[i]).toBe(1)
+    // 隔一格仍是平台
+    expect(mask.alpha[12 * grid.stride + 16]).toBe(1)
+    // 再往外进入渐隐
+    const a = mask.alpha[11 * grid.stride + 16]
+    expect(a).toBeGreaterThan(0)
+    expect(a).toBeLessThan(1)
+    // 渐隐带之外完全透明
+    expect(mask.alpha[8 * grid.stride + 16]).toBe(0)
+  })
+
+  it('洞口比 alpha 平台小，保证洞边压在实心区域里', () => {
+    const grid = flatGrid(32)
+    sinkCellBlock(grid, 12, 18, 12, 18, 40)
+    const mask = buildEditMask({ ...grid, padCells: 3, fadeCells: 2, clipInsetCells: 1 })
+    const hollow = countOnes(mask.clipCells)
+    const visible = countOnes(mask.cells)
+    expect(hollow).toBeGreaterThan(0)
+    expect(hollow).toBeLessThan(visible)
+    // 每个洞格的四个角都必须 alpha=1
+    for (let r = 0; r < grid.segments; r++) {
+      for (let c = 0; c < grid.segments; c++) {
+        if (!mask.clipCells[r * grid.segments + c]) continue
+        const i = r * grid.stride + c
+        expect(mask.alpha[i]).toBe(1)
+        expect(mask.alpha[i + 1]).toBe(1)
+        expect(mask.alpha[i + grid.stride]).toBe(1)
+        expect(mask.alpha[i + grid.stride + 1]).toBe(1)
+      }
+    }
+  })
+
+  it('互不相连的两笔给出两个洞口环', () => {
+    const grid = flatGrid(48)
+    sinkCellBlock(grid, 6, 10, 6, 10, 25)
+    sinkCellBlock(grid, 30, 34, 30, 34, 25)
+    const mask = buildEditMask({ ...grid, padCells: 2, fadeCells: 2, clipInsetCells: 1 })
+    expect(mask.rings.length).toBe(2)
+    // 环必须闭合且每个点都在格网坐标范围内
+    for (const ring of mask.rings) {
+      expect(ring.length).toBeGreaterThanOrEqual(4)
+      for (const [c, r] of ring) {
+        expect(c).toBeGreaterThanOrEqual(0)
+        expect(c).toBeLessThanOrEqual(grid.segments)
+        expect(r).toBeGreaterThanOrEqual(0)
+        expect(r).toBeLessThanOrEqual(grid.segments)
+      }
+    }
+  })
+
+  it('洞口环组成的多边形面积与洞格数量一致', () => {
+    const grid = flatGrid(40)
+    sinkCellBlock(grid, 10, 20, 14, 16, 30)
+    const mask = buildEditMask({ ...grid, padCells: 3, fadeCells: 2, clipInsetCells: 1 })
+    const hollow = countOnes(mask.clipCells)
+    let area = 0
+    for (const ring of mask.rings) {
+      let sum = 0
+      for (let i = 0; i < ring.length; i++) {
+        const a = ring[i]
+        const b = ring[(i + 1) % ring.length]
+        sum += a[0] * b[1] - b[0] * a[1]
+      }
+      area += Math.abs(sum) / 2
+    }
+    expect(Math.abs(area - hollow)).toBeLessThan(1e-6 + hollow * 0.01)
+  })
+
+  it('贴边的笔迹也能生成闭合洞环（不会漏在格网外）', () => {
+    const grid = flatGrid(24)
+    sinkCellBlock(grid, 0, 3, 0, 3, 15)
+    const mask = buildEditMask({ ...grid, padCells: 2, fadeCells: 2 })
+    expect(mask.rings.length).toBe(1)
+    for (const [c, r] of mask.rings[0]) {
+      expect(c).toBeGreaterThanOrEqual(0)
+      expect(r).toBeGreaterThanOrEqual(0)
+    }
+  })
+
+  it('块边界羽化带内不显示、也不挖洞（marginCells）', () => {
+    const grid = flatGrid(32)
+    // 贴着左上角刷，落进 margin 带 -> 一个洞都不挖
+    sinkCellBlock(grid, 0, 2, 0, 2, 20)
+    const edge = buildEditMask({ ...grid, marginCells: 8 })
+    expect(edge.rings.length).toBe(0)
+    expect(countOnes(edge.clipCells)).toBe(0)
+    // 可见面也不会越进 margin 带
+    for (let r = 0; r < grid.segments; r++) {
+      for (let c = 0; c < grid.segments; c++) {
+        if (!edge.cells[r * grid.segments + c]) continue
+        expect(r).toBeGreaterThanOrEqual(7)
+        expect(c).toBeGreaterThanOrEqual(7)
+      }
+    }
+
+    // 同样的笔迹放到中间 -> 正常显示、正常挖洞
+    const inner = flatGrid(32)
+    sinkCellBlock(inner, 12, 14, 12, 14, 20)
+    const mask = buildEditMask({ ...inner, marginCells: 8 })
+    expect(mask.active).toBe(true)
+    expect(mask.rings.length).toBe(1)
+  })
+})
+
+describe('traceMaskRings', () => {
+  it('单个格给出一圈 4 个拐点', () => {
+    const mask = new Uint8Array(3 * 3)
+    mask[1 * 3 + 1] = 1
+    const rings = traceMaskRings(mask, 3)
+    expect(rings.length).toBe(1)
+    expect(rings[0].length).toBe(4)
+  })
+
+  it('全满的格网给出外边界一圈', () => {
+    const seg = 4
+    const mask = new Uint8Array(seg * seg).fill(1)
+    const rings = traceMaskRings(mask, seg)
+    expect(rings.length).toBe(1)
+    // 外圈四个角
+    expect(rings[0].length).toBe(4)
+    const xs = rings[0].map((p) => p[0])
+    const ys = rings[0].map((p) => p[1])
+    expect(Math.min(...xs)).toBe(0)
+    expect(Math.max(...xs)).toBe(seg)
+    expect(Math.min(...ys)).toBe(0)
+    expect(Math.max(...ys)).toBe(seg)
+  })
+})

@@ -300,7 +300,10 @@ export function buildTerrainGrid(polygon: TerrainLngLat[], options: TerrainGridO
   if (!polygon || polygon.length < 3) {
     throw new Error('buildTerrainGrid: 至少需要 3 个顶点')
   }
-  const segments = Math.round(clamp(options.segments ?? 64, 8, 256))
+  // 分段上限决定「笔刷精度」：格距 = 边长 / 分段，一个顶点最少管一格。
+  // 上限卡在 256 时，2400m 的块一格 16.8m，12m 的笔刷落笔就得整格抬降，
+  // 一按就是 84m 的方块。放到 1024 才能把格距压到 1m 级。
+  const segments = Math.round(clamp(options.segments ?? 64, 8, 1024))
   const padRatio = clamp(options.padRatio ?? 0.06, 0, 0.5)
   const stride = segments + 1
   const bounds = polygonBounds(polygon)
