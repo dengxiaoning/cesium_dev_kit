@@ -97,6 +97,34 @@ const TILE_SIZE = 256
 /** 赤道处 0 级 WebMercator 的米/像素，用来估算合适的层级 */
 const BASE_RESOLUTION = 156543.03392804097
 
+/**
+ * 判断一张瓦片是不是「空图」。
+ *
+ * Ion / 部分 WMTS 在超出自身可用层级时会**正常返回一张全黑瓦片**（HTTP 200），
+ * 调用方按「成功」计数，于是画布上就多了一块纯黑。这里缩到 4×4 看整体亮度。
+ */
+function isBlankTile(image: any): boolean {
+  if (!image) return true
+  try {
+    const w = image.width || image.naturalWidth
+    const h = image.height || image.naturalHeight
+    if (!w || !h) return true
+    const cv = document.createElement('canvas')
+    cv.width = 4
+    cv.height = 4
+    const c = cv.getContext('2d')
+    if (!c) return false
+    c.drawImage(image, 0, 0, w, h, 0, 0, 4, 4)
+    const d = c.getImageData(0, 0, 4, 4).data
+    let sum = 0
+    for (let i = 0; i < d.length; i += 4) sum += d[i] + d[i + 1] + d[i + 2]
+    // 16 个像素的 RGB 之和 < 24 即视为全黑（真实地表不可能全黑）
+    return sum < 24
+  } catch (e) {
+    return false
+  }
+}
+
 function clamp(value: number, min: number, max: number) {
   return value < min ? min : value > max ? max : value
 }
@@ -120,21 +148,40 @@ export async function buildImageryTexture(
   options: TerrainTextureOptions = {}
 ): Promise<TerrainTextureResult | null> {
   if (typeof document === 'undefined') return null
-  const provider = layer && (layer.imageryProvider || layer.provider)
-  if (!provider || typeof provider.requestImage !== 'function' || !provider.tilingScheme) {
-    return null
-  }
-  const scheme = provider.tilingScheme
-  if (typeof scheme.positionToTileXY !== 'function' || typeof scheme.tileXYToRectangle !== 'function') {
-    return null
-  }
-  if (provider.readyPromise && provider.ready === false) {
-    try {
-      await provider.readyPromise
-    } catch (e) {
-      return null
+  // 支持传数组：按「自下而上」的顺序把每个可见影像图层都叠一遍，拼出**屏幕上看到的那张图**。
+  // 只取第一个能取到瓦片的图层是错的：全局底图（Ion）在下面，业务底图（天地图）压在上面，
+  // 取到最底层就会出现「刷的是路面、贴上来的却是草地」——两张图的成像本来就不一样。
+  const list = (Array.isArray(layer) ? layer : [layer])
+    .filter(Boolean)
+    .map((l: any) => ({
+      provider: l.imageryProvider || l.provider || l,
+      alpha: typeof l.alpha === 'number' ? l.alpha : 1
+    }))
+    .filter((entry: any) => {
+      const p = entry.provider
+      return (
+        p &&
+        typeof p.requestImage === 'function' &&
+        p.tilingScheme &&
+        typeof p.tilingScheme.positionToTileXY === 'function' &&
+        typeof p.tilingScheme.tileXYToRectangle === 'function' &&
+        entry.alpha > 0
+      )
+    })
+  if (!list.length) return null
+  for (const entry of list) {
+    const p = entry.provider
+    if (p.readyPromise && p.ready === false) {
+      // 必须带超时：影像服务被限流时 readyPromise 可能永远不落定（天地图 429 就是），
+      // 直接 await 会把整张贴图卡死，编辑区就一直没有纹理。
+      await Promise.race([
+        Promise.resolve(p.readyPromise).catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 1500))
+      ])
     }
   }
+  // 最上层决定「用户看到的是什么」，因而也决定分辨率上限
+  const top = list[list.length - 1].provider
 
   const dLng = bounds.maxLng - bounds.minLng
   const dLat = bounds.maxLat - bounds.minLat
@@ -156,15 +203,27 @@ export async function buildImageryTexture(
       0
     )
 
-  // 由「期望地面分辨率」反推层级，再按瓦片数上限收敛
-  const wanted = Math.log2(
-    (BASE_RESOLUTION * Math.cos((centerLat * Math.PI) / 180)) / targetMpp
-  )
-  const maxLevel = provider.maximumLevel != null ? provider.maximumLevel : 19
-  const minLevel = provider.minimumLevel != null ? provider.minimumLevel : 0
-  let level = clamp(Math.floor(wanted), minLevel, Math.min(maxLevel, 19))
-
-  const rangeAt = (lv: number) => {
+  // 层级必须**逐图层**算：不同 provider 的瓦片矩阵起点不同，
+  // 天地图（WMTS，0 级 2×2 张）的 17 级就是 Ion（0 级 1×1 张）的 18 级，
+  // 共用一个 level 号会让其中一层整层取空 —— 表现为「只剩底图颜色、没有影像」。
+  const EARTH_R = 6378137
+  const pickLevel = (p: any) => {
+    const scheme = p.tilingScheme
+    const tileW = p.tileWidth || 256
+    const maxLv = Math.min(p.maximumLevel != null ? p.maximumLevel : 19, 19)
+    const minLv = p.minimumLevel != null ? p.minimumLevel : 0
+    let best = minLv
+    for (let lv = minLv; lv <= maxLv; lv++) {
+      const rect = scheme.tileXYToRectangle(0, 0, lv)
+      if (!rect) break
+      const res = (rect.width * EARTH_R * Math.cos((centerLat * Math.PI) / 180)) / tileW
+      if (res >= targetMpp) best = lv
+      else break
+    }
+    return best
+  }
+  const rangeOf = (p: any, lv: number) => {
+    const scheme = p.tilingScheme
     const sw = scheme.positionToTileXY(toCarte(bounds.minLng, bounds.minLat), lv)
     const ne = scheme.positionToTileXY(toCarte(bounds.maxLng, bounds.maxLat), lv)
     if (!sw || !ne) return null
@@ -175,13 +234,6 @@ export async function buildImageryTexture(
       y1: Math.max(sw.y, ne.y)
     }
   }
-
-  let range = rangeAt(level)
-  while (range && (range.x1 - range.x0 + 1) * (range.y1 - range.y0 + 1) > maxTiles && level > minLevel) {
-    level--
-    range = rangeAt(level)
-  }
-  if (!range) return null
 
   // 画布按经纬度线性铺开，长边对齐到 maxSize（保持像元近似正方）
   const aspect = heightMeters / Math.max(1, widthMeters)
@@ -196,65 +248,122 @@ export async function buildImageryTexture(
   ctx.fillRect(0, 0, canvas.width, canvas.height)
 
   const toDeg = (rad: number) => (rad * 180) / Math.PI
-  /** 待取瓦片 */
-  const tasks: Array<{ x: number; y: number; px: number; py: number; pw: number; ph: number }> = []
-  let tiles = 0
-  for (let y = range.y0; y <= range.y1; y++) {
-    for (let x = range.x0; x <= range.x1; x++) {
-      const rect = scheme.tileXYToRectangle(x, y, level)
-      if (!rect) continue
-      // 瓦片经纬度范围 -> 画布像素范围
-      const west = toDeg(rect.west)
-      const east = toDeg(rect.east)
-      const south = toDeg(rect.south)
-      const north = toDeg(rect.north)
-      const px = ((west - bounds.minLng) / dLng) * canvas.width
-      const py = ((bounds.maxLat - north) / dLat) * canvas.height
-      const pw = ((east - west) / dLng) * canvas.width
-      const ph = ((north - south) / dLat) * canvas.height
-      // 完全落在画布外的瓦片直接跳过
-      if (px + pw < 0 || px > canvas.width || py + ph < 0 || py > canvas.height) continue
-      tasks.push({ x, y, px, py, pw, ph })
-    }
-  }
-
   // 并发必须限流：一次把几百张瓦片同时甩给天地图，服务端直接回 429，
   // 失败的瓦片会留下画布底色（灰绿），拼出来就是一块发白发糊的补丁 ——
   // 这正是「编辑区贴图和周围对不上」最直观的来源。
   // 这里改成小并发 + 失败重试，宁可慢几百毫秒也要把瓦片拿全。
-  const concurrency = 10
-  let cursor = 0
-  let failed = 0
-  const drawTile = async (task: (typeof tasks)[number]) => {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const image: any = await Promise.resolve().then(() =>
-          provider.requestImage(task.x, task.y, level)
-        )
-        const iw = image && (image.width || image.naturalWidth)
-        const ih = image && (image.height || image.naturalHeight)
-        if (iw && ih) {
-          ctx.drawImage(image, 0, 0, iw, ih, task.px, task.py, task.pw, task.ph)
-          tiles++
-          return
-        }
-      } catch (e) {
-        /* 单张失败重试 */
+  // 小并发 + 长退避：天地图对单 IP 的并发很敏感，10 并发会被整批 429，
+  // 失败的瓦片留底色，拼出来就是一块发灰的补丁。
+  const concurrency = 4
+
+  /** 把某一层的瓦片叠到画布上；返回成功 / 失败张数与实际层级 */
+  const drawLayer = async (provider: any, alpha: number) => {
+    const scheme = provider.tilingScheme
+    let level = pickLevel(provider)
+    let range = rangeOf(provider, level)
+    const minLv = provider.minimumLevel != null ? provider.minimumLevel : 0
+    // 层级探针：pickLevel 只看「分辨率够不够」，不知道这个图层到那一级还有没有图。
+    // 天地图 18 级之后、Ion 在这片区域 19 级之后都只回一张全黑瓦片，
+    // 不先探一下就整层铺黑 —— 表现为「编辑区一块黑斑」或「贴图发闷」。
+    for (let probe = 0; probe < 3 && range; probe++) {
+      const cx = Math.floor((range.x0 + range.x1) / 2)
+      const cy = Math.floor((range.y0 + range.y1) / 2)
+      const img = await Promise.race([
+        Promise.resolve()
+          .then(() => provider.requestImage(cx, cy, level))
+          .catch(() => null),
+        new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 2500))
+      ])
+      // 超时说明服务端在排队（限流），别再无谓降级，直接按当前层级走，
+      // 失败会由下面的「整层放弃」兜住
+      if (img === 'TIMEOUT') break
+      if (img && !isBlankTile(img as any)) break
+      if (level <= minLv) break
+      level--
+      range = rangeOf(provider, level)
+    }
+    // 张数超预算就往下退一级（张数按 4 倍递减）
+    while (range && (range.x1 - range.x0 + 1) * (range.y1 - range.y0 + 1) > maxTiles && level > minLv) {
+      level--
+      range = rangeOf(provider, level)
+    }
+    if (!range) return { ok: 0, bad: 0, level }
+    const tasks: Array<{ x: number; y: number; px: number; py: number; pw: number; ph: number }> = []
+    for (let y = range.y0; y <= range.y1; y++) {
+      for (let x = range.x0; x <= range.x1; x++) {
+        const rect = scheme.tileXYToRectangle(x, y, level)
+        if (!rect) continue
+        // 瓦片经纬度范围 -> 画布像素范围
+        const west = toDeg(rect.west)
+        const east = toDeg(rect.east)
+        const south = toDeg(rect.south)
+        const north = toDeg(rect.north)
+        const px = ((west - bounds.minLng) / dLng) * canvas.width
+        const py = ((bounds.maxLat - north) / dLat) * canvas.height
+        const pw = ((east - west) / dLng) * canvas.width
+        const ph = ((north - south) / dLat) * canvas.height
+        // 完全落在画布外的瓦片直接跳过
+        if (px + pw < 0 || px > canvas.width || py + ph < 0 || py > canvas.height) continue
+        tasks.push({ x, y, px, py, pw, ph })
       }
-      // 退避：429 / 网络抖动都能靠这一下缓过来
-      await new Promise((r) => setTimeout(r, 120 * (attempt + 1)))
     }
-    failed++
-  }
-  const worker = async () => {
-    while (cursor < tasks.length) {
-      const task = tasks[cursor++]
-      await drawTile(task)
+    let ok = 0
+    let bad = 0
+    let cursor = 0
+    // 整层放弃标志：某图层一张都取不到（被 429 / 418 封了）时，
+    // 剩下的几十张不必再挨个重试 —— 之前天地图被封时，这一层白白拖了十几秒。
+    let dead = false
+    const drawTile = async (task: (typeof tasks)[number]) => {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          const image: any = await Promise.resolve().then(() =>
+            provider.requestImage(task.x, task.y, level)
+          )
+          const iw = image && (image.width || image.naturalWidth)
+          const ih = image && (image.height || image.naturalHeight)
+          if (iw && ih && !isBlankTile(image)) {
+            ctx.save()
+            ctx.globalAlpha = alpha
+            ctx.drawImage(image, 0, 0, iw, ih, task.px, task.py, task.pw, task.ph)
+            ctx.restore()
+            ok++
+            return
+          }
+        } catch (e) {
+          /* 单张失败重试 */
+        }
+        // 整层已经确定取不到：不再重试，直接记失败
+        if (ok === 0 && bad >= 1) break
+        // 退避：429 / 网络抖动都能靠这一下缓过来
+        await new Promise((r) => setTimeout(r, 200 * (attempt + 1)))
+      }
+      bad++
+      if (ok === 0 && bad >= 3) dead = true
     }
+    const worker = async () => {
+      while (cursor < tasks.length && !dead) {
+        const task = tasks[cursor++]
+        await drawTile(task)
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker())
+    )
+    return { ok, bad, level }
   }
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker())
-  )
+
+  let tiles = 0
+  let failed = 0
+  let level = 0
+  // 自下而上叠：跟 Cesium 的合成顺序一致，最上层最后画，透明度也照搬
+  for (const entry of list) {
+    const res = await drawLayer(entry.provider, Math.min(1, Math.max(0, entry.alpha)))
+    tiles += res.ok
+    failed += res.bad
+    // 只记「真取到瓦片」的那一层：被限流整层失败的上层（天地图）会把
+    // level 写成它自己的探测结果，排查时看着像取错了层级。
+    if (res.ok > 0) level = res.level
+  }
   if (!tiles) return null
 
   // 跨域瓦片会「污染」画布：之后 THREE.CanvasTexture 上传时 texImage2D 会抛 SecurityError，

@@ -25,7 +25,7 @@ import {
   terrainStats,
   terrainVertexColor
 } from './terrain/terrainGrid'
-import { buildImageryTextureFromLayers, slopeDrapeOffset } from './terrain/terrainTexture'
+import { buildImageryTexture, slopeDrapeOffset } from './terrain/terrainTexture'
 import { buildEditMask } from './terrain/terrainEditMask'
 import { packHeights, unpackHeights } from './terrain/terrainData'
 import type { TerrainHeightsPayload } from './terrain/terrainData'
@@ -122,6 +122,11 @@ const SUN_DIR = { x: 0.35, y: 1, z: 0.3 }
  *
  * 用局部三维坐标算噪声（不做投影），所以密度处处一致、不会被拉伸；
  * 再叠一层沿高度方向的层理，看着像被机械挖开的岩土断面。
+ *
+ * **色板按「土石断面的反射率」取值（线性 0.15~0.42，换算到 sRGB 约 110~180）**。
+ * 早先用的是 0.062~0.225（sRGB 只有 70~130），这一段在片元里还要再乘顶点色上的
+ * 坡度明暗（0.3~0.5），两边都是乘法 → 坑壁落到 20/255 以下，屏幕上就是一块**黑斑**，
+ * 远看整片坑像被抠掉的黑块。岩土可以暗，但不该比影像暗两个挡。
  */
 const EARTH_COMMON_GLSL = `
 varying float vCut;
@@ -174,11 +179,11 @@ const EARTH_APPLY_GLSL = `
     float band = fract((p.y + warp * 30.0) * 0.075);
     float strata = smoothstep(0.08, 0.42, band) * (1.0 - smoothstep(0.56, 0.92, band));
 
-    vec3 rock = mix(vec3(0.062, 0.046, 0.034), vec3(0.145, 0.112, 0.082), coarse);
+    vec3 rock = mix(vec3(0.150, 0.115, 0.082), vec3(0.285, 0.225, 0.165), coarse);
     // 大尺度色区：偏黄褐 / 偏青灰，避免整面墙一个色
-    rock = mix(rock, vec3(0.175, 0.132, 0.086), macro * 0.72);
-    rock = mix(rock, vec3(0.088, 0.086, 0.082), (1.0 - macro) * 0.42);
-    rock = mix(rock, vec3(0.225, 0.186, 0.146), strata * 0.3);
+    rock = mix(rock, vec3(0.330, 0.250, 0.160), macro * 0.72);
+    rock = mix(rock, vec3(0.190, 0.185, 0.175), (1.0 - macro) * 0.42);
+    rock = mix(rock, vec3(0.420, 0.350, 0.270), strata * 0.3);
     rock *= 0.90 + 0.20 * medium;
     rock *= 1.0 + (fine - 0.5) * 0.5 * fineFade;
     // 借一点当地地表色相：挖在城市里偏暖、挖在草坡上偏绿，
@@ -1358,14 +1363,37 @@ export function createTerrainEditModule() {
   /**
    * 掩膜在笔迹外保持不透明的格数。
    *
-   * 不能取 0：地形洞是沿「改过的格子」内缩一格挖的，若掩膜正好停在洞边上，
-   * 洞沿那一圈网格 alpha 已经降到 0，透视过去就是一道黑缝（看起来像被撕开）。
-   * 留 1 格实心平台就能把洞沿完全压住；格距 1.7m 时这一格代价可以忽略。
+   * 这个值有两股相反的拉力：
+   *
+   * - **要小**：平台 + 渐隐就是用户看得见的「贴图被改动」范围。5+2 格意味着笔迹
+   *   外还要多铺 11.8m 的块面（实测 12m 笔刷 → 可见范围 48.7m，是笔刷直径的两倍），
+   *   这正是「涂抹波及范围太大」的来源；
+   * - **要大**：地形洞（`globe.clippingPolygons`）的洞边落点有量级误差，掩膜贴图又是
+   *   线性过滤；平台太窄时洞边会被推进渐隐带，那里块面 alpha<1、底下地形又被挖掉，
+   *   低视角就是一条贴着坑沿的黑边。
+   *
+   * 1 格 ≈ 1.7m：实心块面只比笔迹多出 1 格，洞边（`dist ≤ 0`）离渐隐带还有 1 格兜着。
+   * 洞本身由 `EDIT_MASK_CLIP_INSET` 锁死在笔迹上（`dist ≤ pad - inset`），
+   * 缩平台不会让洞跟着外扩。
    */
   const EDIT_MASK_PAD_CELLS = 1
-  /** 掩膜从平台向外渐隐的格数（越小，未编辑的真实影像保留得越多） */
-  const EDIT_MASK_FADE_CELLS = 1
-  /** 洞口相对掩膜平台再内缩的格数：保证洞边一定压在 alpha=1 的实心区域里 */
+  /**
+   * 掩膜从平台向外渐隐的格数。
+   *
+   * 这一段是**软过渡**：块面从这里开始把不透明度交给真实地形（`alpha<1` 时
+   * 底下的真实地形没被挖掉，是真正的交叉淡入），所以渐隐看起来是「融进去」的，
+   * 不是一条硬边。取 2 格（3.4m）在 12m 笔刷上已经看不出台阶。
+   * 想让总范围更小，先减 `PAD`（实心区），别减这里 —— 减了这里就只有硬度没有范围收益。
+   */
+  const EDIT_MASK_FADE_CELLS = 2
+  /**
+   * 洞口相对掩膜平台内缩的格数。
+   *
+   * 掩膜生成时洞的判据是 `dist ≤ pad - inset`（见 `terrainEditMask`），
+   * **必须取成与 `EDIT_MASK_PAD_CELLS` 相等**，洞才正好等于笔迹本身。
+   * 取小了洞会跟着平台一起外扩：洞边贴到渐隐带上，地形又被挖掉，
+   * 低视角就是一条黑边 —— 这正是之前 `pad=30 / inset=5` 那版「大洞口」的问题。
+   */
   const EDIT_MASK_CLIP_INSET = 1
   /** 非区域模式下，对齐量向内扩散的圈数 */
   const STITCH_SPREAD_PASSES = 10
@@ -1403,7 +1431,9 @@ export function createTerrainEditModule() {
     this._root = null
     this._waterLevel = null
     this._stepHeight = 0
-    this._showGrid = true
+    // 等高线默认关闭：它是一层压在整块上的线框，默认打开会让「刚建好区域」看起来
+    // 就已经是编辑过的成品，和真实地形对不上。需要时再 `setContourVisible(true)`。
+    this._showGrid = false
     // 笔刷
     this._brush = {
       mode: 'lower',
@@ -1439,17 +1469,22 @@ export function createTerrainEditModule() {
     this._targetAuto = false
     // 贴图与网格缓存
     this._useTexture = true
-    // 程序化岩土材质默认开启：陡壁上的卫星影像无论怎么投影都容易发虚 / 折叠，
-    // 用 3D 噪声岩土把近垂直立面盖住，缓坡仍保留影像
-    this._cutSurface = true
+    // 程序化岩土材质默认关闭：陡壁上的卫星影像无论怎么投影都容易发虚 / 折叠，
+    // 打开后用 3D 噪声岩土盖住近垂直立面（缓坡仍保留影像）。
+    // 但它会明显改变陡壁的观感，属于「风格化」选项，不该默认生效 —— 需要时再
+    // `setCutSurfaceEnabled(true)` / `setArea({ cutSurface: true })`。
+    this._cutSurface = false
     this._texture = null
-    // 地表影像 / 边缘羽化的 three 纹理缓存（见 `_ensureMapTexture`）：
+    // 当前 `_texture` 实际烘到的经纬度范围（见 `_requestTexture`）。
+    // 掩膜长出这个范围时必须补烘，否则盒外的 UV 会被 ClampToEdge 夹到边缘像素，
+    // 贴图直接拉丝（`_ensureTextureCoversEdit`）。
+    this._textureBounds = null
+    this._textureRefitTimer = null
+    this._textureRefitKey = null
+    // 地表影像的 three 纹理缓存（见 `_ensureMapTexture`）：
     // 同一张画布只上传一次，重建地形时复用，避免显存被反复分配耗尽后地表变黑。
     this._mapTexture = null
     this._mapTextureCanvas = null
-    this._alphaMapTexture = null
-    this._alphaMapGrid = null
-    this._alphaMapBand = -1
     this._surface = null
     this._localXZ = null
     this._baseColors = null
@@ -1494,6 +1529,11 @@ export function createTerrainEditModule() {
     // 边缘缝合：每个顶点「额外再往下让多少」，由 _refreshSeam 按当前渲染地形算
     this._stitch = null
     this._stitchDirty = false
+    // 基准高度曾经退回「当前渲染高度」兜底（采样服务不可用时）。等瓦片 / 镜头稳定
+    // 后要重采一次，否则块面会一直比真实地形低几十上百米（初次进入那个黑块）。
+    this._baseCoarse = false
+    this._baseRetry = false
+    this._baseTries = 0
     // 编辑区域掩膜：只有真正被刷动过的格网附近才显示 three 网格，
     // 其余部分保持透明，让 Cesium 的真实地球露出来（见 _refreshEditRegion）。
     this._editAlpha = null
@@ -1769,6 +1809,9 @@ export function createTerrainEditModule() {
       const up = this._up
       const surface = this._surface
       if (!grid || !xz || !up || !surface) return false
+      // 建区域时采样服务还没就绪、基准退回了粗 LOD 渲染高度：趁现在画面稳定重采一次。
+      // 异步跑，不阻塞这一帧的缝合计算。
+      if (this._baseCoarse && !this._baseRetry) void this._retryCoarseBase()
       const stitch = this._ensureStitch(grid)
       let anySample = false
 
@@ -2480,11 +2523,29 @@ export function createTerrainEditModule() {
         grid.current = new Float32Array(grid.base)
         return grid
       }
+      // 每次采样先当「可靠」处理，只有整块失败时才置回 true
+      this._baseCoarse = false
 
-      const provider = this._viewer.terrainProvider
+      const provider: any = this._viewer.terrainProvider
       const isEllipsoid =
         !provider ||
         (Cesium.EllipsoidTerrainProvider && provider instanceof Cesium.EllipsoidTerrainProvider)
+      // provider 的 availability（瓦片覆盖层级表）是**异步**加载的：刚给 viewer 设完
+      // terrainProvider 就立刻建区域，`sampleTerrainMostDetailed` 会抛
+      // “requires a terrain provider that has tile availability”，整块退回「当前渲染高度」。
+      // 那正是「初次进入区域是黑块、重建一次就正常」的来源：初次镜头还在远景，
+      // 渲染高度是粗 LOD 的插值，能比真值差几十上百米，块面整体沉进山里。
+      // 这里先等它就绪再采样（带超时，离线环境不能卡住建区域）。
+      if (provider && !isEllipsoid && provider.ready === false && provider.readyPromise) {
+        try {
+          await Promise.race([
+            Promise.resolve(provider.readyPromise).catch(() => undefined),
+            new Promise((resolve) => setTimeout(resolve, 5000))
+          ])
+        } catch (err) {
+          /* 等不到就照常往下走，后面还有逐级兜底 */
+        }
+      }
       const cartographics: any[] = []
       const indices: number[] = []
       for (let i = 0; i < grid.vertexCount; i++) {
@@ -2494,26 +2555,42 @@ export function createTerrainEditModule() {
         indices.push(i)
       }
 
+      const readHeights = (sampled: any[]) =>
+        sampled.map((c: any) =>
+          c && typeof c.height === 'number' && Number.isFinite(c.height) ? c.height : NaN
+        )
+      const hasHeight = (list: number[] | null) =>
+        !!list && list.some((v) => Number.isFinite(v))
+
       let heights: number[] | null = null
       if (isEllipsoid) {
         // 没有真实地形（椭球）：整块按 0 高程铺平，和地图上的平地一致
         heights = new Array(cartographics.length).fill(0)
       } else {
         try {
-          const sampled = await Cesium.sampleTerrainMostDetailed(provider, cartographics)
-          heights = sampled.map((c: any) =>
-            c && typeof c.height === 'number' && Number.isFinite(c.height) ? c.height : NaN
-          )
+          heights = readHeights(await Cesium.sampleTerrainMostDetailed(provider, cartographics))
         } catch (err) {
-          try {
-            const level = this._terrainSampleLevel(provider)
-            const sampled = await Cesium.sampleTerrain(provider, level, cartographics)
-            heights = sampled.map((c: any) =>
-              c && typeof c.height === 'number' && Number.isFinite(c.height) ? c.height : NaN
-            )
-          } catch (err2) {
-            reportError(err2, { scope: 'TerrainEdit.sampleHeights' })
+          heights = null
+        }
+        // availability 往往只加载到一部分层级：固定拿「最高可用级」采样会整块失败，
+        // 逐级往下降几级再试，比直接退到渲染高度准得多。
+        if (!hasHeight(heights)) {
+          const start = this._terrainSampleLevel(provider)
+          for (let level = start; level >= Math.max(0, start - 3) && !hasHeight(heights); level--) {
+            try {
+              heights = readHeights(await Cesium.sampleTerrain(provider, level, cartographics))
+            } catch (err) {
+              heights = null
+            }
           }
+        }
+        if (!hasHeight(heights)) {
+          // 采样服务确实不可用（离线 / token 失效）：交给下面的渲染高度兜底，
+          // 但要留个标记，等瓦片和镜头稳定后重采一次（见 `_refreshSeam`）。
+          this._baseCoarse = true
+          reportError(new Error('地形采样全部失败，暂用当前渲染高度兜底'), {
+            scope: 'TerrainEdit.sampleHeights'
+          })
         }
       }
 
@@ -2530,18 +2607,117 @@ export function createTerrainEditModule() {
         if (grid.inside[i] && Number.isFinite(grid.base[i])) validCount++
       }
       if (!validCount && !isEllipsoid) {
-        for (let i = 0; i < grid.vertexCount; i++) {
-          if (!grid.inside[i]) continue
-          const { lng, lat } = gridLngLat(grid, i)
-          const live = this._sampleRenderedHeight(lng, lat)
-          if (live !== null) grid.base[i] = live
+        // 逐点取 `globe.getHeight()` 很贵（600 段的格网就是 36 万次，实测七十多秒），
+        // 但这条路径只用来给块一个「大致落在地形上」的基准面，本来就会被重采覆盖
+        // （见 `_retryCoarseBase`），所以隔 4 个顶点取一次再铺满邻域。
+        const step = 4
+        for (let row = 0; row <= grid.segments; row += step) {
+          for (let col = 0; col <= grid.segments; col += step) {
+            const i = row * grid.stride + col
+            if (!grid.inside[i]) continue
+            const { lng, lat } = gridLngLat(grid, i)
+            const live = this._sampleRenderedHeight(lng, lat)
+            if (live === null) continue
+            for (let dr = 0; dr <= step; dr++) {
+              const r2 = Math.min(grid.segments, row + dr)
+              for (let dc = 0; dc <= step; dc++) {
+                const c2 = Math.min(grid.segments, col + dc)
+                const j = r2 * grid.stride + c2
+                if (grid.inside[j]) grid.base[j] = live
+              }
+            }
+          }
         }
       }
 
       this._sanitizeHeights(grid)
       this._fillMissingHeights(grid)
+      // 采样「不报错」不等于「采得准」：provider 刚挂上时 availability 可能只覆盖到很粗的
+      // 级别，`sampleTerrain` 会返回一整个粗 LOD 的插值面（900m 范围内几乎是常数）。
+      // 判据用「起伏」而不是「绝对高度」：真实山地在粗 LOD 下绝对值本来就会差几十米，
+      // 拿阈值卡绝对差会误判、让每次建块都多跑一遍采样。真正坏掉的是**整块被拍平**
+      // （base 极差 ≈ 0 而画面上的地形有起伏），这种才标记，等镜头稳定后重采。
+      if (!isEllipsoid) {
+        const diffs: number[] = []
+        let baseMin = Infinity, baseMax = -Infinity
+        let renderMin = Infinity, renderMax = -Infinity
+        const rowMid = Math.floor(grid.segments / 2)
+        const colMid = Math.floor(grid.segments / 2)
+        for (let dr = -1; dr <= 1; dr++) {
+          for (let dc = -1; dc <= 1; dc++) {
+            const row = Math.max(0, Math.min(grid.segments, rowMid + dr * 60))
+            const col = Math.max(0, Math.min(grid.segments, colMid + dc * 60))
+            const i = row * grid.stride + col
+            if (!grid.inside[i] || !Number.isFinite(grid.base[i])) continue
+            const { lng, lat } = gridLngLat(grid, i)
+            const rendered = this._sampleRenderedHeight(lng, lat)
+            if (rendered === null) continue
+            const b = grid.base[i]
+            if (b < baseMin) baseMin = b
+            if (b > baseMax) baseMax = b
+            if (rendered < renderMin) renderMin = rendered
+            if (rendered > renderMax) renderMax = rendered
+            diffs.push(Math.abs(b - rendered))
+          }
+        }
+        if (diffs.length >= 3) {
+          diffs.sort((a, b) => a - b)
+          const median = diffs[Math.floor(diffs.length / 2)]
+          const baseRange = baseMax - baseMin
+          const renderRange = renderMax - renderMin
+          // 整块被拍平（真地形不可能是平的），或和画面差了上百米：都可疑
+          if ((baseRange < 2 && renderRange > 10) || median > 120) this._baseCoarse = true
+        }
+      }
       grid.current = new Float32Array(grid.base)
       return grid
+    },
+
+    /**
+     * 基准高度当时只能退回「当前渲染高度」时，等画面稳定后重采一次。
+     *
+     * `sampleTerrainMostDetailed` 依赖 provider 的 availability，而 availability 是
+     * 异步加载的：页面刚 init、地形 provider 刚挂上就建区域，采样会整块失败，
+     * 整块退回粗 LOD 的渲染高度。粗 LOD 在 900m 尺度上几乎是常数，
+     * 和真值差几十上百米 —— 块面沉进山里，一挖洞就是「黑块」。
+     * 等瓦片加载完、镜头停稳（`_refreshSeam` 的时机）再采一次，基准就对了。
+     *
+     * 已经动过笔的格网不重采：`current` 与 `base` 已经分叉，换基准会把坑的形状抽走，
+     * 那种情况只能靠「重建区域」。
+     * @private
+     */
+    async _retryCoarseBase(this: TerrainEditInstance & Record<string, any>) {
+      if (!this._baseCoarse || this._baseRetry) return
+      const grid: TerrainGrid | null = this._grid
+      if (!grid) return
+      for (let i = 0; i < grid.vertexCount; i++) {
+        if (Math.abs(grid.current[i] - grid.base[i]) > EDIT_EPS) {
+          // 用户已经动过手：基准不能悄悄换掉，交给重建区域
+          this._baseCoarse = false
+          return
+        }
+      }
+      this._baseRetry = true
+      const lastTry = this._baseTries >= 1
+      this._baseTries++
+      try {
+        const before = Float32Array.from(grid.base)
+        await this._sampleHeights(grid)
+        // `_sampleHeights` 会重置 current；这里没有编辑，重置是等价的
+        let moved = 0
+        for (let i = 0; i < grid.vertexCount; i++) {
+          if (Math.abs(grid.base[i] - before[i]) > 1) moved++
+        }
+        this._baseCoarse = false
+        if (!moved) return
+        this._updateSurface()
+      } catch (err) {
+        reportError(err, { scope: 'TerrainEdit.retryCoarseBase' })
+      } finally {
+        // 采样服务一直不可用就别反复重试了，退回收敛到当前画面即可
+        if (lastTry && this._baseCoarse) this._baseCoarse = false
+        this._baseRetry = false
+      }
     },
 
     /**
@@ -2705,6 +2881,8 @@ export function createTerrainEditModule() {
         slopeWidth,
         fillHoles: options ? options.fillHoles : undefined
       })
+      // 换了一块范围，之前那几次「重采基准」的计数不该继续算
+      this._baseTries = 0
       await this._sampleHeights(grid)
 
       this._polygon = list.map((p) => ({ lng: p.lng, lat: p.lat }))
@@ -2722,6 +2900,12 @@ export function createTerrainEditModule() {
       this._waterLevel = null
       // 范围变了，旧贴图（按旧包围盒裁的 UV）不能再用
       this._texture = null
+      if (this._textureRefitTimer) {
+        window.clearTimeout(this._textureRefitTimer)
+        this._textureRefitTimer = null
+      }
+      this._textureBounds = null
+      this._textureRefitKey = null
       this._disposeSurfaceTextures()
       this._textureToken++
       this._rebuild()
@@ -3093,8 +3277,8 @@ export function createTerrainEditModule() {
      * 地方可见；配合只挖掉编辑区域底下的地形，未编辑的地方完全就是真实地球。
      *
      * **掩膜按笔迹做，不按包围盒做**（见 `terrainEditMask`）：平台外扩
-     * `EDIT_MASK_PAD_CELLS` 格、再渐隐 `EDIT_MASK_FADE_CELLS` 格，
-     * 洞口轮廓沿「平台内缩一圈」的等距线追踪，斜着刷出来的笔迹就是一条斜带，
+     * 「洞口外扩量 + `EDIT_MASK_CLIP_INSET`」格、再渐隐 `EDIT_MASK_FADE_CELLS` 格，
+     * 洞口轮廓沿平台内缩 `EDIT_MASK_CLIP_INSET` 格追踪，斜着刷出来的笔迹就是一条斜带，
      * 不会再变成一整块矩形贴片。
      * @private
      */
@@ -3172,7 +3356,63 @@ export function createTerrainEditModule() {
           }
         : null
       this._syncTerrainClip()
+      this._ensureTextureCoversEdit()
       return this
+    },
+
+    /**
+     * 掩膜长出当前烘焙影像的范围时，补烘一次。
+     *
+     * `_requestTexture` 在「还没刷过」时只烘块心 240m 见方（整块 1008m 烘 18 级要
+     * 几百张瓦片，启动等不起，见那里的注释）。但第一次进入时 `firstFlyTo` 是贴地
+     * 往远处看的，屏幕上可见地面离块心 213~385m —— **全在烘焙盒外**。盒外的 UV 被
+     * ClampToEdge 夹到边缘像素，`map` 直接拉丝成一条条纹。
+     *
+     * 所以掩膜（含 40% 余量）一旦超出已烘范围就补烘一次。防抖 350ms，连续涂抹只在
+     * 停笔后补一次；同一个范围最多补一次，避免影像服务取不到瓦片时无限重试。
+     * `_textureBounds` 在 `_rebuild()` 之前就写好，所以补烘自己不会再触发自己。
+     * @private
+     */
+    _ensureTextureCoversEdit(this: TerrainEditInstance & Record<string, any>) {
+      if (!this._useTexture || this._disposed || this._textureRefitTimer) return this
+      if (!this._editExceedsTexture()) return this
+      const eb = this._editClipBounds
+      const key = `${eb.minLng},${eb.maxLng},${eb.minLat},${eb.maxLat}`
+      if (this._textureRefitKey === key) return this
+      this._textureRefitKey = key
+      this._textureRefitTimer = window.setTimeout(() => {
+        this._textureRefitTimer = null
+        if (this._disposed || !this._grid || !this._useTexture) return
+        // 到点时可能已经撤销 / 清空了。**必须重新判断一次**：
+        // 不判断就会拿 `_editClipBounds === null` 去烘，白烘一版块心盒，
+        // 还把 `_textureRefitKey` 占死 —— 下次在同一处涂抹反而不再补烘了。
+        if (!this._editExceedsTexture()) {
+          this._textureRefitKey = null
+          return
+        }
+        void this._requestTexture()
+      }, 350)
+      return this
+    },
+
+    /**
+     * 当前掩膜（含 40% 余量）是否超出了已烘焙影像的范围。
+     *
+     * 余量必须和 `_requestTexture` 里那套完全一致，否则会反复判定「没盖住」。
+     * @private
+     */
+    _editExceedsTexture(this: TerrainEditInstance & Record<string, any>) {
+      const eb = this._editClipBounds
+      const tb = this._textureBounds
+      if (!eb || !tb) return false
+      const padLng = Math.max(0.00036, (eb.maxLng - eb.minLng) * 0.4)
+      const padLat = Math.max(0.00036, (eb.maxLat - eb.minLat) * 0.4)
+      return (
+        eb.minLng - padLng < tb.minLng ||
+        eb.maxLng + padLng > tb.maxLng ||
+        eb.minLat - padLat < tb.minLat ||
+        eb.maxLat + padLat > tb.maxLat
+      )
     },
 
     /**
@@ -3342,6 +3582,33 @@ export function createTerrainEditModule() {
       const current = globe.clippingPolygons
       if (current && (!this._clip || current !== this._clip.collection)) return this
 
+      // 裁剪多边形必须贴在该处地表高度上，不能放在椭球面（height = 0）。
+      //
+      // Cesium 的裁剪平面是按顶点的三维位置算的：同一个经纬度，顶点高度不同，
+      // 裁出来的洞在屏幕上会整体平移。实测（地形高 3764m、相机高 3864m）：
+      //   顶点高度 0（椭球面） → 洞相对笔迹偏移 (+17, +37) px ≈ 8m
+      //   顶点高度 1500        → (+10, +26) px
+      //   顶点高度 3764（地表） → (0, +4) px
+      //   顶点高度 12000       → (−33, −71) px
+      // 偏移会让洞探出块面的不透明区：洞底下没有地形、块面又不画 → 透出背景，
+      // 表现为「笔迹旁边一条黑边 / 一块黑斑」。第四轮把 PAD 提到 5 格（11.76m）
+      // 正是在拿 alpha 平台去遮这个偏移，代价是贴图范围跟着变大。这里直接把洞放准。
+      const clipGrid: any = this._grid
+      const clipBounds: any = clipGrid && clipGrid.bounds ? clipGrid.bounds : null
+      const clipHeightAt = (lng: number, lat: number): number => {
+        if (!clipGrid || !clipBounds || !clipGrid.base) return 0
+        const dLng = clipGrid.dLng
+        const dLat = clipGrid.dLat
+        if (!(dLng > 0) || !(dLat > 0)) return 0
+        const seg = clipGrid.segments
+        const stride = clipGrid.stride
+        const col = Math.round((lng - clipBounds.minLng) / dLng)
+        const row = Math.round((lat - clipBounds.minLat) / dLat)
+        if (col < 0 || row < 0 || col > seg || row > seg) return 0
+        const h = clipGrid.base[row * stride + col]
+        return typeof h === 'number' && Number.isFinite(h) ? h : 0
+      }
+
       // 优先按掩膜轮廓挖：形状跟着笔迹走，斜向笔画不会再拉出一整块矩形洞。
       // 环可能有多个（多笔互不相连），Cesium 会取它们的并集。
       const rings: any[] = []
@@ -3349,7 +3616,9 @@ export function createTerrainEditModule() {
         for (const ring of ringOverride) {
           if (!ring || ring.length < 3) continue
           const positions: any[] = []
-          for (const p of ring) positions.push(Cesium.Cartesian3.fromDegrees(p[0], p[1], 0))
+          for (const p of ring) {
+            positions.push(Cesium.Cartesian3.fromDegrees(p[0], p[1], clipHeightAt(p[0], p[1])))
+          }
           // 首尾重复会被当成退化边，去掉
           if (positions.length > 3) {
             const first = positions[0]
@@ -3391,7 +3660,7 @@ export function createTerrainEditModule() {
           // 只用四个角的话洞的边会往内凹一点，接缝就对不齐了
           const positions: any[] = []
           const add = (lng: number, lat: number) => {
-            positions.push(Cesium.Cartesian3.fromDegrees(lng, lat, 0))
+            positions.push(Cesium.Cartesian3.fromDegrees(lng, lat, clipHeightAt(lng, lat)))
           }
           const N = 6
           for (let i = 0; i < N; i++) add(minLng + ((maxLng - minLng) * i) / N, minLat)
@@ -3888,6 +4157,16 @@ export function createTerrainEditModule() {
         // 未编辑区域的 alpha 由 aEdit 顶点属性压到 0；alphaTest 把这些片元直接丢弃，
         // 既不写深度也不盖住底下的真实地球影像。编辑区域 alpha=1，正常参与深度测试。
         alphaTest: 0.02,
+        // **不参与深度测试**：Cesium 的全局地形裁剪只按**瓦片顶点**算距离，
+        // 洞口（几十米）比瓦片顶点间距小的时候（低分辨率地形、EllipsoidTerrainProvider
+        // 最明显）洞里一个顶点都落不进裁剪多边形，裁剪等于没生效 —— 原地形整片悬在
+        // 坑口上方，只有它参与深度比较，坑壁的下半段被判成「被地形挡住」丢掉，
+        // 低视角看进去就是一条横贯坑口的暗带（深挖时像整块被抠掉）。而把洞口放大到
+        // 裁得干净，块面又会变成一大片肉眼可见的贴片，两害相权还是从绘制顺序解决：
+        // 块面直接盖住地形，编辑区的表面永远以块面为准。
+        // 代价：立在编辑区里的其它三维物体（模型 / 3D Tiles）会被块面盖掉 ——
+        // 块面只显示在「刷过的那一片」，实际场景里几乎碰不到。
+        depthTest: false,
         // 编辑网格和 Cesium 地形高度对齐后几乎共面，不加深度偏移会出现
         // 一条条闪烁的接缝（时而露出底下地形）；让编辑面稳定压在地形之上。
         polygonOffset: true,
@@ -3981,12 +4260,18 @@ export function createTerrainEditModule() {
         tex.needsUpdate = true
         params.map = tex
         material.map = tex
-        // 边缘羽化：把编辑区「化」进原地表，避免一圈生硬的矩形接缝
-        const alpha = this._ensureAlphaMapTexture()
-        if (alpha) {
-          params.alphaMap = alpha
-          material.alphaMap = alpha
-        }
+        // 这里**刻意不再挂 alphaMap（边缘羽化）**：
+        //
+        // 羽化读的是 `vMapUv`，而那是「烘焙影像盒」的 UV —— 首次进入时 `_editClipBounds`
+        // 还是 null，盒子只有块心 240m 见方（见 `_requestTexture`），可块是 1008m。
+        // 盒外的 UV 会被 ClampToEdge 夹到边缘像素，那圈像素的羽化值 ≈0 → 片元被
+        // `alphaTest` 丢弃；可 `_syncTerrainClip` 照样把笔刷处的地形挖空了，
+        // 于是**画到哪黑到哪**（实测：块心 249m 处画一笔，圆盘内 53% 是纯黑；
+        // 摘掉 alphaMap 后同一位置纯黑像素 0 个）。
+        //
+        // 而羽化这件事本身已经由 `uEditMask` 掩膜接管了：掩膜只在真正刷过的格子外扩
+        // `PAD + FADE` 格、并带一段渐隐（见 `buildEditMask`），块面从此只在笔迹附近
+        // 出现，根本不存在「整块矩形接缝」需要去化。alphaMap 属于历史包袱。
       }
       return material
     },
@@ -4395,47 +4680,11 @@ export function createTerrainEditModule() {
     },
 
     /**
-     * 取（并缓存）边缘羽化贴图。
-     *
-     * 它只跟格网范围与羽化带宽有关，同一块地形反复重建时完全一样，
-     * 没必要每次都新建一张 256×256 画布再上传。
-     * @private
-     */
-    _ensureAlphaMapTexture(this: TerrainEditInstance & Record<string, any>) {
-      const grid = this._grid
-      const band = grid ? Number(grid.slopeWidth) || 0 : 0
-      if (this._alphaMapTexture && this._alphaMapGrid === grid && this._alphaMapBand === band) {
-        return this._alphaMapTexture
-      }
-      this._disposeAlphaMapTexture()
-      const tex = this._makeEdgeAlphaMap()
-      if (tex) {
-        this._alphaMapTexture = tex
-        this._alphaMapGrid = grid
-        this._alphaMapBand = band
-      }
-      return tex
-    },
-
-    /**
-     * 释放边缘羽化贴图缓存。
-     * @private
-     */
-    _disposeAlphaMapTexture(this: TerrainEditInstance & Record<string, any>) {
-      if (this._alphaMapTexture && this._alphaMapTexture.dispose) this._alphaMapTexture.dispose()
-      this._alphaMapTexture = null
-      this._alphaMapGrid = null
-      this._alphaMapBand = -1
-      return this
-    },
-
-    /**
      * 一次性释放所有与地表材质相关的纹理缓存。
      * @private
      */
     _disposeSurfaceTextures(this: TerrainEditInstance & Record<string, any>) {
       this._disposeMapTexture()
-      this._disposeAlphaMapTexture()
       return this
     },
 
@@ -4452,71 +4701,6 @@ export function createTerrainEditModule() {
       } catch (e) {
         return 4
       }
-    },
-
-    /**
-     * 生成边缘羽化贴图（画布四周往内渐隐），UV 与地表贴图共用
-     *
-     * 不用「四条直线渐变」：那样四条边的渐隐带是笔直的，一眼就能看出这是贴上去的一块方形地块。
-     * 这里按像素算到最近边的距离，再叠上低频扰动 + 细颗粒抖动，边界就变成一条不规则的过渡带，
-     * 远看是「地块自然融进山体」，而不是「贴片边缘」。
-     * @private
-     */
-    _makeEdgeAlphaMap(this: TerrainEditInstance & Record<string, any>) {
-      if (typeof document === 'undefined') return null
-      const size = 256
-      const canvas = document.createElement('canvas')
-      canvas.width = size
-      canvas.height = size
-      const ctx = canvas.getContext('2d')
-      if (!ctx) return null
-      const image = ctx.createImageData(size, size)
-      const data = image.data
-      // 渐隐带宽度要跟「挖掉地形」的内缩量对齐：那块地方底下已经没有 Cesium 地形，
-      // 渐隐带太宽就会在洞的边缘露出一圈透空的暗边。按 `feather`（米）换算成比例，
-      // 固定 10% 在 2.4km 的地块上是 240m，挖完地形后那圈就遮不住了。
-      let bandRatio = 0.1
-      const grid = this._grid
-      if (grid && grid.bounds) {
-        const sizeM =
-          (grid.bounds.maxLng - grid.bounds.minLng) *
-          metersPerDegLng((grid.bounds.minLat + grid.bounds.maxLat) / 2)
-        const bandM = Math.max(6, Number(grid.slopeWidth) || 0)
-        if (sizeM > 0) bandRatio = Math.min(0.16, Math.max(0.015, bandM / sizeM))
-      }
-      const band = Math.max(3, size * bandRatio)
-      const hash = (x: number, y: number) => {
-        const n = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453
-        return n - Math.floor(n)
-      }
-      for (let y = 0; y < size; y++) {
-        for (let x = 0; x < size; x++) {
-          // 到最近边的距离（像素）
-          const d = Math.min(x + 0.5, size - x - 0.5, y + 0.5, size - y - 0.5)
-          // 低频扰动让边界起伏，几个不同频率的正弦叠加就够了，不必上噪声函数
-          const wobble =
-            Math.sin(x * 0.11) * 0.42 +
-            Math.sin(y * 0.073 + 1.7) * 0.36 +
-            Math.sin((x + y) * 0.041 + 0.6) * 0.5
-          let a = (d + wobble * band * 0.55) / band
-          a = a <= 0 ? 0 : a >= 1 ? 1 : a * a * (3 - 2 * a)
-          // 极轻微颗粒：避免渐隐带看起来像一条干净的半透明尺子
-          a *= 0.9 + 0.1 * hash(x, y)
-          const i = (y * size + x) * 4
-          const v = Math.round(a * 255)
-          data[i] = v
-          data[i + 1] = v
-          data[i + 2] = v
-          data[i + 3] = 255
-        }
-      }
-      ctx.putImageData(image, 0, 0)
-      const tex = new THREE.CanvasTexture(canvas)
-      if ('colorSpace' in tex && THREE.NoColorSpace !== undefined) {
-        tex.colorSpace = THREE.NoColorSpace
-      }
-      tex.needsUpdate = true
-      return tex
     },
 
     /**
@@ -4620,9 +4804,13 @@ export function createTerrainEditModule() {
             amount = Math.pow(amount, 0.7)
             if (amount > 0.002) {
               const sunDot = Math.min(1, Math.max(0, nx * sx + ny * sy + nz * sz))
-              shade *= 1 - amount * (1 - (0.34 + 0.66 * sunDot))
+              // 这一层只是「方向性明暗」，不能当成遮光罩：
+              // `color_fragment` 在 `map_fragment` 之后执行，顶点色会**乘在岩土色上**，
+              // 之前的 0.34 下限和 0.22 的深度压暗叠起来，把岩土压到 1/3 以下，
+              // 屏幕上就是黑块。留 0.68 的下限，明暗只是「看得出体积」的程度。
+              shade *= 1 - amount * (1 - (0.68 + 0.32 * sunDot))
               // 越深越暗：坑底见不到斜射光，靠这个把「深度」交代清楚
-              shade *= 1 - 0.22 * Math.min(1, moved / 320) * amount
+              shade *= 1 - 0.10 * Math.min(1, moved / 320) * amount
               cut = delta < 0 ? -amount : amount
             }
           }
@@ -4653,35 +4841,70 @@ export function createTerrainEditModule() {
       }
       const b = this._grid.bounds
       const token = ++this._textureToken
+      // ── 只烘「编辑区包围盒 + 余量」，不烘整块 ───────────────────────────
+      // 掩膜之外 alpha=0，那些像素永远看不见，把整块 900m 一起烘等于把分辨率摊薄：
+      // 4096 的画布铺 900m 是 0.22m/像素，可用来铺一条 30m 宽的坑只要 128 像素，
+      // 结果就是"贴图比周围糊一档、颜色也发闷"。改成按掩膜包围盒烘，
+      // 同样的像素预算下编辑区能拿到 ~0.26m/像素（和屏幕 18 级影像同档）。
+      const eb = this._editClipBounds
+      let minLng = b.minLng
+      let maxLng = b.maxLng
+      let minLat = b.minLat
+      let maxLat = b.maxLat
+      if (eb) {
+        // 余量按掩膜尺寸给（至少 ~100m）：拖动时新刷到的格子还能落在贴图范围内，
+        // 不会因为贴图边界卡在笔迹上而露出拉伸的边缘像素（那是一片带直边的糊斑）。
+        // 贴图分辨率是按「范围 / 0.26m」定画布的，余量放大不会把影像摊薄。
+        const padLng = Math.max(0.0009, (eb.maxLng - eb.minLng) * 0.4)
+        const padLat = Math.max(0.0009, (eb.maxLat - eb.minLat) * 0.4)
+        minLng = Math.max(b.minLng, eb.minLng - padLng)
+        maxLng = Math.min(b.maxLng, eb.maxLng + padLng)
+        minLat = Math.max(b.minLat, eb.minLat - padLat)
+        maxLat = Math.min(b.maxLat, eb.maxLat + padLat)
+      } else {
+        // 还没刷过：先烘块心附近 240m 见方。
+        // 整块 900m 烘 18 级要 256 张瓦片、近 4000² 的画布，
+        // 启动多等十几秒、显存也吃满；而没编辑的地方 alpha=0 根本看不见。
+        const cx = (b.minLng + b.maxLng) / 2
+        const cy = (b.minLat + b.maxLat) / 2
+        const halfLng = 0.0012
+        const halfLat = 0.0011
+        minLng = Math.max(b.minLng, cx - halfLng)
+        maxLng = Math.min(b.maxLng, cx + halfLng)
+        minLat = Math.max(b.minLat, cy - halfLat)
+        maxLat = Math.min(b.maxLat, cy + halfLat)
+      }
       // 贴图分辨率按范围大小自适应：范围越大，同样的画布越糊，
       // 2400m 用 2048 只有 1.2m/像素，平地上都能看出比周围影像软一档。
       // 这里把长边对齐到「约 0.8m/像素」的档位，并在瓦片数上限内取层级。
-      const centerLat = (b.minLat + b.maxLat) / 2
+      const centerLat = (minLat + maxLat) / 2
       const longSide = Math.max(
-        (b.maxLng - b.minLng) * 111319.49 * Math.cos((centerLat * Math.PI) / 180),
-        (b.maxLat - b.minLat) * 111319.49
+        (maxLng - minLng) * 111319.49 * Math.cos((centerLat * Math.PI) / 180),
+        (maxLat - minLat) * 111319.49
       )
-      // 目标分辨率对齐「原生影像同一档」：satellite 瓦片在本地纬度最高到 18 级
-      // （≈0.53 m/像素），再往上要也没有，只会让瓦片张数暴涨、被服务端 429。
-      // 所以按 0.5 m/像素定层级，画布只负责把瓦片放大到块面大小：
-      // 900m 的块要 2048（0.44 m/像素，和原生几乎一致），大块才用 4096。
+      // 0.26m/像素 = 本地纬度影像 18 级（≈0.53m/像素）的两倍采样，
+      // 正好让 pickLevel 落在 18 级 —— 也就是屏幕上正在显示的那一级。
+      // 用 0.5 会落到 17 级：17 级瓦片在这一带是另一套（更绿、更旧）的成像，
+      // 贴回坑里就出现"刷的是路面、补上来的是草地"。
       const texPreset = {
-        maxSize: longSide > 1400 ? 4096 : 2048,
-        maxTiles: 400,
-        metersPerPixel: 0.5
+        maxSize: Math.min(4096, Math.max(256, Math.round(longSide / 0.26))),
+        maxTiles: 600,
+        metersPerPixel: 0.26
       }
       let result = null
       // 刚进页面时影像图层可能还没 ready，取瓦片会全部落空；
       // 这里退避重试几次，避免「第一次进来看不到地表纹理、点一下才有」。
       for (let attempt = 0; attempt < 5 && !result; attempt++) {
         try {
-          result = await buildImageryTextureFromLayers(
+          result = await buildImageryTexture(
             Cesium,
             list,
-            { minLng: b.minLng, minLat: b.minLat, maxLng: b.maxLng, maxLat: b.maxLat },
+            { minLng, minLat, maxLng, maxLat },
             texPreset
           )
         } catch (e) {
+          // 取贴图失败不该阻断编辑，但静默吞掉会让「编辑区没贴图」查不出原因
+          if (attempt === 4) console.warn('[terrain-edit] 取地表贴图失败：', e)
           result = null
         }
         if (token !== this._textureToken || this._disposed) return this
@@ -4694,6 +4917,10 @@ export function createTerrainEditModule() {
       if (token !== this._textureToken || this._disposed) return this
       if (result) {
         this._texture = result
+        // 记下这次真正烘到的范围，供 `_ensureTextureCoversEdit` 判断要不要补烘。
+        // **必须在 `_rebuild()` 之前写**：重建会走一遍 `_refreshEditRegion`，
+        // 那里会拿它和掩膜范围比对，晚一步就会自己触发自己，陷入补烘循环。
+        this._textureBounds = { minLng, minLat, maxLng, maxLat }
         // 画布换了 / 被重新画过，旧的原图副本已经不可信，强制重拷一份
         this._pristineCanvas = null
         this._pristineSource = null
@@ -4805,7 +5032,8 @@ export function createTerrainEditModule() {
       const segments = options.segments ?? 160
       const feather = options.feather ?? 80
       this._useTexture = options.texture !== false
-      if (options.cutSurface !== undefined) this._cutSurface = options.cutSurface !== false
+      // 只有显式传 true 才开启；不传 / 传 false 都保持关闭
+      if (options.cutSurface !== undefined) this._cutSurface = options.cutSurface === true
       await this.setPolygon(
         [
           [point.lng - dLng, point.lat - dLat],
@@ -5041,6 +5269,7 @@ export function createTerrainEditModule() {
       this._useTexture = next
       if (!next) {
         this._texture = null
+        this._textureBounds = null
         this._disposeSurfaceTextures()
         this._rebuild()
       } else {
@@ -5054,6 +5283,13 @@ export function createTerrainEditModule() {
       // 这里不立刻释放旧纹理：新纹理还没到，当前地表材质仍在用它。
       // 等新画布到位后 `_ensureMapTexture()` 会按画布不同自动释放旧的。
       this._texture = null
+      // 范围也随之作废：新画布的盒子要重新记，否则补烘判断会拿旧范围比对
+      this._textureBounds = null
+      if (this._textureRefitTimer) {
+        window.clearTimeout(this._textureRefitTimer)
+        this._textureRefitTimer = null
+      }
+      this._textureRefitKey = null
       this._useTexture = true
       await this._requestTexture()
       return this
@@ -5956,6 +6192,12 @@ export function createTerrainEditModule() {
       this._history = []
       this._waterLevel = null
       this._texture = null
+      if (this._textureRefitTimer) {
+        window.clearTimeout(this._textureRefitTimer)
+        this._textureRefitTimer = null
+      }
+      this._textureBounds = null
+      this._textureRefitKey = null
       this._disposeSurfaceTextures()
       this._surface = null
       this._localXZ = null
@@ -6113,14 +6355,20 @@ export function createTerrainEditModule() {
 
       const view = data.view || {}
       this._useTexture = view.texture !== false
-      this._cutSurface = view.cutSurface !== false
-      this._showGrid = view.contour !== false
+      this._cutSurface = view.cutSurface === true
+      this._showGrid = view.contour === true
       this._stepHeight = Number(view.contourInterval) || 0
       this._waterLevel = typeof view.waterLevel === 'number' ? view.waterLevel : null
 
       // 历史属于上一份地形，载入后不该还能撤回去；贴图按新范围重取
       this._history = []
       this._texture = null
+      if (this._textureRefitTimer) {
+        window.clearTimeout(this._textureRefitTimer)
+        this._textureRefitTimer = null
+      }
+      this._textureBounds = null
+      this._textureRefitKey = null
       this._disposeSurfaceTextures()
       this._textureToken++
       this._strokeBase = null
@@ -6208,6 +6456,12 @@ export function createTerrainEditModule() {
       this._history = []
       this._waterLevel = null
       this._texture = null
+      if (this._textureRefitTimer) {
+        window.clearTimeout(this._textureRefitTimer)
+        this._textureRefitTimer = null
+      }
+      this._textureBounds = null
+      this._textureRefitKey = null
       this._disposeSurfaceTextures()
       this._textureToken++
       this._strokeBase = null
@@ -6477,7 +6731,12 @@ export function createTerrainEditModule() {
       this._draftSource = null
       // 销毁前把地形洞补回去，避免 viewer 还在用时留下裁剪
       this._clearTerrainClip()
+      if (this._textureRefitTimer) {
+        window.clearTimeout(this._textureRefitTimer)
+        this._textureRefitTimer = null
+      }
       this._texture = null
+      this._textureBounds = null
       this._disposeSurfaceTextures()
       this._grid = null
       this._polygon = []

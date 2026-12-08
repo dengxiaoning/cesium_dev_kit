@@ -164,7 +164,7 @@ import {
 import { defaultStatic } from '../defaultStaticConf'
 
 /** 默认观察位置：泰山一带，地形起伏明显，适合演示开挖 */
-const DEFAULT_CENTER = [101.011947, 28.394003]
+const DEFAULT_CENTER = [117.1, 36.25]
 
 export default {
   data () {
@@ -173,9 +173,9 @@ export default {
       ready: false,
       painting: false,
       terrainReady: false,
-      showContour: true,
+      showContour: false,
       useTexture: true,
-      cutSurface: true,
+      cutSurface: false,
       targetHeight: null,
       activeTemplate: null,
       brush: { mode: 'lower', radius: 12, maxDelta: 3 },
@@ -287,8 +287,7 @@ export default {
       await this.addTerrain()
       this.ready = true
       await this.buildArea({ lng: DEFAULT_CENTER[0], lat: DEFAULT_CENTER[1] })
-      // this.focusArea()
-      this.firstFlyTo()
+      this.focusArea()
       // 涂抹过程中统计不需要每帧刷新，按固定间隔采样即可
       this.statsTimer = setInterval(() => this.updateStats(), 700)
     },
@@ -299,21 +298,6 @@ export default {
         leftClick: function click (event, _handlers) {
           const pos = $this.kit.base.getHandlerClickPosition(event);
           console.log(pos);
-        }
-      })
-    },
-    firstFlyTo () {
-      this.viewer.camera.flyTo({
-        destination: {
-          "x": -1073049.3050810986,
-          "y": 5515240.877766245,
-          "z": 3016510.1796911824
-        },
-
-        orientation: {
-          "heading": 0.3140581158007514,
-          "pitch": -0.8034614522646346,
-          "roll": 6.283184693963751
         }
       })
     },
@@ -930,8 +914,8 @@ export default {
     applySnapshotUi (data) {
       const view = data.view || {}
       this.useTexture = view.texture !== false
-      this.cutSurface = view.cutSurface !== false
-      this.showContour = view.contour !== false
+      this.cutSurface = view.cutSurface === true
+      this.showContour = view.contour === true
       if (data.brush) {
         this.brush.mode = data.brush.mode || 'lower'
         this.brush.radius = data.brush.radius || 110

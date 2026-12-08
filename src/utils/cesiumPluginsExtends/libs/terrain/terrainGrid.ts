@@ -1314,6 +1314,9 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
   /** 本笔里「相对原始地面」最大的挖 / 填量（米），用来决定坑沿要铺多宽的坡 */
   let rimDepth = 0
   const seeds: number[] = []
+  // 本笔开始时的地面快照：决定「每格这一笔是往下压还是往上垫」的参考系，
+  // 详见下面的方向钳制。一次性调用（没有 beginStroke）时为 null，退回 `grid.base`。
+  const strokeBaseArr: Float32Array | null = options.strokeBase || null
 
   for (let row = row0; row <= row1; row++) {
     const lat = b.minLat + row * grid.dLat
@@ -1387,7 +1390,20 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
         //
         // 这一钳同时满足两边：`shaped` 是每格的地板（挖）/ 天花板（填），
         // 单调推进又保证重叠区域取「最深处」，沟底平、坑沿缓。
-        next = targetHeight <= base
+        //
+        // 方向的参考系必须是**这一笔开始时的高度**，不能用原始地面 `grid.base`。
+        // `base` 是几十笔之前的地面，和当前高度 `h` 可以落在目标标高的同一侧：
+        // 下沉 24m 之后再抬升，目标（原始地面 -18m）依然低于 `base`，于是被当成
+        // 「继续挖」，`Math.min(h, …)` 把抬起来的量整个吃掉 —— 抬升完全没反应；
+        // 反过来先抬升再下沉，`Math.max(h, …)` 同样让下沉失效。
+        // 换成 `strokeBase`（`beginStroke` 时的高度快照）之后：
+        // - 这一笔把格子刷过目标了一点点，方向仍然是「这一笔开始时相对目标在哪边」，
+        //   所以同一笔里重叠的两遍不会互相回推，沟底不会长横楞；
+        // - 下一笔开始时参考系跟着地面更新，抬升 / 下沉随时可以换向。
+        // 没传 `strokeBase`（直接调 applyBrush 的单元测试、一次性调用）时退回归 `base`，
+        // 行为与之前一致：第一次落笔本来就有 `strokeBase === base`。
+        const ref = strokeBaseArr ? strokeBaseArr[index] : base
+        next = targetHeight <= ref
           ? Math.min(h, Math.max(next, shaped))
           : Math.max(h, Math.min(next, shaped))
         // 核心圈的高度差就是「这一级压平了没有」，调用方据此逐级下沉
@@ -1399,7 +1415,7 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
 
       // 本笔累计上限：默认不限制（strokeLimit = 0），按住会一直累加；
       // 只有显式传了正数才夹在 strokeBase ±（单次幅度 × 次数）内。
-      const sb = options.strokeBase
+      const sb = strokeBaseArr
       if (sb && strokeLimit > 0) {
         const span = step * strokeLimit
         if (next > sb[index] + span) next = sb[index] + span
