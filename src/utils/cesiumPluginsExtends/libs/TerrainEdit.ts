@@ -239,12 +239,36 @@ uniform float uWallPatch;
 // 着色器里重复声明 varying 会编译失败，整个面变黑。
 varying vec3 vNormalL;
 
+/**
+ * 局部坐标 -> 「东 / 上 / 北」坐标。
+ *
+ * 块体的局部坐标是从 ECEF 换算来的，x / y / z 既不是东西也不是上下：
+ * 直接用 p.xz 投影，等于把影像按一个斜穿的平面铺上去，整片贴图会歪掉；
+ * 竖直方向（y）更是几乎平行于地面，立面上 v 几乎不变化 —— 三向投影的全部采样点
+ * 挤在同一个像素上，墙面就成了一条纯色带（就是「跟原来完全不同的那片贴图」）。
+ */
+vec3 teGeoFrame(vec3 v) {
+  return vec3(dot(v, uEast), dot(v, uUp), dot(v, uNorth));
+}
+
+/**
+ * 三向投影采样。
+ *
+ * @param p - 局部位置（米）
+ * @param n - 局部法线
+ * @param scale - 米 -> UV 的换算（1/影像覆盖宽度, 1/影像覆盖高度）
+ *
+ * 三个方向的分量都在「东 / 上 / 北」坐标里取，所以：
+ * - 朝上的面（平台 / 坑底）走 东/北 平面，与俯视影像一致；
+ * - 侧面（坑壁）走 水平一个轴 + 高度，纹理按 1:1 的米尺度铺在墙上，不会被纵向拉长。
+ */
 vec3 teTriplanar(sampler2D tex, vec3 p, vec3 n, vec2 scale) {
-  vec3 an = abs(n);
+  vec3 lp = teGeoFrame(p);
+  vec3 an = abs(teGeoFrame(n));
   vec3 w = an / max(an.x + an.y + an.z, 0.0001);
-  return texture2D(tex, p.zy * scale).rgb * w.x
-       + texture2D(tex, p.xz * scale).rgb * w.y
-       + texture2D(tex, p.xy * scale).rgb * w.z;
+  return texture2D(tex, vec2(lp.z * scale.x, lp.y * scale.y)).rgb * w.x
+       + texture2D(tex, vec2(lp.x * scale.x, lp.z * scale.y)).rgb * w.y
+       + texture2D(tex, vec2(lp.x * scale.x, lp.y * scale.y)).rgb * w.z;
 }
 
 /**
@@ -262,6 +286,62 @@ vec3 teMaterialColor(sampler2D tex, vec2 uv, vec3 p, vec3 n, vec2 scale, float p
   vec3 c = planar > 0.5 ? texture2D(tex, uv).rgb : teTriplanar(tex, p, n, scale);
   float tilePx = 1.0 / max(max(fwidth(uv.x), fwidth(uv.y)), 1e-6);
   return mix(avg, c, smoothstep(2.0, 12.0, tilePx));
+}
+`
+
+/**
+ * 陡壁的「影像衍生坡面」（GLSL 片段）。
+ *
+ * ## 为什么不是把同一张影像贴到墙上
+ *
+ * 卫星影像是**俯视正射**：一个像元在平面上只占几十厘米，铺到近垂直的墙面上却要被
+ * 摊成十几米。所以墙面的采样必然退化成两种失败形态，两种都是用户口中的「条形贴图」：
+ *
+ * 1. **纵向拉伸**：UV 沿墙高几乎不变，同一列像元被拉成竖条；
+ * 2. **mip 塌陷 / 三向错拼**：拉伸到极限时 GPU 直接取最粗的 mip，整面墙变成一片
+ *    平滑的纯色；三向投影则会从影像别处「抓」一块过来，颜色和周围对不上。
+ *
+ * 更根本的是：立面上本来就没有影像信息，任何「贴上去」的方案都是在编。
+ *
+ * ## 这里怎么做
+ *
+ * 只接管**真实坡度已经把俯视采样毁掉的那部分面**（≈45° 起、68° 满），并且
+ * **只保留颜色、不假装细节**：
+ *
+ * - 颜色取该经纬度附近的影像平均色（带 LOD 偏移采样），与坑口、坑底严格同色，
+ *   所以坑沿不会出现「另一张贴图」的分界；
+ * - 细节用按**真实米**取的三维噪声（各向同性），粒度与影像上的碎斑同量级，
+ *   坡面不会被拉成条，也不会像塑料板；
+ * - 权重同时受坡度（vSteep）与挖填量（vMoved）门控：没动过的天然陡崖、
+ *   缓坡、平台与坑底，仍然原样输出影像，像素级不变。
+ */
+const STEEP_TONE_GLSL = `
+{
+  // 1.0 = 45°、2.2 = 65°：缓坡上影像只是微微被压扁，不需要接管；
+  // 越过 65° 之后俯视采样已经没有任何可用信息，必须完全换成衍生色。
+  // teAa 按像素宽度抹开封接线，否则分界处会有一圈硬边。
+  float teSteepW = smoothstep(1.0 - teAa, 2.2 + teAa, vSteep)
+    * smoothstep(0.06, 0.4, vMoved);
+  if (teSteepW > 0.001) {
+    // 带 LOD 偏移采样 = 取「该点附近几十米的平均色」。
+    // 用平均色而不是单点色，是因为墙上一格的横向跨度远大于影像像元，
+    // 单点色会让整面墙比周围亮/暗一档。
+    vec3 teSteepC = texture2D(map, vMapUv, 3.0).rgb;
+    // 各向同性颗粒：按局部米坐标取噪声，不随坡长拉伸。
+    // 远景按像素覆盖量淡出，避免细噪声糊成一层毛毡。
+    float tePx = max(fwidth(vLocalPos.x), max(fwidth(vLocalPos.y), fwidth(vLocalPos.z)));
+    float teFineFade = 1.0 - smoothstep(0.25, 0.9, tePx);
+    float teGrain = (teNoise(vLocalPos * 0.55) - 0.5) * 0.20
+                  + (teNoise(vLocalPos * 2.10) - 0.5) * 0.12 * teFineFade;
+    teSteepC *= 1.0 + teGrain;
+    // 立面必须比平台暗一档，坑才有「深」的观感。
+    // 顶点色上的明暗是按 1.6m 一格烘的，而一面墙往往只有一两格高 —— 靠它读不出
+    // 立面。这里按片元法线补一层：竖直面收到约 0.68 的光，平台仍是 1.0；
+    // 再按挖填量往深里压一点，同一个坑从口到底是一道连续的梯度，
+    // 既没有台阶，也没有换贴图的痕迹。
+    teSteepC *= mix(0.60, 1.0, abs(dot(teNrm, uUp))) * mix(1.0, 0.9, vMoved);
+    diffuseColor.rgb = mix(diffuseColor.rgb, teSteepC, teSteepW);
+  }
 }
 `
 
@@ -1327,6 +1407,8 @@ export function createTerrainEditModule() {
   const DEFAULT_FOLLOW_INTERVAL = 200
   /** 相机停下多久之后才重算边缘对齐：留出瓦片精化的时间，避免刚停下就按旧 LOD 定高度 */
   const SEAM_SETTLE_MS = 320
+  /** 停笔 / 拖拽停顿后多久补算法线与明暗烘焙：给拖拽一段连续手感，收笔再批量烘一次 */
+  const SURFACE_SETTLE_MS = 140
   /** 边界上每隔几个顶点采一次渲染高度，中间线性过渡（160 段的块约 220 次采样） */
   const SEAM_SAMPLE_STRIDE = 3
   /**
@@ -1481,6 +1563,10 @@ export function createTerrainEditModule() {
     this._textureBounds = null
     this._textureRefitTimer = null
     this._textureRefitKey = null
+    // 影像还在取瓦片：这期间网格只有顶点色，显示出来就是一块异色矩形。
+    this._texturePending = false
+    // 高清贴图后台升级中（低清占位已可用时启动），同一时刻只允许一路。
+    this._upgrading = false
     // 地表影像的 three 纹理缓存（见 `_ensureMapTexture`）：
     // 同一张画布只上传一次，重建地形时复用，避免显存被反复分配耗尽后地表变黑。
     this._mapTexture = null
@@ -1551,6 +1637,9 @@ export function createTerrainEditModule() {
     this._seamLastAt = 0
     this._seamDeadline = 0
     this._seamDirty = true
+    // 表面刷新合并：本帧内多次落笔只刷一遍；拖拽期法线 / 明暗挂起，收笔后批量补算
+    this._surfaceDirty = false
+    this._normalsTimer = null
     this._followCamera = null
     this._followCarto = null
     this._underground = false
@@ -1720,6 +1809,8 @@ export function createTerrainEditModule() {
      */
     _onTerrainFrame(this: TerrainEditInstance & Record<string, any>, time?: number) {
       if (this._disposed) return
+      // 合并本帧内的多次笔触：拖拽期只轻量刷新位置 / 掩膜，收笔再全量重算
+      this._flushSurfaceUpdate()
       // 贴地对象先落位：它不依赖格网（没有编辑范围时贴的是真实地形），
       // 且必须赶在本帧 three 绘制之前改完 position。
       if (this._bindingsDirty && this._surfaceBindings && this._surfaceBindings.size) {
@@ -2900,6 +2991,7 @@ export function createTerrainEditModule() {
       this._waterLevel = null
       // 范围变了，旧贴图（按旧包围盒裁的 UV）不能再用
       this._texture = null
+      this._texturePending = false
       if (this._textureRefitTimer) {
         window.clearTimeout(this._textureRefitTimer)
         this._textureRefitTimer = null
@@ -3198,6 +3290,9 @@ export function createTerrainEditModule() {
       mesh.name = 'terrain-edit-surface'
       root.add(mesh)
       this._surface = mesh
+      // 影像还在取瓦片时，新 mesh 默认 visible=true；立刻藏起来，
+      // 等贴图贴好（_requestTexture 成功重建）再放开。
+      if (this._texturePending) mesh.visible = false
 
       // 初始没有任何编辑：整块网格 alpha=0，让真实地球直接露出来
       this._refreshEditRegion(geometry)
@@ -3326,8 +3421,9 @@ export function createTerrainEditModule() {
       this._editCells = mask.active ? mask.cells : null
       this._updateEditMaskTexture(mask.alpha, grid.stride)
       this._writeEditAlpha(geometry)
-      // 掩膜为空时连 draw call 都省掉；有编辑时再打开
-      if (this._surface) this._surface.visible = true
+      // 掩膜为空时连 draw call 都省掉；有编辑时再打开。
+      // 贴图还在烘的时候例外：此时网格只有顶点色，一打开就是一块异色矩形。
+      if (this._surface && !this._texturePending) this._surface.visible = true
 
       if (!mask.active) {
         this._editClipBounds = null
@@ -3405,6 +3501,18 @@ export function createTerrainEditModule() {
       const eb = this._editClipBounds
       const tb = this._textureBounds
       if (!eb || !tb) return false
+      // 贴图固定覆盖整块格网（见 `_requestTexture`）时，掩膜永远在范围内 ——
+      // 这里直接短路，免得笔迹贴到块边（掩膜 + 余量必然超出格网）时白补烘一次。
+      const g = this._grid && this._grid.bounds
+      if (
+        g &&
+        tb.minLng <= g.minLng + 1e-9 &&
+        tb.maxLng >= g.maxLng - 1e-9 &&
+        tb.minLat <= g.minLat + 1e-9 &&
+        tb.maxLat >= g.maxLat - 1e-9
+      ) {
+        return false
+      }
       const padLng = Math.max(0.00036, (eb.maxLng - eb.minLng) * 0.4)
       const padLat = Math.max(0.00036, (eb.maxLat - eb.minLat) * 0.4)
       return (
@@ -4025,6 +4133,52 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 标记地表待更新：同一帧内多次落笔合并成一次刷新，避免一笔轨迹逐点全量重算。
+     *
+     * 拖拽中（`_stroking`）只回写位置 + 编辑掩膜；法线重算与明暗烘焙开销最大，
+     * 延迟到停笔 / 停顿后批量补算（见 `_flushSurfaceUpdate` / `_armNormalsTimer`）。
+     * @private
+     */
+    _scheduleSurfaceUpdate(this: TerrainEditInstance & Record<string, any>) {
+      if (this._disposed || !this._surface) return this
+      this._surfaceDirty = true
+      // 已挂逐帧跟随回调：交由本帧合并刷新；否则兜底同步刷一次（overlay 模式无逐帧回调）
+      if (typeof this._followUninstall !== 'function') {
+        this._flushSurfaceUpdate()
+      }
+      return this
+    },
+
+    /** 本帧待刷新的地表合并执行一次：拖拽中走轻量路径，收笔走全量重算。 */
+    _flushSurfaceUpdate(this: TerrainEditInstance & Record<string, any>) {
+      if (this._disposed || !this._surfaceDirty) return this
+      this._surfaceDirty = false
+      if (!this._surface || !this._grid) return this
+      if (this._stroking) {
+        // 拖拽期：只回写位置与编辑掩膜，法线 / 明暗挂起，停顿或收笔后补算
+        this._updateSurfacePositions()
+        this._refreshEditRegion(this._surface.geometry)
+        this._armNormalsTimer()
+        return this
+      }
+      this._updateSurface()
+      return this
+    },
+
+    /** 拖拽停顿后补算一次被挂起的法线 / 明暗；仍在拖拽则继续挂起，收笔由 endStroke 统一补算。 */
+    _armNormalsTimer(this: TerrainEditInstance & Record<string, any>) {
+      if (this._normalsTimer) return this
+      this._normalsTimer = window.setTimeout(() => {
+        this._normalsTimer = null
+        if (this._disposed || !this._surface) return
+        // 仍在拖拽：不在停顿期间反复全量重算；等收笔再补一次
+        if (this._stroking) return
+        this._updateSurface()
+      }, SURFACE_SETTLE_MS)
+      return this
+    },
+
+    /**
      * 只更新顶点位置（不算法线 / UV / 明暗），用于相机移动中的低频粗校正。
      * @private
      */
@@ -4211,12 +4365,17 @@ export function createTerrainEditModule() {
               : '\nfloat teMaskV = 0.0;') +
             '\nvec3 teNrm = normalize(vNormalL);' +
             // 分界按像素宽度做一层抗锯齿：不加的话坑沿的分界线会是一排台阶状锯齿
-            '\nfloat teAa = fwidth(vSteep) * 1.5;'
+            '\nfloat teAa = fwidth(vSteep) * 1.5;' +
+            // 挖填区整体压暗一档（最多 8%）：坑底被坑壁挡掉一部分天光，是「深」的主要观感来源。
+            // 编辑区的贴图与周围严格同色，只靠这道很浅的明度差把「挖下去了」交代清楚；
+            // 渐变按挖填量走（2.5m 起、7m 满），边缘没有任何台阶。
+            '\ndiffuseColor.rgb *= mix(1.0, 0.92, smoothstep(0.12, 0.8, vMoved));'
           shader.fragmentShader = shader.fragmentShader.replace(
             '#include <map_fragment>',
             '#include <map_fragment>\n' +
               matHead +
               '\n' +
+              (canvas ? STEEP_TONE_GLSL : '') +
               FLOOR_APPLY_GLSL +
               (canvas ? EARTH_APPLY_GLSL : '') +
               WALL_APPLY_GLSL
@@ -4662,6 +4821,11 @@ export function createTerrainEditModule() {
       } else if (THREE.sRGBEncoding != null) {
         tex.encoding = THREE.sRGBEncoding
       }
+      // 各向异性过滤：地表是斜着看的（俯角 30~60° 最常见），贴图长边沿视线方向被
+      // 压得非常扁。默认 anisotropy = 1 时 GPU 只能按最长的一侧选 mip，
+      // 结果是整片编辑区糊成一格一格的竖条（沿视线方向的条纹）——
+      // 用户看到的「条形贴图」有一半是这个，而不是 UV 拉伸。
+      tex.anisotropy = this._maxAnisotropy()
       tex.needsUpdate = true
       this._mapTexture = tex
       this._mapTextureCanvas = canvas
@@ -4841,42 +5005,31 @@ export function createTerrainEditModule() {
       }
       const b = this._grid.bounds
       const token = ++this._textureToken
-      // ── 只烘「编辑区包围盒 + 余量」，不烘整块 ───────────────────────────
-      // 掩膜之外 alpha=0，那些像素永远看不见，把整块 900m 一起烘等于把分辨率摊薄：
-      // 4096 的画布铺 900m 是 0.22m/像素，可用来铺一条 30m 宽的坑只要 128 像素，
-      // 结果就是"贴图比周围糊一档、颜色也发闷"。改成按掩膜包围盒烘，
-      // 同样的像素预算下编辑区能拿到 ~0.26m/像素（和屏幕 18 级影像同档）。
-      const eb = this._editClipBounds
-      let minLng = b.minLng
-      let maxLng = b.maxLng
-      let minLat = b.minLat
-      let maxLat = b.maxLat
-      if (eb) {
-        // 余量按掩膜尺寸给（至少 ~100m）：拖动时新刷到的格子还能落在贴图范围内，
-        // 不会因为贴图边界卡在笔迹上而露出拉伸的边缘像素（那是一片带直边的糊斑）。
-        // 贴图分辨率是按「范围 / 0.26m」定画布的，余量放大不会把影像摊薄。
-        const padLng = Math.max(0.0009, (eb.maxLng - eb.minLng) * 0.4)
-        const padLat = Math.max(0.0009, (eb.maxLat - eb.minLat) * 0.4)
-        minLng = Math.max(b.minLng, eb.minLng - padLng)
-        maxLng = Math.min(b.maxLng, eb.maxLng + padLng)
-        minLat = Math.max(b.minLat, eb.minLat - padLat)
-        maxLat = Math.min(b.maxLat, eb.maxLat + padLat)
-      } else {
-        // 还没刷过：先烘块心附近 240m 见方。
-        // 整块 900m 烘 18 级要 256 张瓦片、近 4000² 的画布，
-        // 启动多等十几秒、显存也吃满；而没编辑的地方 alpha=0 根本看不见。
-        const cx = (b.minLng + b.maxLng) / 2
-        const cy = (b.minLat + b.maxLat) / 2
-        const halfLng = 0.0012
-        const halfLat = 0.0011
-        minLng = Math.max(b.minLng, cx - halfLng)
-        maxLng = Math.min(b.maxLng, cx + halfLng)
-        minLat = Math.max(b.minLat, cy - halfLat)
-        maxLat = Math.min(b.maxLat, cy + halfLat)
-      }
+      // 贴图没就绪前不要让网格用顶点色顶上：那是**一整块矩形色板**，看起来
+      // 就像编辑区被换成了一张完全不同的贴图。等影像贴上（或彻底失败后
+      // 回退顶点色）再放开显示。
+      this._texturePending = true
+      if (this._surface) this._surface.visible = false
+      // ── 烘「整块格网」，不是「编辑区包围盒」 ─────────────────────────────
+      //
+      // 早先只烘掩膜包围盒 + 40% 余量，想省瓦片、把像素预算都花在看得见的地方。
+      // 代价是**贴图范围会跟着笔迹移动**：掩膜一旦长出烘焙盒，盒外顶点的 UV 就超出
+      // [0,1]，被 `ClampToEdge` 夹到边界像素上 —— 边界那一列像素（草地、树点、
+      // 一条路）被横向拉成整片，于是编辑区里出现一块**带硬直边、内容完全不是原来那片**
+      // 的条形贴图。补烘（`_ensureTextureCoversEdit`）能救，但只要补烘那一次取瓦片
+      // 被限流 / 失败，或者补烘被去重键挡住，这块「拉丝」就会一直留在屏幕上；
+      // 拖动笔迹时它还会跟着移动，看起来就像贴图在撕裂。
+      //
+      // 现在固定烘整块格网：UV 恒在 [0,1] 内，**结构上不可能再出现 clamp 拉丝**，
+      // 也不再需要「掩膜超界就补烘」这条随时可能失效的链路。
+      // 代价只是瓦片张数（900m 在 18 级是 8×8=64 张，一次烘完，之后不再补烘）。
+      const minLng = b.minLng
+      const maxLng = b.maxLng
+      const minLat = b.minLat
+      const maxLat = b.maxLat
       // 贴图分辨率按范围大小自适应：范围越大，同样的画布越糊，
       // 2400m 用 2048 只有 1.2m/像素，平地上都能看出比周围影像软一档。
-      // 这里把长边对齐到「约 0.8m/像素」的档位，并在瓦片数上限内取层级。
+      // 这里把长边对齐到「约 0.35m/像素」，并在瓦片数上限内取层级。
       const centerLat = (minLat + maxLat) / 2
       const longSide = Math.max(
         (maxLng - minLng) * 111319.49 * Math.cos((centerLat * Math.PI) / 180),
@@ -4887,46 +5040,103 @@ export function createTerrainEditModule() {
       // 用 0.5 会落到 17 级：17 级瓦片在这一带是另一套（更绿、更旧）的成像，
       // 贴回坑里就出现"刷的是路面、补上来的是草地"。
       const texPreset = {
-        maxSize: Math.min(4096, Math.max(256, Math.round(longSide / 0.26))),
-        maxTiles: 600,
+        // 0.45m/像素 ≈ 本地纬度 18 级影像的原始分辨率：一格画布对应一个影像像元，
+        // 编辑区和周围影像的锐度、颗粒完全一致（这正是「看起来是同一张图」的前提）。
+        maxSize: Math.min(3072, Math.max(512, Math.round(longSide / 0.45))),
+        maxTiles: 900,
         metersPerPixel: 0.26
       }
+      // 低精度兜底：只取一张覆盖整块的低层级瓦片（约 16m/像素）。糊，但和周围
+      // 是同一套影像 —— 用户先看到「还是那片地表」，而不是一块顶点色色板。
+      // Ion 单张瓦片实测常要 5~8s，所以只请求一张，把等待压到十几秒。
+      const fastPreset = { maxSize: 256, maxTiles: 1, metersPerPixel: 20 }
+      // 中清过渡：十几张瓦片，二十来秒能看出地表纹理，比高清早两分钟。
+      const midPreset = { maxSize: 1024, maxTiles: 24, metersPerPixel: 4.0 }
+      // 先把这张低清同源影像铺上去，用户几秒后就能正常刷。
+      // 中清 / 全分辨率两版放到后台依次烘（见 `_upgradeTexture`）：
+      // 高清要两百多张瓦片、经常一两分钟，绝不能挡在这里。
       let result = null
-      // 刚进页面时影像图层可能还没 ready，取瓦片会全部落空；
-      // 这里退避重试几次，避免「第一次进来看不到地表纹理、点一下才有」。
-      for (let attempt = 0; attempt < 5 && !result; attempt++) {
-        try {
-          result = await buildImageryTexture(
+      try {
+        result = await Promise.race([
+          buildImageryTexture(
             Cesium,
             list,
             { minLng, minLat, maxLng, maxLat },
-            texPreset
+            fastPreset
+          ),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('取地表贴图超时')), 12000)
           )
-        } catch (e) {
-          // 取贴图失败不该阻断编辑，但静默吞掉会让「编辑区没贴图」查不出原因
-          if (attempt === 4) console.warn('[terrain-edit] 取地表贴图失败：', e)
-          result = null
-        }
-        if (token !== this._textureToken || this._disposed) return this
-        if (!result && attempt < 2) {
-          await new Promise((resolve) => setTimeout(resolve, 700))
-          if (token !== this._textureToken || this._disposed) return this
-        }
+        ])
+      } catch (e) {
+        console.warn('[terrain-edit] 取地表贴图失败：', e)
+        result = null
       }
-      // 期间范围又变了，丢弃这次结果
+      // 期间范围又变了 / 已销毁，丢弃这次结果
       if (token !== this._textureToken || this._disposed) return this
       if (result) {
+        this._texturePending = false
         this._texture = result
-        // 记下这次真正烘到的范围，供 `_ensureTextureCoversEdit` 判断要不要补烘。
-        // **必须在 `_rebuild()` 之前写**：重建会走一遍 `_refreshEditRegion`，
-        // 那里会拿它和掩膜范围比对，晚一步就会自己触发自己，陷入补烘循环。
+        // **必须在 `_rebuild()` 之前写**：重建会走 `_refreshEditRegion`，
+        // 那里会拿它和掩膜范围比对，晚一步就自己触发补烘循环。
         this._textureBounds = { minLng, minLat, maxLng, maxLat }
-        // 画布换了 / 被重新画过，旧的原图副本已经不可信，强制重拷一份
         this._pristineCanvas = null
         this._pristineSource = null
         this._rebuild()
-        // 新画布是干净的影像，手绘材质区域得重新画上去（原副本也会随之更新）
         this._bakeSurfacePatches()
+        void this._upgradeTexture(
+          Cesium,
+          list,
+          { minLng, minLat, maxLng, maxLat },
+          [midPreset, texPreset],
+          token
+        )
+      } else {
+        // 连一张都取不到：恢复顶点色，至少编辑功能还能用。
+        this._texturePending = false
+        if (this._surface) this._surface.visible = true
+      }
+      return this
+    },
+
+    /**
+     * 后台把低清占位贴图换成全分辨率影像。
+     * 高清版要几十张瓦片、限流时可能一两分钟，绝不能挡住用户刷地形。
+     * @private
+     */
+    async _upgradeTexture(
+      this: TerrainEditInstance & Record<string, any>,
+      Cesium: any,
+      list: any[],
+      bounds: { minLng: number; minLat: number; maxLng: number; maxLat: number },
+      preset: any,
+      token: number
+    ) {
+      if (this._upgrading || this._disposed) return this
+      this._upgrading = true
+      try {
+        // 先中清后高清：每一版到了就立刻替换，用户能逐级看到纹理变清楚
+        for (const item of (Array.isArray(preset) ? preset : [preset])) {
+          let result = null
+          try {
+            result = await buildImageryTexture(Cesium, list, bounds, item)
+          } catch (e) {
+            console.warn('[terrain-edit] 地表贴图升级失败：', e)
+            continue
+          }
+          if (token !== this._textureToken || this._disposed) return this
+          // 期间已经换成同等或更高清的图，就别把分辨率倒退回去
+          if (!result || (this._texture && this._texture.level >= result.level)) continue
+          this._texture = result
+          this._textureBounds = bounds
+          this._pristineCanvas = null
+          this._pristineSource = null
+          this._rebuild()
+          this._bakeSurfacePatches()
+          console.log('[terrain-edit] 地表贴图已升级到 level', result.level)
+        }
+      } finally {
+        this._upgrading = false
       }
       return this
     },
@@ -5212,7 +5422,7 @@ export function createTerrainEditModule() {
       })
       if (impact && impact.changed) {
         this._dirty = true
-        this._updateSurface()
+        this._scheduleSurfaceUpdate()
         // 等高线跟着笔迹实时重画（120ms 一次，折中流畅与开销）
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
         if (now - (this._lastContourAt || 0) > 120) {
@@ -5232,13 +5442,20 @@ export function createTerrainEditModule() {
       this._strokeTarget = null
       this._sprayTick = false
       this._lastContourAt = 0
+      // 停笔即取消挂起的法线 / 明暗补算，下面直接全量重算一次，避免收笔后又延迟跳变
+      if (this._normalsTimer) {
+        window.clearTimeout(this._normalsTimer)
+        this._normalsTimer = null
+      }
       // 自动推断的目标高度用完即弃，避免下一次整平沿用上一笔的旧目标
       if (this._targetAuto) {
         this._brush.targetHeight = null
         this._targetAuto = false
       }
-      if (this._dirty) {
+      if (this._dirty || this._surfaceDirty) {
         this._dirty = false
+        this._surfaceDirty = false
+        this._updateSurface()
         this._buildContours()
       }
       return this
@@ -5269,6 +5486,7 @@ export function createTerrainEditModule() {
       this._useTexture = next
       if (!next) {
         this._texture = null
+        this._texturePending = false
         this._textureBounds = null
         this._disposeSurfaceTextures()
         this._rebuild()
@@ -6192,6 +6410,7 @@ export function createTerrainEditModule() {
       this._history = []
       this._waterLevel = null
       this._texture = null
+      this._texturePending = false
       if (this._textureRefitTimer) {
         window.clearTimeout(this._textureRefitTimer)
         this._textureRefitTimer = null
@@ -6707,6 +6926,12 @@ export function createTerrainEditModule() {
         }
       }
       this._followUninstall = null
+      // 摘掉挂起的法线 / 明暗补算定时器，避免销毁后再访问已释放格网
+      if (this._normalsTimer) {
+        window.clearTimeout(this._normalsTimer)
+        this._normalsTimer = null
+      }
+      this._surfaceDirty = false
       if (typeof this._tileProgressRemove === 'function') {
         try {
           this._tileProgressRemove()

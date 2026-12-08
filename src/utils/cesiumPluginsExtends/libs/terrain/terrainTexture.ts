@@ -254,7 +254,11 @@ export async function buildImageryTexture(
   // 这里改成小并发 + 失败重试，宁可慢几百毫秒也要把瓦片拿全。
   // 小并发 + 长退避：天地图对单 IP 的并发很敏感，10 并发会被整批 429，
   // 失败的瓦片留底色，拼出来就是一块发灰的补丁。
-  const concurrency = 4
+  // 实测：Ion 单张瓦片常常要 5~8s（海外节点 + 限流），4 并发 × 4 次重试会把
+  // 一次烘焙拖到 1~4 分钟，编辑区在这段时间里只能退回顶点色 —— 屏幕上就是
+  // 一块与周围影像完全不同的矩形色板。这里把并发提到 8、重试压到 2 次，
+  // 宁可留一两张缺口（由低一级瓦片补），也要让贴图在十几秒内出现。
+  const concurrency = 8
 
   /** 把某一层的瓦片叠到画布上；返回成功 / 失败张数与实际层级 */
   const drawLayer = async (provider: any, alpha: number) => {
@@ -265,14 +269,14 @@ export async function buildImageryTexture(
     // 层级探针：pickLevel 只看「分辨率够不够」，不知道这个图层到那一级还有没有图。
     // 天地图 18 级之后、Ion 在这片区域 19 级之后都只回一张全黑瓦片，
     // 不先探一下就整层铺黑 —— 表现为「编辑区一块黑斑」或「贴图发闷」。
-    for (let probe = 0; probe < 3 && range; probe++) {
+    for (let probe = 0; probe < 2 && range; probe++) {
       const cx = Math.floor((range.x0 + range.x1) / 2)
       const cy = Math.floor((range.y0 + range.y1) / 2)
       const img = await Promise.race([
         Promise.resolve()
           .then(() => provider.requestImage(cx, cy, level))
           .catch(() => null),
-        new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 2500))
+        new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 1500))
       ])
       // 超时说明服务端在排队（限流），别再无谓降级，直接按当前层级走，
       // 失败会由下面的「整层放弃」兜住
@@ -314,7 +318,7 @@ export async function buildImageryTexture(
     // 剩下的几十张不必再挨个重试 —— 之前天地图被封时，这一层白白拖了十几秒。
     let dead = false
     const drawTile = async (task: (typeof tasks)[number]) => {
-      for (let attempt = 0; attempt < 4; attempt++) {
+      for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const image: any = await Promise.resolve().then(() =>
             provider.requestImage(task.x, task.y, level)
@@ -335,10 +339,10 @@ export async function buildImageryTexture(
         // 整层已经确定取不到：不再重试，直接记失败
         if (ok === 0 && bad >= 1) break
         // 退避：429 / 网络抖动都能靠这一下缓过来
-        await new Promise((r) => setTimeout(r, 200 * (attempt + 1)))
+        await new Promise((r) => setTimeout(r, 120 * (attempt + 1)))
       }
       bad++
-      if (ok === 0 && bad >= 3) dead = true
+      if (ok === 0 && bad >= 2) dead = true
     }
     const worker = async () => {
       while (cursor < tasks.length && !dead) {

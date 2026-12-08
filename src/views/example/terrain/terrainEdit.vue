@@ -175,10 +175,10 @@ export default {
       terrainReady: false,
       showContour: false,
       useTexture: true,
-      cutSurface: false,
+      cutSurface: true,
       targetHeight: null,
       activeTemplate: null,
-      brush: { mode: 'lower', radius: 12, maxDelta: 3 },
+      brush: { mode: 'lower', radius: 60, maxDelta: 3 },
       stats: null,
       /* 材质替换：贴图直接从本地选，不内置素材，避免仓库里塞几 MB 的图 */
       materialTileSize: 30,
