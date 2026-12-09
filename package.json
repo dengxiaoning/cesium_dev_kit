@@ -1,6 +1,6 @@
 {
   "name": "cesium_dev_kit",
-  "version": "1.10.3",
+  "version": "1.10.4",
   "description": "A Cesium development kit: plotting, measurement, analysis, custom materials/primitives, sensors, heatmap, effects and more.",
   "keywords": [
     "cesium",

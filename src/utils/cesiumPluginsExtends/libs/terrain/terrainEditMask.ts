@@ -41,6 +41,21 @@ export interface EditMaskOptions {
    * 传羽化带宽对应的格数即可（旧实现用内缩 10 格的矩形，效果相同）。
    */
   marginCells?: number
+  /**
+   * 复用上次结果里的缓冲（`result.buffers`）。
+   *
+   * 600 段格网每次掩膜要分配 4 张共约 4MB 的数组；拖拽期每帧重算时
+   * 这些分配会变成持续的 GC 压力。传入后只做 `fill(0)` 再写，不改入参高度场。
+   */
+  reuse?: EditMaskBuffers | null
+}
+
+/** 可跨次调用复用的掩膜缓冲 */
+export interface EditMaskBuffers {
+  alpha: Float32Array
+  cells: Uint8Array
+  clipCells: Uint8Array
+  dist: Float32Array
 }
 
 /** 格坐标范围（含端点） */
@@ -68,6 +83,8 @@ export interface EditMaskResult {
    * 可能有多个环（多笔互不相连的编辑）。
    */
   rings: Array<Array<[number, number]>>
+  /** 可传给下次调用 `reuse` 的缓冲 */
+  buffers: EditMaskBuffers
 }
 
 const INF = 1e6
@@ -178,20 +195,35 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
   const inset = clampInt(options.clipInsetCells, 1, 0, 16)
   const margin = clampInt(options.marginCells, 0, 0, 512)
   const count = stride * stride
+  const cellCount = segments * segments
   const current = options.current
   const base = options.base
   const inside = options.inside || null
+  const reuse = options.reuse || null
 
-  const alpha = new Float32Array(count)
-  const cells = new Uint8Array(segments * segments)
-  const clipCells = new Uint8Array(segments * segments)
-  const dist = new Float32Array(count)
+  const alpha = reuse && reuse.alpha.length === count ? reuse.alpha : new Float32Array(count)
+  const cells = reuse && reuse.cells.length === cellCount ? reuse.cells : new Uint8Array(cellCount)
+  const clipCells =
+    reuse && reuse.clipCells.length === cellCount ? reuse.clipCells : new Uint8Array(cellCount)
+  const dist = reuse && reuse.dist.length === count ? reuse.dist : new Float32Array(count)
+  alpha.fill(0)
+  cells.fill(0)
+  clipCells.fill(0)
   dist.fill(INF)
+  const buffers: EditMaskBuffers = { alpha, cells, clipCells, dist }
 
   const insideAt = (i: number) => (inside ? inside[i] !== 0 : true)
 
-  // 1. 标出「被刷动过」的格：四角任一高差超过阈值就算
+  const fadeTo = pad + fade
+
+  // 1. 标出「被刷动过」的格：四角任一高差超过阈值就算。
+  //    顺便记下笔迹范围：后面的距离变换 / alpha / 洞口只需在这个范围外扩
+  //    `fadeTo` 内计算 —— 600 段格网上这能把三遍全格网扫描降到几十格见方。
   let moved = 0
+  let movedMinR = segments
+  let movedMaxR = -1
+  let movedMinC = segments
+  let movedMaxC = -1
   for (let r = 0; r < segments; r++) {
     for (let c = 0; c < segments; c++) {
       const i = r * stride + c
@@ -209,14 +241,30 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
       dist[i2] = 0
       dist[i3] = 0
       moved++
+      if (r < movedMinR) movedMinR = r
+      if (r > movedMaxR) movedMaxR = r
+      if (c < movedMinC) movedMinC = c
+      if (c > movedMaxC) movedMaxC = c
     }
   }
 
-  if (!moved) return { alpha, active: false, range: null, cells, clipCells, rings: [] }
+  if (!moved) return { alpha, active: false, range: null, cells, clipCells, rings: [], buffers }
 
-  // 2. 两遍切比雪夫距离变换（单位：格）
-  for (let r = 0; r <= segments; r++) {
-    for (let c = 0; c <= segments; c++) {
+  // 顶点范围（含端点）与格范围：距离超过 fadeTo 的地方 alpha 恒为 0，
+  // 没必要参与后续扫描。
+  const vRow0 = Math.max(0, movedMinR - fadeTo)
+  const vRow1 = Math.min(segments, movedMaxR + 1 + fadeTo)
+  const vCol0 = Math.max(0, movedMinC - fadeTo)
+  const vCol1 = Math.min(segments, movedMaxC + 1 + fadeTo)
+  const cRow0 = vRow0
+  const cRow1 = Math.min(segments - 1, vRow1 - 1)
+  const cCol0 = vCol0
+  const cCol1 = Math.min(segments - 1, vCol1 - 1)
+
+  // 2. 两遍切比雪夫距离变换（单位：格），只扫笔迹附近。
+  //    范围外的 dist 保持 INF —— 那些顶点离笔迹一定超过 fadeTo。
+  for (let r = vRow0; r <= vRow1; r++) {
+    for (let c = vCol0; c <= vCol1; c++) {
       const i = r * stride + c
       let d = dist[i]
       if (c > 0 && dist[i - 1] + 1 < d) d = dist[i - 1] + 1
@@ -228,8 +276,8 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
       dist[i] = d
     }
   }
-  for (let r = segments; r >= 0; r--) {
-    for (let c = segments; c >= 0; c--) {
+  for (let r = vRow1; r >= vRow0; r--) {
+    for (let c = vCol1; c >= vCol0; c--) {
       const i = r * stride + c
       let d = dist[i]
       if (c < segments && dist[i + 1] + 1 < d) d = dist[i + 1] + 1
@@ -243,13 +291,12 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
   }
 
   // 3. alpha：平台 + 渐隐；块最外圈 margin 格直接归零（那里是块面的羽化带，挖洞会透空）
-  const fadeTo = pad + fade
   let minR = segments
   let maxR = -1
   let minC = segments
   let maxC = -1
-  for (let r = 0; r <= segments; r++) {
-    for (let c = 0; c <= segments; c++) {
+  for (let r = vRow0; r <= vRow1; r++) {
+    for (let c = vCol0; c <= vCol1; c++) {
       const i = r * stride + c
       if (!insideAt(i)) continue
       if (margin > 0 && (r < margin || c < margin || r > segments - margin || c > segments - margin)) {
@@ -261,8 +308,8 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
     }
   }
   let visible = 0
-  for (let r = 0; r < segments; r++) {
-    for (let c = 0; c < segments; c++) {
+  for (let r = cRow0; r <= cRow1; r++) {
+    for (let c = cCol0; c <= cCol1; c++) {
       const i = r * stride + c
       const a = Math.max(alpha[i], alpha[i + 1], alpha[i + stride], alpha[i + stride + 1])
       if (a <= 0) continue
@@ -274,7 +321,7 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
       if (c > maxC) maxC = c
     }
   }
-  if (!visible) return { alpha, active: false, range: null, cells, clipCells, rings: [] }
+  if (!visible) return { alpha, active: false, range: null, cells, clipCells, rings: [], buffers }
 
   // 4. 洞口：四角都在「平台再内缩 inset 格」以内的格，且避开块边界羽化带。
   //    内缩是为了让洞边一定压在 alpha=1 的区域里，渐隐带底下仍保留真实地形。
@@ -282,9 +329,9 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
   for (let attempt = inset; attempt >= 0 && !clipCount; attempt--) {
     clipCells.fill(0)
     const limit = pad - attempt
-    for (let r = 0; r < segments; r++) {
+    for (let r = cRow0; r <= cRow1; r++) {
       if (margin > 0 && (r < margin || r > segments - 1 - margin)) continue
-      for (let c = 0; c < segments; c++) {
+      for (let c = cCol0; c <= cCol1; c++) {
         if (margin > 0 && (c < margin || c > segments - 1 - margin)) continue
         const i = r * stride + c
         const d = Math.max(dist[i], dist[i + 1], dist[i + stride], dist[i + stride + 1])
@@ -304,6 +351,7 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
     range: { minR: Math.max(0, minR), maxR, minC: Math.max(0, minC), maxC },
     cells,
     clipCells,
-    rings: clipCount ? traceMaskRings(clipCells, segments) : []
+    rings: clipCount ? traceMaskRings(clipCells, segments) : [],
+    buffers
   }
 }

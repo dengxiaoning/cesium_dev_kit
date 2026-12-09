@@ -171,6 +171,34 @@ describe('buildEditMask', () => {
   })
 })
 
+describe('buildEditMask 复用缓冲', () => {
+  it('reuse 的结果与新建缓冲一致，且后续高度变化会正确刷新', () => {
+    const grid = flatGrid(24)
+    sinkCellBlock(grid, 8, 12, 8, 12, 30)
+    const opts = { ...grid, padCells: 2, fadeCells: 2, clipInsetCells: 1 }
+    const fresh = buildEditMask(opts)
+    const freshAlpha = Array.from(fresh.alpha)
+    const freshCells = Array.from(fresh.cells)
+    const reused = buildEditMask({ ...opts, reuse: fresh.buffers })
+    expect(reused.alpha).toBe(fresh.buffers.alpha)
+    expect(reused.cells).toBe(fresh.buffers.cells)
+    expect(reused.clipCells).toBe(fresh.buffers.clipCells)
+    expect(reused.active).toBe(fresh.active)
+    expect(Array.from(reused.alpha)).toEqual(freshAlpha)
+    expect(Array.from(reused.cells)).toEqual(freshCells)
+    expect(reused.rings.length).toBe(fresh.rings.length)
+    expect(reused.range).toEqual(fresh.range)
+
+    // 再刷一处：复用后旧内容必须清干净，只反映新的笔迹
+    sinkCellBlock(grid, 18, 20, 18, 20, 25)
+    const again = buildEditMask({ ...opts, reuse: reused.buffers })
+    expect(again.range!.minR).toBeLessThan(8)
+    expect(again.range!.maxR).toBeGreaterThanOrEqual(20)
+    expect(again.cells[8 * grid.segments + 8]).toBe(1)
+    expect(again.cells[18 * grid.segments + 18]).toBe(1)
+  })
+})
+
 describe('traceMaskRings', () => {
   it('单个格给出一圈 4 个拐点', () => {
     const mask = new Uint8Array(3 * 3)

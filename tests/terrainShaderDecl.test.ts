@@ -132,11 +132,44 @@ describe('地表影像烘焙与采样约束', () => {
     expect(body).toMatch(/tex\.anisotropy\s*=/)
   })
 
-  it('陡壁接管块只在影像模式下注入，且带坡度门控', () => {
+  it('陡壁取色一律走 teRegionTone，不再按 vMapUv 采影像', () => {
+    const earth = constant(source, 'EARTH_APPLY_GLSL')
+    const steep = constant(source, 'STEEP_TONE_GLSL')
+    // vMapUv 是平面经纬度投影：立面沿墙高方向 v 几乎不变，同一列像素被
+    // 拉满整面墙，任何按它采的影像（即便带 LOD 偏移）都还是竖向条纹。
+    for (const glsl of [earth, steep]) {
+      expect(glsl).not.toMatch(/texture2D\(map,\s*vMapUv/)
+      expect(glsl).toMatch(/teRegionTone\(map\)/)
+    }
+    // 过渡带里残留的原影像也要按开挖量混向区域色调
+    expect(earth).toMatch(/diffuseColor\.rgb\s*=\s*mix\([^;]*regionTone[^;]*teAmt/)
+  })
+
+  it('区域平均色用固定 UV 取，与片元位置无关（结构上不可能有竖条）', () => {
+    const glsl = constant(source, 'EARTH_COMMON_GLSL')
+    // sampler 走参数，避免注入点早于 map uniform 声明导致编译失败
+    expect(glsl).toMatch(/vec3\s+teRegionTone\s*\(\s*sampler2D\s+\w+\s*\)\s*\{/)
+    // 函数体内不能按 vMapUv 采样（注释里提到这个名词不算）
+    expect(glsl).not.toMatch(/texture2D\([^)]*vMapUv/)
+    // 固定 UV + 深 LOD，且多点取样避免单点落在道路/阴影上
+    const samples = glsl.match(/texture2D\(\w+,\s*vec2\(0\.\d+,\s*0\.\d+\),\s*[\d.]+\)/g) || []
+    expect(samples.length).toBeGreaterThanOrEqual(3)
+    for (const s of samples) {
+      // 取采样串末尾的 LOD 偏移，不要误取 vec2 里的坐标
+      const bias = Number(s.match(/,\s*([\d.]+)\)$/)![1])
+      expect(bias).toBeGreaterThanOrEqual(8)
+    }
+  })
+
+  it('陡壁接管只按坡度门控，不再要求 vMoved（接缝立面 moved=0）', () => {
     const glsl = constant(source, 'STEEP_TONE_GLSL')
     expect(glsl).toMatch(/vSteep/)
-    expect(glsl).toMatch(/vMoved/)
     // 缓坡必须继续用原影像：门槛落在 45°(tan=1) 之后，不能是 0
     expect(glsl).toMatch(/smoothstep\(\s*1\.0\s*-/)
+    // 旧实现把接管权重乘上 smoothstep(0.06, 0.4, vMoved)，
+    // 编辑块与真实地形的接缝竖直面 moved=0 会被整段跳过，
+    // map_fragment 用 vMapUv 采出的竖条影像就直接留在屏幕上。
+    expect(glsl).not.toMatch(/teSteepW\s*=[\s\S]*?\*\s*smoothstep\(0\.06,\s*0\.4,\s*vMoved\)/)
+    expect(glsl).not.toMatch(/smoothstep\(0\.06,\s*0\.4,\s*vMoved\)/)
   })
 })

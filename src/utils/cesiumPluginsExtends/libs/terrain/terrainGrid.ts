@@ -1190,6 +1190,8 @@ function relaxTalus(
  */
 export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): TerrainBrushImpact | null {
   const mode = options.mode
+  /** 整平：平台就是目标标高本身，过渡带不能按原地形落差展开 */
+  const isLevel = mode === 'level'
   const radius = Math.max(0.5, options.radius)
   const strength = clamp(options.strength ?? DEFAULT_BRUSH_RATE, 0.01, 1)
   const step = Math.max(0.01, options.maxDelta ?? 4)
@@ -1260,7 +1262,8 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
   const row1 = Math.min(grid.stride - 1, Math.ceil((options.lat + radiusDegLat - b.minLat) / grid.dLat))
 
   let relief = 0
-  if (mode !== 'smooth') {
+  // 整平不需要按落差展开坡宽（见下面 skirt 的注释），省掉这一圈扫描。
+  if (mode !== 'smooth' && !isLevel) {
     for (let row = row0; row <= row1; row++) {
       const dz = (b.minLat + row * grid.dLat - options.lat) * METERS_PER_DEG_LAT
       for (let col = col0; col <= col1; col++) {
@@ -1281,12 +1284,23 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
   // 30%，平台只剩 69%，笔刷看上去像个碗；而笔刷给人的预期是「大半个圈都是平的」。
   // 0.9 让平台保住大半圈，坡面相应陡到 ~48°（深挖被 0.7 倍半径封顶后 ~55°），
   // 仍是一条连续坡面 —— 网格能表达，也不会出现一格高的竖直幕布。
-  const depthBand = mode === 'smooth' ? 0 : relief * 0.9
-  const skirt = clamp(
-    Math.max(step * BRUSH_WALL_PER_STEP, cellSpan, depthBand),
-    cellSpan,
-    Math.max(cellSpan, radius * 0.7)
-  )
+  const depthBand = mode === 'smooth' || isLevel ? 0 : relief * 0.9
+  // 整平的过渡带固定为半径的 8%~15%（下限一格多）：
+  // 挖 / 填时按落差展开是为了让深坑壁不变成一格高的幕布，但整平的落差来自
+  // 原地形本身，照搬会把平台吃掉 —— 60m 笔刷刷在 2m/m 的坡上，旧实现算出的
+  // skirt 顶到 42m，0.9R 的硬度只剩 18m 核心，看起来就是「整平没生效」。
+  // 固定窄壁既保住平台，又给网格留出一条能被表达的坡面。
+  const skirt = isLevel
+    ? clamp(
+        Math.max(step * BRUSH_WALL_PER_STEP, cellSpan, radius * 0.08),
+        cellSpan,
+        Math.max(cellSpan, radius * 0.15)
+      )
+    : clamp(
+        Math.max(step * BRUSH_WALL_PER_STEP, cellSpan, depthBand),
+        cellSpan,
+        Math.max(cellSpan, radius * 0.7)
+      )
   /**
    * 一次落笔「向上垫」的最大高差（米）。
    *
@@ -1299,7 +1313,9 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
    * 111.8m、而上限正好 108m，坑心就被整片跳过、只留下塌方坡一格格削出来的
    * 台阶（步长恒等于 maxDrop = cellM·tan34°），看着像坑底套了一圈同心台地。
    */
-  const padLimit = Math.max(radius * 0.6, cellM * 8)
+  // 整平的目标标高就是用户要的平台高度：低处必须填到这个高度，不能被
+  // 「怕凭空长出悬空台子」的限高拦掉；这道限高只针对拖过山谷的挖 / 填笔刷。
+  const padLimit = isLevel ? Infinity : Math.max(radius * 0.6, cellM * 8)
   // 平台半径：硬边比例压出来的核心圈，但必须给过渡带留出位置。
   // 平滑模式没有「平台」，仍是整圆软衰减，只是过渡更缓。
   const isSmooth = mode === 'smooth'
@@ -1537,15 +1553,22 @@ export function niceContourInterval(span: number, targetLines = 12): number {
  * @param grid - 格网
  * @param interval - 等高距（米）
  * @param heights - 高度数组，默认 `grid.current`
+ * @param bounds - 只扫描该格范围（含端点）。拖拽期等高线只画在编辑区，
+ *   传掩膜范围可把全格网扫描降为局部扫描（600 段格网从 ~67ms 降到几毫秒）。
  * @returns 扁平的线段数组，每 4 个数一条线段
  */
 export function buildContourSegments(
   grid: TerrainGrid,
   interval: number,
-  heights: Float32Array = grid.current
+  heights: Float32Array = grid.current,
+  bounds?: { minRow: number; maxRow: number; minCol: number; maxCol: number } | null
 ): Float32Array {
   const step = interval > 0 ? interval : 5
   const stride = grid.stride
+  const rowStart = bounds ? Math.max(0, Math.floor(bounds.minRow)) : 0
+  const rowEnd = bounds ? Math.min(grid.segments - 1, Math.ceil(bounds.maxRow)) : grid.segments - 1
+  const colStart = bounds ? Math.max(0, Math.floor(bounds.minCol)) : 0
+  const colEnd = bounds ? Math.min(grid.segments - 1, Math.ceil(bounds.maxCol)) : grid.segments - 1
   const out: number[] = []
 
   const pushPoint = (edge: number, row: number, col: number, t: number) => {
@@ -1556,8 +1579,8 @@ export function buildContourSegments(
     else out.push(row + t, col)
   }
 
-  for (let row = 0; row < grid.segments; row++) {
-    for (let col = 0; col < grid.segments; col++) {
+  for (let row = rowStart; row <= rowEnd; row++) {
+    for (let col = colStart; col <= colEnd; col++) {
       const a = row * stride + col
       const b = a + 1
       const c = a + stride

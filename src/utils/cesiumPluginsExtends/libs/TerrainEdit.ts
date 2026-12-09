@@ -83,6 +83,24 @@ const SPRAY_INTERVAL = 140
 const SPRAY_IDLE = 250
 
 /**
+ * 拖拽期间编辑掩膜的最快重算间隔（毫秒）。
+ *
+ * `buildEditMask` 要扫完整张格网并跑两遍距离变换，600 段格网实测 30~100ms；
+ * 原先每次 mousemove 都重算，主线程直接被占满，表现就是「拖着卡」。
+ * 顶点位置仍然每次落笔都回写，高度不会滞后；掩膜 / 挖洞轮廓在 90ms 内跟上即可，
+ * 收笔时再无条件重算一遍（见 `endStroke`）。
+ */
+const MASK_REFRESH_MS = 90
+
+/**
+ * 拖拽期间等高线重算间隔（毫秒）。
+ *
+ * `buildContourSegments` 遍历全格网，600 段实测约 67ms；120ms 一次会占掉
+ * 一半主线程。限制到 260ms 一次，配合局部范围扫描（见 `_buildContours`）。
+ */
+const CONTOUR_REFRESH_MS = 260
+
+/**
  * 指针移动时，每走过这么远才施加一次（按笔刷半径的比例算）。
  *
  * 不能「每次 mousemove 都施加」：鼠标 16ms 报一次位置，慢慢拖时几十次都落在
@@ -157,6 +175,33 @@ float teFbm(vec3 p) {
   }
   return sum;
 }
+
+/**
+ * 「这一带的平均土色」——陡壁取色专用，刻意与片元位置无关。
+ *
+ * 立面沿墙高方向 vMapUv.y 几乎不变，任何按 vMapUv 采出来的影像都是
+ * 同一列像素被摊满整面墙：竖条纹就是这么来的，加大 LOD 偏移也只是把
+ * 细条变成宽条，方向性还在。这里把 UV 固定成贴图上的几个常量点、配深 LOD
+ * 取整片影像的均值，结果对所有片元都是一个常数（只随整张烘焙影像变化），
+ * 再由调用方叠各向同性的 3D 噪声，就不会出现任何方向的条纹。
+ *
+ * 多点取样是为了不让单个固定点恰好落在道路 / 阴影上把整面墙染偏；
+ * 即使运行时的 LOD 偏移被驱动截断，拿到的仍是固定色而非拉丝影像。
+ *
+ * sampler 走参数而不是直接引用全局 map：这段注入在 common 之后、
+ * 而 map uniform 要等更靠后的 map_pars_fragment 才声明，直接写会在编译期报
+ * 「未声明的标识符」（与既有 teTriplanar 用同一手法）。
+ *
+ * 注意：GLSL 常量由测试按首个反引号截取，这段注释里不能出现反引号。
+ */
+vec3 teRegionTone(sampler2D tex) {
+  vec3 c = texture2D(tex, vec2(0.50, 0.50), 12.0).rgb;
+  c += texture2D(tex, vec2(0.25, 0.25), 12.0).rgb;
+  c += texture2D(tex, vec2(0.75, 0.25), 12.0).rgb;
+  c += texture2D(tex, vec2(0.25, 0.75), 12.0).rgb;
+  c += texture2D(tex, vec2(0.75, 0.75), 12.0).rgb;
+  return c * 0.2;
+}
 `
 
 const EARTH_APPLY_GLSL = `
@@ -189,9 +234,14 @@ const EARTH_APPLY_GLSL = `
     // 借一点当地地表色相：挖在城市里偏暖、挖在草坡上偏绿，
     // 免得整块坑壁像一块灰色补丁贴上去
   #ifdef USE_MAP
-    vec3 localTone = texture2D(map, vMapUv, 2.0).rgb;
-    float toneLum = max(dot(localTone, vec3(0.299, 0.587, 0.114)), 0.04);
-    rock *= mix(vec3(1.0), localTone / toneLum, 0.34);
+    // 断面只需要「这一带的平均土色」，不需要被拉长的影像细节：
+    // teRegionTone() 用固定 UV 取色，与片元位置无关，不会带竖向条纹。
+    // teAmt < 1 的过渡带里残留的原影像也按开挖量混向它，
+    // 避免「半影像半岩土」的拉丝过渡。
+    vec3 regionTone = teRegionTone(map);
+    diffuseColor.rgb = mix(diffuseColor.rgb, regionTone, teAmt * 0.9);
+    float toneLum = max(dot(regionTone, vec3(0.299, 0.587, 0.114)), 0.04);
+    rock *= mix(vec3(1.0), regionTone / toneLum, 0.34);
   #endif
 
     // 碎屑的凹凸：用噪声沿光照方向的差分当微法线，近看才有「土石」的颗粒感
@@ -312,21 +362,24 @@ vec3 teMaterialColor(sampler2D tex, vec2 uv, vec3 p, vec3 n, vec2 scale, float p
  *   所以坑沿不会出现「另一张贴图」的分界；
  * - 细节用按**真实米**取的三维噪声（各向同性），粒度与影像上的碎斑同量级，
  *   坡面不会被拉成条，也不会像塑料板；
- * - 权重同时受坡度（vSteep）与挖填量（vMoved）门控：没动过的天然陡崖、
- *   缓坡、平台与坑底，仍然原样输出影像，像素级不变。
+ * - 权重只受坡度（vSteep）门控，**不再要求挖填量**：编辑块与真实地形
+ *   的接缝处会形成一圈立起来的竖直面，那些顶点 `moved = 0`（`aCut` /
+ *   `vMoved` 都是 0），却是坡度最陡、俯视影像被拉得最厉害的地方。
+ *   早先用 `vMoved` / `aCut` 门控时这圈立面会被整段跳过，`map_fragment`
+ *   用 `vMapUv` 原样采出的竖条影像直接留在屏幕上 —— 就是那块「带硬直边、
+ *   和周围融不到一起的板子」。缓坡、平台与坑底仍因 vSteep 低而原样输出。
  */
 const STEEP_TONE_GLSL = `
 {
   // 1.0 = 45°、2.2 = 65°：缓坡上影像只是微微被压扁，不需要接管；
   // 越过 65° 之后俯视采样已经没有任何可用信息，必须完全换成衍生色。
   // teAa 按像素宽度抹开封接线，否则分界处会有一圈硬边。
-  float teSteepW = smoothstep(1.0 - teAa, 2.2 + teAa, vSteep)
-    * smoothstep(0.06, 0.4, vMoved);
+  float teSteepW = smoothstep(1.0 - teAa, 2.2 + teAa, vSteep);
   if (teSteepW > 0.001) {
-    // 带 LOD 偏移采样 = 取「该点附近几十米的平均色」。
-    // 用平均色而不是单点色，是因为墙上一格的横向跨度远大于影像像元，
-    // 单点色会让整面墙比周围亮/暗一档。
-    vec3 teSteepC = texture2D(map, vMapUv, 3.0).rgb;
+    // 取「这一带的平均土色」，且刻意不用 vMapUv：立面沿墙高方向 v 几乎
+    // 不变，任何按 vMapUv 采的影像（哪怕带 LOD 偏移）都还是同一列被拉满
+    // 整面墙。改用一个与片元位置无关的区域平均色，从根上不带竖条。
+    vec3 teSteepC = teRegionTone(map);
     // 各向同性颗粒：按局部米坐标取噪声，不随坡长拉伸。
     // 远景按像素覆盖量淡出，避免细噪声糊成一层毛毡。
     float tePx = max(fwidth(vLocalPos.x), max(fwidth(vLocalPos.y), fwidth(vLocalPos.z)));
@@ -1575,6 +1628,9 @@ export function createTerrainEditModule() {
     this._localXZ = null
     this._baseColors = null
     this._lastContourAt = 0
+    this._lastMaskRefreshAt = 0
+    // buildEditMask 的复用缓冲：拖拽期每帧重建掩膜，避免反复分配 MB 级数组
+    this._maskBuffers = null
     this._up = null
     // 经度 / 纬度方向在 three 局部坐标中的单位向量：把顶点法线分解成
     // 「东西 / 南北 / 上下」三个分量，用于陡壁贴图的弧长展开（见 _updateSurfaceUVs）
@@ -3413,9 +3469,11 @@ export function createTerrainEditModule() {
         fadeCells: EDIT_MASK_FADE_CELLS,
         clipInsetCells: EDIT_MASK_CLIP_INSET,
         // 块最外圈是羽化带（半透明），那里不显示也不挖洞，否则洞会挖到羽化带上透空
-        marginCells: Math.max(1, Math.ceil(this._clipInsetMeters() / cellM))
+        marginCells: Math.max(1, Math.ceil(this._clipInsetMeters() / cellM)),
+        reuse: this._maskBuffers
       })
-      ;(alpha as Float32Array).set(mask.alpha)
+      this._maskBuffers = mask.buffers
+    ;(alpha as Float32Array).set(mask.alpha)
       this._editActive = mask.active
       this._editRange = mask.range
       this._editCells = mask.active ? mask.cells : null
@@ -4001,11 +4059,22 @@ export function createTerrainEditModule() {
         this._stepHeight > 0
           ? this._stepHeight
           : niceContourInterval(Math.max(1, stats.maxHeight - stats.minHeight), 26)
-      const segs = buildContourSegments(grid, interval, grid.current)
+      // 只扫编辑区附近：600 段全格网跑一遍 marching squares 约 67ms，
+      // 而笔迹通常只占几十格见方。range 是同一次掩膜的 alpha 范围，
+      // 向外多留一格给边界格，结果不变但耗时降一个量级。
+      const range = this._editRange
+      const scanBounds = range
+        ? {
+            minRow: Math.max(0, range.minR - 1),
+            maxRow: Math.min(grid.segments - 1, range.maxR + 1),
+            minCol: Math.max(0, range.minC - 1),
+            maxCol: Math.min(grid.segments - 1, range.maxCol + 1)
+          }
+        : null
+      const segs = buildContourSegments(grid, interval, grid.current, scanBounds)
       if (!segs.length) return this
 
       const cells: Uint8Array | null = this._editCells || null
-      const range = this._editRange
       const margin = EDIT_PLATEAU_CELLS
       const segCount = grid.segments
       // 等高线只画在编辑过的格上：按格掩膜判断（包围盒会让一笔斜刷拉出整块矩形轮廓）
@@ -4155,9 +4224,14 @@ export function createTerrainEditModule() {
       this._surfaceDirty = false
       if (!this._surface || !this._grid) return this
       if (this._stroking) {
-        // 拖拽期：只回写位置与编辑掩膜，法线 / 明暗挂起，停顿或收笔后补算
+        // 拖拽期：顶点位置每次都回写（高度不滞后），但编辑掩膜是全格网操作，
+        // 按节拍重算即可；法线 / 明暗继续挂起，停顿或收笔后补算。
         this._updateSurfacePositions()
-        this._refreshEditRegion(this._surface.geometry)
+        const now = nowMs()
+        if (now - (this._lastMaskRefreshAt || 0) >= MASK_REFRESH_MS) {
+          this._lastMaskRefreshAt = now
+          this._refreshEditRegion(this._surface.geometry)
+        }
         this._armNormalsTimer()
         return this
       }
@@ -5371,6 +5445,9 @@ export function createTerrainEditModule() {
       this._strokeBase = new Float32Array(this._grid.current)
       this._strokeTarget = null
       this._sprayTick = false
+      // 新的一笔第一次落笔就刷新掩膜 / 等高线，不等节流窗口
+      this._lastMaskRefreshAt = 0
+      this._lastContourAt = 0
       this._popStrokeSnapshot()
       return this
     },
@@ -5425,7 +5502,7 @@ export function createTerrainEditModule() {
         this._scheduleSurfaceUpdate()
         // 等高线跟着笔迹实时重画（120ms 一次，折中流畅与开销）
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
-        if (now - (this._lastContourAt || 0) > 120) {
+        if (now - (this._lastContourAt || 0) > CONTOUR_REFRESH_MS) {
           this._lastContourAt = now
           this._buildContours()
         }
@@ -5442,6 +5519,7 @@ export function createTerrainEditModule() {
       this._strokeTarget = null
       this._sprayTick = false
       this._lastContourAt = 0
+      this._lastMaskRefreshAt = 0
       // 停笔即取消挂起的法线 / 明暗补算，下面直接全量重算一次，避免收笔后又延迟跳变
       if (this._normalsTimer) {
         window.clearTimeout(this._normalsTimer)

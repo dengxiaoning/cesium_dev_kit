@@ -53,7 +53,7 @@
 
       <div class="slider">
         <label>台阶落差 <b>{{ brush.maxDelta }} m</b></label>
-        <input type="range" min="1" max="20" step="1" v-model.number="brush.maxDelta" @input="syncBrush" />
+        <input type="range" min="0.5" max="20" step="0.5" v-model.number="brush.maxDelta" @input="syncBrush" />
         <span class="hint">每刷一级的落差；按住左键不放会逐级下挖，拖动沿轨迹刷出平底平台</span>
       </div>
 
@@ -178,7 +178,7 @@ export default {
       cutSurface: true,
       targetHeight: null,
       activeTemplate: null,
-      brush: { mode: 'lower', radius: 60, maxDelta: 3 },
+      brush: { mode: 'lower', radius: 10, maxDelta: 3 },
       stats: null,
       /* 材质替换：贴图直接从本地选，不内置素材，避免仓库里塞几 MB 的图 */
       materialTileSize: 30,
