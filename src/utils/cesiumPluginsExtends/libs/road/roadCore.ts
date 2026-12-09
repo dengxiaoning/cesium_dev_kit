@@ -814,8 +814,37 @@ export function laneOffsetPoints(points: RoadLngLat[], offsetMeters: number): Ro
 }
 
 /**
+ * 只替换指定控制点的经纬度 / 高程，保留 `curve` 与 `tangent` 等附加属性。
+ *
+ * 地图手柄拖拽时拾取结果只有坐标，直接覆盖整个点会把用户调好的切线与弧度抹掉，
+ * 样条随即回退到默认走向；这里统一走「只改位置」的写入路径。不修改入参。
+ */
+export function setPointPosition(
+  points: RoadLngLat[],
+  index: number,
+  position: RoadLngLat
+): RoadLngLat[] {
+  if (!Array.isArray(points)) return []
+  const out = points.map((p) => ({ ...p }))
+  if (!Number.isInteger(index) || index < 0 || index >= out.length) return out
+  if (!position || !isFiniteNumber(position.lng) || !isFiniteNumber(position.lat)) return out
+  const prev = out[index]
+  const next: RoadLngLat = { lng: position.lng, lat: position.lat }
+  if (isFiniteNumber(position.height)) next.height = position.height
+  else if (isFiniteNumber(prev.height)) next.height = prev.height
+  if (isFiniteNumber(prev.curve)) next.curve = prev.curve
+  const t = prev.tangent
+  if (t && isFiniteNumber(t.lng) && isFiniteNumber(t.lat)) {
+    next.tangent = { lng: t.lng, lat: t.lat }
+  }
+  out[index] = next
+  return out
+}
+
+/**
  * 整体平移一组控制点（经纬度增量）。
- * `dHeight` 可选，缺省保留原高程；不修改入参。
+ * `dHeight` 可选，缺省保留原高程；`curve` 保留，切线作为相对偏移保持不变。
+ * 不修改入参。
  */
 export function translatePoints(
   points: RoadLngLat[],
@@ -834,13 +863,20 @@ export function translatePoints(
     } else if (dh !== undefined) {
       out.height = dh
     }
+    if (isFiniteNumber(p.curve)) out.curve = p.curve
+    const t = p.tangent
+    if (t && isFiniteNumber(t.lng) && isFiniteNumber(t.lat)) {
+      out.tangent = { lng: t.lng, lat: t.lat }
+    }
     return out
   })
 }
 
 /**
  * 绕指定中心在局部平面内旋转控制点（角度制，逆时针为正）。
- * 基于中心纬度做米平面投影，旋转后再还原经纬度；不修改入参。
+ * 基于中心纬度做米平面投影，旋转后再还原经纬度；`curve` 保留，
+ * 显式切线作为相对向量按同角度旋转，保证切线杆仍指向原来的道路方向。
+ * 不修改入参。
  */
 export function rotatePoints(
   points: RoadLngLat[],
@@ -868,6 +904,12 @@ export function rotatePoints(
     const lnglat = unprojectMeters(c.x + rx, c.y + ry, refLat)
     const out: RoadLngLat = { lng: lnglat.lng, lat: lnglat.lat }
     if (typeof p.height === 'number') out.height = p.height
+    if (isFiniteNumber(p.curve)) out.curve = p.curve
+    const t = p.tangent
+    if (t && isFiniteNumber(t.lng) && isFiniteNumber(t.lat)) {
+      const tv = projectMeters(t, p.lat)
+      out.tangent = unprojectMeters(tv.x * cos - tv.y * sin, tv.x * sin + tv.y * cos, p.lat)
+    }
     return out
   })
 }

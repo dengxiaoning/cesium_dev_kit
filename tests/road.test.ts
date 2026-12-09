@@ -23,6 +23,7 @@ import {
   clampCurve,
   clampTangent,
   defaultTangent,
+  setPointPosition,
   findNearestSegmentIndex,
   insertPointAt,
   clampTangentByGeometry,
@@ -686,6 +687,52 @@ describe('roadCore 纯函数', () => {
     expect(pts[0].lng).toBeCloseTo(104.06, 8)
   })
 
+  it('setPointPosition 只改坐标，保留 curve / tangent / height', () => {
+    const pts = [
+      {
+        lng: 104.06,
+        lat: 30.67,
+        height: 10,
+        curve: 0.35,
+        tangent: { lng: 0.012, lat: 0.003 }
+      },
+      { lng: 104.1, lat: 30.7 }
+    ]
+    const out = setPointPosition(pts, 0, { lng: 104.2, lat: 30.8 })
+    expect(out[0].lng).toBeCloseTo(104.2, 8)
+    expect(out[0].lat).toBeCloseTo(30.8, 8)
+    expect(out[0].height).toBeCloseTo(10, 8)
+    expect(out[0].curve).toBeCloseTo(0.35, 8)
+    expect(out[0].tangent?.lng).toBeCloseTo(0.012, 8)
+    expect(out[0].tangent?.lat).toBeCloseTo(0.003, 8)
+    // 拾取带高程时以拾取值为准，且不修改入参
+    const withHeight = setPointPosition(pts, 0, { lng: 104.3, lat: 30.9, height: 42 })
+    expect(withHeight[0].height).toBeCloseTo(42, 8)
+    expect(pts[0].lng).toBeCloseTo(104.06, 8)
+    expect(pts[0].tangent?.lng).toBeCloseTo(0.012, 8)
+    // 非法索引返回副本
+    expect(setPointPosition(pts, 5, { lng: 1, lat: 1 })[0].lng).toBeCloseTo(104.06, 8)
+  })
+
+  it('translatePoints / rotatePoints 保留 curve 与 tangent', () => {
+    const pts = [
+      { lng: 104.06, lat: 30.67, curve: 0.4, tangent: { lng: 0.01, lat: 0 } },
+      { lng: 104.1, lat: 30.7 }
+    ]
+    const moved = translatePoints(pts, 0.01, 0.02)
+    expect(moved[0].curve).toBeCloseTo(0.4, 8)
+    expect(moved[0].tangent?.lng).toBeCloseTo(0.01, 8)
+    expect(moved[0].tangent?.lat).toBeCloseTo(0, 8)
+
+    const center = { lng: 104.08, lat: 30.685 }
+    const rotated = rotatePoints(pts, center, 90)
+    expect(rotated[0].curve).toBeCloseTo(0.4, 8)
+    // 东向切线旋转 90° 后指向北，经度偏移接近 0、纬度偏移为正
+    expect(rotated[0].tangent?.lng).toBeCloseTo(0, 6)
+    expect(rotated[0].tangent?.lat).toBeGreaterThan(0)
+    expect(pts[0].tangent?.lng).toBeCloseTo(0.01, 8)
+  })
+
   it('rotatePoints 绕中心 90° 把东向点转到北向，距离不变', () => {
     const center = { lng: 104.1, lat: 30.67 }
     const pts = [{ lng: 104.2, lat: 30.67 }]
@@ -1064,6 +1111,44 @@ describe('Road M2 沿程绑定', () => {
     expect(again.points[0].lng).toBeCloseTo(104.2, 5)
     expect(again.points[0].lat).toBeCloseTo(30.8, 5)
     expect(updated).not.toBeNull()
+    road.destroy()
+  })
+
+  it('拖动控制球只改坐标，不会抹掉已调好的切线与弧度', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    const road: any = new Road(viewer, Cesium)
+    road.applyState([
+      {
+        points: [
+          {
+            lng: 104.06,
+            lat: 30.67,
+            curve: 0.25,
+            tangent: { lng: 0.018, lat: -0.006 }
+          },
+          { lng: 104.1, lat: 30.7 }
+        ]
+      }
+    ])
+    const [state] = road.getAllRoads()
+    road.select(state.id)
+
+    const handleId = `__road-handle#${state.id}#0`
+    viewer.scene.pick = () => ({ id: handleId })
+    const handler = road._handleHandler
+    const { LEFT_DOWN, MOUSE_MOVE, LEFT_UP } = Cesium.ScreenSpaceEventType
+
+    handler.actions[LEFT_DOWN]({ position: { x: 104.06, y: 30.67 } })
+    handler.actions[MOUSE_MOVE]({ endPosition: { x: 104.2, y: 30.8 } })
+    handler.actions[LEFT_UP]()
+
+    const again = road.getRoad(state.id)
+    expect(again.points[0].lng).toBeCloseTo(104.2, 5)
+    expect(again.points[0].lat).toBeCloseTo(30.8, 5)
+    expect(again.points[0].curve).toBeCloseTo(0.25, 6)
+    expect(again.points[0].tangent?.lng).toBeCloseTo(0.018, 6)
+    expect(again.points[0].tangent?.lat).toBeCloseTo(-0.006, 6)
     road.destroy()
   })
 

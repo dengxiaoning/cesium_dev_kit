@@ -49,6 +49,7 @@ import {
   segmentDistances,
   buildSegmentTimeline,
   selectAnimation,
+  setPointPosition,
   suggestTextureTile,
   smoothPoints,
   translatePoints,
@@ -2496,7 +2497,9 @@ export function createRoadModule(): RoadConstructor {
       const idx = this._drag.index
 
       if (this._drag.kind === 'point') {
-        road.points[idx] = point
+        // 拾取结果只有坐标：只改位置，保留用户调好的切线与弧度，
+        // 否则拖完控制球后样条会回退到默认走向，看起来像道路被还原。
+        road.points = setPointPosition(road.points, idx, point)
         this._renderRoad(road)
         const positions = this._controlPositions(road)
         const entity = this._roadLayer?.entities?.getById?.(this._pointHandleId(road.id, idx))
