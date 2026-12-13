@@ -4,6 +4,7 @@
   "是否填充": "Whether to fill",
   "是否显示外边线": "Whether to show the outline",
   "是否显示背景颜色": "Whether to show the background color",
+  "是否让编辑块「始终贴着屏幕上看到的地形」，默认 `false`。": "Whether the edit patch always sticks to the terrain visible on screen. Defaults to `false`.",
   "是否绘制图表": "Whether to draw the chart",
   "显示条件": "Display condition",
   "名称": "Name",
