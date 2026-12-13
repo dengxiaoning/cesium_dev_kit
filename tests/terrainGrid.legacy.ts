@@ -264,14 +264,17 @@ function brushCenterIndex(grid: Grid) {
 }
 
 {
-  // 每一笔都是清清楚楚的一级：坑心高度恰好等于该笔的目标标高
-  const grid = makeGrid(96)
-  const targets = [894, 888, 882, 876, 870]
+  // 每一笔都是清清楚楚的一级：坑心高度恰好等于该笔的目标标高。
+  // 下沉没有深度上限（整圈等宽下压），给定多深就压多深。
+  const grid = makeGrid(600)
   const idx = brushCenterIndex(grid)
-  for (const t of targets) {
+  const g0 = grid.current[idx]
+  const step = 6
+  for (let k = 1; k <= 5; k++) {
+    const t = g0 - step * k
     const imp = applyBrush(grid, {
       mode: 'lower', lng: CENTER_LNG, lat: CENTER_LAT,
-      radius: 180, strength: 1, maxDelta: 6, roughness: 0, targetHeight: t
+      radius: 180, strength: 1, maxDelta: step, roughness: 0, targetHeight: t
     })!
     assert.strictEqual(imp.target, t, '显式目标标高应被原样采用')
     assert.ok(
@@ -279,15 +282,32 @@ function brushCenterIndex(grid: Grid) {
       `目标 ${t} 的这一笔坑心应恰好压到位，实际 ${grid.current[idx].toFixed(2)}`
     )
   }
+  // 再往深压也照压：深度由目标标高决定，不再有「台阶收完就到底」的封顶
+  const imp = applyBrush(grid, {
+    mode: 'lower', lng: CENTER_LNG, lat: CENTER_LAT,
+    radius: 180, strength: 1, maxDelta: step, roughness: 0, targetHeight: g0 - 400
+  })!
+  assert.ok(
+    Math.abs(imp.floor - (g0 - 400)) < 1e-6,
+    `坑底应等于目标标高，实际 ${imp.floor.toFixed(2)}`
+  )
+  assert.ok(
+    Math.abs(grid.current[idx] - imp.floor) < 1e-4,
+    '坑心停在坑底标高上'
+  )
+  assert.ok(
+    Math.abs(imp.target - (g0 - 400)) < 1e-9,
+    '坑底标高就是这一笔的目标标高'
+  )
 }
 
 {
   // 默认（不传 strokeLimit / targetHeight）持续累加：除首笔对齐到台阶标高外，
-  // 每笔恰好降一级，最终标高落在台阶的整数倍上。
-  const grid = makeGrid()
+  // 每笔恰好降一级。没有深度封顶，按住多久就多深。
+  const grid = makeGrid(600)
   const idx = brushCenterIndex(grid)
   const step = 10
-  const rounds = 20
+  const rounds = 6
   const heights: number[] = []
   for (let k = 0; k < rounds; k++) {
     applyBrush(grid, {
@@ -309,7 +329,7 @@ function brushCenterIndex(grid: Grid) {
 
 {
   // 显式给 strokeLimit 时才夹紧：单点累计不超过 maxDelta * strokeLimit
-  const grid = makeGrid()
+  const grid = makeGrid(600)
   const idx = brushCenterIndex(grid)
   const before = grid.current[idx]
   const strokeBase = new Float32Array(grid.current)
@@ -488,17 +508,21 @@ function brushCenterIndex(grid: Grid) {
 {
   // 整条笔画锁同一个目标标高：沿轨迹拖过缓坡，沟底必须是同一个标高。
   // 这是「该平的平」的关键 —— 每笔各按脚下取一级只会得到一串碗。
+  // 半径要足够大：下沉的深度上限是「平底至少剩 30% 半径」，目标超过上限时
+  // 坑底只能落在上限上（跟着地面走），就不是同一个标高了。
   const grid = makeGrid(160)
-  const target = 880
+  const rowC = Math.round((CENTER_LAT - grid.bounds.minLat) / grid.dLat)
+  const colC = Math.round((CENTER_LNG - grid.bounds.minLng) / grid.dLng)
+  const target = grid.current[rowC * grid.stride + colC] - 20
   const mLng = metersPerDegLng(CENTER_LAT)
   for (let k = 0; k < 6; k++) {
     applyBrush(grid, {
       mode: 'lower', lng: CENTER_LNG + (k * 30) / mLng, lat: CENTER_LAT,
-      radius: 110, strength: 1, maxDelta: 4, roughness: 0, targetHeight: target
+      radius: 400, strength: 1, maxDelta: 4, roughness: 0, targetHeight: target
     })
   }
-  const row = Math.round((CENTER_LAT - grid.bounds.minLat) / grid.dLat)
-  const c0 = Math.round((CENTER_LNG - grid.bounds.minLng) / grid.dLng)
+  const row = rowC
+  const c0 = colC
   const bottom: number[] = []
   for (let col = c0 - 2; col <= c0 + 18; col++) bottom.push(grid.current[row * grid.stride + col])
   const spread = Math.max(...bottom) - Math.min(...bottom)

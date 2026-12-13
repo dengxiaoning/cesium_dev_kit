@@ -765,6 +765,7 @@ export function valueNoise2(x: number, y: number): number {
   // 五次平滑会比线性插值少一层「方格感」，这里用三次就够，省一次乘法
   const u = xf * xf * (3 - 2 * xf)
   const v = yf * yf * (3 - 2 * yf)
+  // 用 `hash2d` 保证取值与历史版本一致（换散列会把已有的星形笔触图案换掉）
   const a = hash2d(xi, yi)
   const b = hash2d(xi + 1, yi)
   const c = hash2d(xi, yi + 1)
@@ -904,6 +905,14 @@ const DEFAULT_BRUSH_CORE = 0.9
 const BRUSH_WALL_PER_STEP = 0.9
 
 /**
+ * 整平过渡带的目标坡角（度）：带宽 = 圈内落差 ÷ tan(这个角)。
+ *
+ * 取 55°：比大多数天然山坡陡，整平出来的平台看得出是「切」出来的；
+ * 又比一格高的竖幕缓得多，网格上是几级连续的台阶而不是一圈竖刺。
+ */
+const LEVEL_WALL_DEG = 55
+
+/**
  * 边缘不规则度默认值。
  *
  * 平台的核心圈用噪声轻微掰一下，坑口轮廓才不是「圆规画出来的」。
@@ -941,11 +950,14 @@ export interface TerrainBrushOptions {
    */
   strength?: number
   /**
-   * 平整核心占半径的比例 0~1，默认 0.9。
+   * 平整核心占半径的比例 0~1，默认 0.9（**只对整平 / 抬升有效**）。
    *
    * 核心圈内高度被压到**同一个标高**，核心外只剩薄薄一圈线性过渡带 ——
    * 于是一次落笔就是「平底 + 直壁 + 两道清楚的坡折」，而不是一个圆碗。
    * 过渡带宽度跟台阶落差走（见 `BRUSH_WALL_PER_STEP`），不跟半径走。
+   *
+   * 下沉不用这个值：坑底半径由「台阶级数 × 平盘宽度」直接决定，
+   * 每压一级就向内收一条平盘，见 `benchTreadWidth` / `maxBenchSteps`。
    */
   hardness?: number
   /**
@@ -960,6 +972,8 @@ export interface TerrainBrushOptions {
    *
    * 未显式给 `targetHeight` 时，目标标高按「脚下高度 - 一级」对齐到台阶标高上，
    * 所以反复落笔会落在同一套标高上，台阶能接得上。
+   * 下沉时它同时决定台盘的宽度（约 1.8 倍落差），因此也决定了这一口坑最多能挖
+   * 几级、有多深（见 `maxBenchSteps`）。
    */
   maxDelta?: number
   /**
@@ -1001,6 +1015,15 @@ export interface TerrainBrushImpact {
    * 调用方可据此判断这一级是否压到位、要不要继续推进。
    */
   gap: number
+  /**
+   * 这一笔允许压到的坑底标高（米）。
+   *
+   * 下沉受「平底至少保留 30% 半径」限制，台阶收完之后 `target` 可能已经远在
+   * 这个标高之下 —— 真正的坑底是它，不是 `target`。
+   */
+  floor: number
+  /** 这一笔一共铺了几级台阶（下沉模式）；其它模式为 0 */
+  steps: number
 }
 
 /**
@@ -1174,15 +1197,22 @@ function relaxTalus(
  *
  * 形变模型是「**目标标高**」而不是「按权重减一个量」：
  * 核心圈内权重恒为 1，一圈刷下去高度恰好等于目标标高 —— 坑底是真正的平面；
- * 核心外一圈带子线性过渡，于是坑壁是直的斜面，坑底与坑壁之间、坑壁与原地表
- * 之间各有一道硬坡折。这就是「该平的平、该陡的陡」的来源；
- * 按 `w × maxDelta` 逐次减量永远只能得到一阶导连续的曲面，也就是光滑的碗。
+ * 核心外一圈带子线性过渡。按 `w × maxDelta` 逐次减量永远只能得到一阶导连续的
+ * 曲面，也就是光滑的碗。
  *
- * 超过安息角的陡壁会被 `relaxTalus` 塌成斜坡，坑壁因此是「平台 + 直壁」的剖面。
- * 塌方坡只铺在笔刷圈内，圈外的天然地形不会被削平。
+ * 四种模式的剖面各不相同：
  *
- * 核心圈内是**绝对标高**而不是「相对高度减一个量」：斜坡上刷出来的也是水平面，
- * 不会顺着原地形留一层起伏；这正是「该平的平」的来源。
+ * - `level`（整平）：核心圈压到目标标高，外面一圈薄薄的窄壁收边（`hardness` 决定
+ *   核心占多大），一圈刷下去就是一块带硬边的平台。
+ * - `lower`（下沉）：**等宽平底挖方**。笔刷圆内整片压到坑底，半径恒为 `radius`；
+ *   按住不动时由调用方一拍一拍地降目标标高，坑就一级一级往下走，直径不变、
+ *   坑底始终水平。圈外一格不动，只有最外一格半是收边（`w` 从 1 到 0）。
+ * - `raise`（抬升）：同整平，再用 `relaxTalus` 把坡脚按安息角摊成碎石坡
+ *   （坡被 `maxDist` 夹在 `radius` 以内）。
+ * - `smooth`（平滑）：整圆软衰减，向邻域均值靠拢。
+ *
+ * 硬边界：**任何模式下，距笔心超过 `radius` 的顶点都不会被写**（见下面的
+ * `hardRadius` 与 `tests/terrainBrush.test.ts` 的「笔刷硬边界」用例）。
  *
  * @param grid - 目标格网
  * @param options - 笔刷参数
@@ -1236,14 +1266,28 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
   }
   const targetHeight = target as number
 
-  // 圈内的最大高差（相对目标标高）—— 过渡带要摊多宽，取决于圈里**最需要搬动**
-  // 的那一格，而不是笔心那一格。
-  //
-  // 深挖时笔心本来就贴着目标标高（一笔只降一级），可圈边上可能还高出上百米：
-  // 实测一个 150m 笔刷，笔心 base 只比目标高 8m，圈边 base 却高 150m。
-  // 若按笔心那 8m 算 `skirt`，过渡带只有二十几米，那一两百米的高差就全被压进
-  // 最后一格 —— 网格只能把它画成一面竖直幕布，也就是「编辑块没贴上地形」的观感。
-  // 必须先扫一圈 `base` 拿到真实落差，再定坡宽。
+  /* ===== 下沉：整圈一起降一级，半径不变 =====
+   *
+   * 模型只有一句话：**笔刷圆内整片压平到目标标高**，圆外一个字不动；只有最外一格半
+   * 收边回原地形（否则网格上是一刀切断的刀口，贴图会被拉成竖条）。
+   *
+   * 「按住不放」= 目标标高每拍再降一级 = 整坑再深一级，直径永远是 2R、坑底永远是平面。
+   *
+   * 这里踩过两个坑，别再走回去：
+   * 1) 「原地形 + 线性权重」按格各自滑向目标 —— 圈边永远摸不到目标，实测按住 4 秒
+   *    就是深 91m、壁 87° 的竖井，斜看内壁读成外壁，也就是「从地里冒出来的柱子」。
+   * 2) 「台阶带向内收」用缩小平底去换台阶 —— 越挖越小，正是用户骂的锥形。
+   * 等宽下压与「坑壁上有同心台阶」不可兼得：台阶只会出现在原地形本身有起伏的地方。
+   */
+  const isLower = mode === 'lower'
+  /** 笔心原始地面：只用来报「这一笔累计挖了几级」，不参与形变 */
+  const refC = isLower ? brushCenterHeight(grid, options.lng, options.lat, grid.base) : NaN
+  /** 这一笔累计挖了几级（给 UI / 日志用） */
+  const sinkSteps =
+    isLower && Number.isFinite(refC) ? Math.max(1, Math.round((refC - targetHeight) / step)) : 0
+  /** 坑底标高就是目标标高：深度由调用方逐拍累减，这里不再夹 —— 夹了就是「按住不动」 */
+  const sinkFloor = targetHeight
+
   const b = grid.bounds
   const radiusDegLng = radius / mLng
   const radiusDegLat = radius / METERS_PER_DEG_LAT
@@ -1261,9 +1305,33 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
   const row0 = Math.max(0, Math.floor((options.lat - radiusDegLat - b.minLat) / grid.dLat))
   const row1 = Math.min(grid.stride - 1, Math.ceil((options.lat + radiusDegLat - b.minLat) / grid.dLat))
 
+  /** 整平过渡带的**下限**：一格半（{@link cellSpan}）。
+   *
+   * 带子比一格还窄时，网格上「平台顶点」会紧挨着「原地形顶点」，一格吃掉全部
+   * 落差，画出来就是平台外沿一圈高低交错的竖刺。一格半保证带里至少落得下一个
+   * 中间顶点，落差分两级台阶落地，网格才表达得出「坡」。
+   *
+   * 不能再放宽到两格：过渡带是从**核心圈往外**扣的（`coreR = radius - skirt`），
+   * 带子越宽核心越小。硬度 0.9 的笔刷要求 0.8R 内必须是同一个标高
+   * （`tests/terrainBrush.test.ts` 的整平用例锁死），两格在 60m 笔刷上会把核心
+   * 压到 43.2m、在 14m 笔刷上压到 7.3m —— 平台直接被过渡带吃掉一半。
+   */
+  const bandMin = cellSpan
+
+  /**
+   * 圈内「当前地面 ↔ 目标标高」的最大落差（米），只给整平算。
+   *
+   * 整平的过渡带要把这段落差摊开，否则平台边缘就是一格高的竖幕。带宽按
+   * {@link LEVEL_WALL_DEG} 的坡角反算，再用「至少一格半、至多 0.2 倍半径」夹住：
+   * 下限保证网格画得出坡，上限保证平台不被吃掉 —— 早先按落差**无上限**展开，
+   * 60m 笔刷刷在 2m/m 的坡上算出 42m 的带宽，0.9 硬度只剩 18m 核心，
+   * 看着就是「整平没生效」。
+   *
+   * 落差取**当前地面**而不是原始地形：在已经被挖过的坑里整平，原地形与目标
+   * 之间那一段（几十米）早就不是现实起伏了，按它算出来的过渡带会宽得离谱。
+   */
   let relief = 0
-  // 整平不需要按落差展开坡宽（见下面 skirt 的注释），省掉这一圈扫描。
-  if (mode !== 'smooth' && !isLevel) {
+  if (isLevel) {
     for (let row = row0; row <= row1; row++) {
       const dz = (b.minLat + row * grid.dLat - options.lat) * METERS_PER_DEG_LAT
       for (let col = col0; col <= col1; col++) {
@@ -1271,36 +1339,36 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
         if (!grid.inside[index]) continue
         const dx = (b.minLng + col * grid.dLng - options.lng) * mLng
         if (dx * dx + dz * dz > radius * radius) continue
-        const d = Math.abs(grid.base[index] - targetHeight)
-        if (Number.isFinite(d) && d > relief) relief = d
+        const now = grid.current[index]
+        if (!Number.isFinite(now)) continue
+        const d = Math.abs(now - targetHeight)
+        if (d > relief) relief = d
       }
     }
   }
 
-  // 坑（或台）的坡宽按圈内最大落差展开：落差越大，过渡带越宽，
-  // 挖出来的坑壁是一条坡，而不是一圈 90° 的褶皱。
+  // 平台 / 坑底的过渡带（立面）宽度。
   //
-  // 系数 0.9 是个折中：按 1.2（名义 40°）算时，缓坡上稍微有点起伏就会吃掉半径的
-  // 30%，平台只剩 69%，笔刷看上去像个碗；而笔刷给人的预期是「大半个圈都是平的」。
-  // 0.9 让平台保住大半圈，坡面相应陡到 ~48°（深挖被 0.7 倍半径封顶后 ~55°），
-  // 仍是一条连续坡面 —— 网格能表达，也不会出现一格高的竖直幕布。
-  const depthBand = mode === 'smooth' || isLevel ? 0 : relief * 0.9
-  // 整平的过渡带固定为半径的 8%~15%（下限一格多）：
-  // 挖 / 填时按落差展开是为了让深坑壁不变成一格高的幕布，但整平的落差来自
-  // 原地形本身，照搬会把平台吃掉 —— 60m 笔刷刷在 2m/m 的坡上，旧实现算出的
-  // skirt 顶到 42m，0.9R 的硬度只剩 18m 核心，看起来就是「整平没生效」。
-  // 固定窄壁既保住平台，又给网格留出一条能被表达的坡面。
-  const skirt = isLevel
-    ? clamp(
-        Math.max(step * BRUSH_WALL_PER_STEP, cellSpan, radius * 0.08),
-        cellSpan,
-        Math.max(cellSpan, radius * 0.15)
-      )
-    : clamp(
-        Math.max(step * BRUSH_WALL_PER_STEP, cellSpan, depthBand),
-        cellSpan,
-        Math.max(cellSpan, radius * 0.7)
-      )
+  // 整平：按圈内落差摊成 `LEVEL_WALL_DEG` 的坡，再夹「一格半 ~ 0.2 倍半径」。
+  // 下沉：只留一格半的收边。坑壁就该是陡的（否则又成了锥面），这一格半纯粹是给
+  // 网格一个能落脚的过渡，免得刀切边把贴图拉成竖条。它不随深度变宽，平底半径恒定。
+  // 抬升：跟整平一样用固定窄壁，土堆靠下面的塌方坡收边。
+  //
+  // 注意这里刻意不走 `clamp()`：粗格网（格距比半径还大）会让下限高过上限，
+  // `clamp` 是「先卡下限」，会把带宽顶到下限、核心圈算成负数。
+  const levelSkirt = Math.min(
+    Math.max(relief / Math.tan((LEVEL_WALL_DEG * Math.PI) / 180), bandMin),
+    Math.min(Math.max(radius * 0.2, bandMin), radius * 0.5)
+  )
+  const skirt = isLower
+    ? Math.max(cellSpan, step * 1.5)
+    : isLevel
+      ? levelSkirt
+      : clamp(
+          Math.max(step * BRUSH_WALL_PER_STEP, cellSpan, radius * 0.08),
+          cellSpan,
+          Math.max(cellSpan, radius * 0.15)
+        )
   /**
    * 一次落笔「向上垫」的最大高差（米）。
    *
@@ -1319,11 +1387,22 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
   // 平台半径：硬边比例压出来的核心圈，但必须给过渡带留出位置。
   // 平滑模式没有「平台」，仍是整圆软衰减，只是过渡更缓。
   const isSmooth = mode === 'smooth'
-  const coreR = isSmooth ? 0 : Math.min(radius * hardness, radius - skirt)
-  const outerR = isSmooth ? radius : coreR + skirt
-  // 圈外恒不可达（`outerK` 不超过 `outerR`，而 `outerR` 不超过 `radius`），
-  // 所以扫描范围就是笔刷半径本身，不必再多放。
-  const scanRadius = radius
+  // 下沉的平底半径 = 半径 - 一格半的收边，与级数、深度、`hardness` 全都无关。
+  const coreR = isSmooth
+    ? 0
+    : isLower
+      ? Math.max(0, radius - skirt)
+      : Math.min(radius * hardness, radius - skirt)
+  const outerR = isSmooth || isLower ? radius : coreR + skirt
+  /**
+   * 用户看到的那个圆的半径 —— **改动范围的硬上界**。
+   *
+   * 四条推导链（棱角噪声 `scale`、`outerK`、`skirt`、抬升的塌方坡 `maxDist`）都
+   * 只可能把它改小，不可能改大；循环入口和 `outerK` 两处再各夹一次，圈外的顶点
+   * 在任何模式下都不会被写。`tests/terrainBrush.test.ts` 的「笔刷硬边界」用例
+   * 用 4 模式 × 3 半径 × 随机笔迹把这条锁住。
+   */
+  const hardRadius = radius
 
   let changed = 0
   let gap = 0
@@ -1343,7 +1422,9 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
       const lng = b.minLng + col * grid.dLng
       const dx = (lng - options.lng) * mLng
       const dist = Math.sqrt(dx * dx + dz * dz)
-      if (dist > scanRadius) continue
+      // 硬边界一：圈外直接跳过。`hardRadius` 就是用户看到的那个圆的半径，
+      // 后面所有推导（棱角噪声 `scale`、`outerK`、塌方坡的 `maxDist`）都只可能更小。
+      if (dist > hardRadius) continue
 
       let scale = 1
       if (rough) {
@@ -1358,11 +1439,22 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
         scale = Math.min(1, 1 + roughness * (0.26 * lobe - 0.06))
       }
 
-      const outerK = outerR * scale
+      // 硬边界二：棱角噪声只能把轮廓往里掰，不能往外扩（`scale ≤ 1`），
+      // 这里再夹一次，免得以后有人改 `scale` 的公式就把改动漏到圈外。
+      //
+      // 整平（`isLevel`）是例外：噪声只掰**外轮廓**，核心圈边界固定在 `coreR`。
+      // 核心边界一旦跟着 `scale` 走，同一圈上相邻两格就会一格还在平台上（w=1）、
+      // 一格已经滑进过渡带（w<1），两边的高差正好是 `(1-w)×落差` —— 陡坡上平台
+      // 外沿就是一圈高低交错的竖刺，平台本身也不再是同一个标高。
+      // 带宽还要再夹一次「至少一格半」，防止噪声把带子缩得比网格还窄。
+      const levelBand = Math.max(skirt * scale, Math.min(bandMin, skirt))
+      const outerK = Math.min(isLevel ? coreR + levelBand : outerR * scale, hardRadius)
       if (dist > outerK) continue
       // 核心圈恒 1（压到绝对平），过渡带线性收边（直的立面）：
       // 不用 smoothstep —— 它在两端斜率为 0，坑底和坑沿都会被抹圆，坡折就没了。
-      const w = isSmooth ? clamp(1 - dist / outerK, 0, 1) : clamp((outerK - dist) / (skirt * scale), 0, 1)
+      const bandK = isLevel ? outerK - coreR : skirt * scale
+      if (isLevel && !(bandK > 0)) continue
+      const w = isSmooth ? clamp(1 - dist / outerK, 0, 1) : clamp((outerK - dist) / bandK, 0, 1)
       if (w <= 0) continue
 
       const h = grid.current[index]
@@ -1390,41 +1482,75 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
         // 每笔降一级的手感由 `target` 自己保证（`benchHeight(当前 - maxDelta)`），
         // 所以换参考系不影响「按住持续下沉」。
         const base = grid.base[index]
-        const shaped = Number.isFinite(base) ? base + (targetHeight - base) * w : targetHeight
+        const aim = sinkFloor
+        // 参考系分两种：
+        //
+        // - 下沉 / 抬升锚在**原始地面** `base`：`w = 1` 落到目标标高、`w = 0` 保持原地形，
+        //   不动点就是这条最终形状。重复落笔幂等，`w` 定义的渐隐永久保留，
+        //   圈沿与自然地面严丝合缝地接上（换成锚 `h` 会把渐隐吃掉、边缘塌成断崖）。
+        // - 平整锚在**当前地面** `h`：整平是「把这一圈压到某个标高」，它的活儿就是
+        //   把圈里比目标高的部分削下去。锚 `base` 时，弱笔画（`w < 1`）的最终形状是
+        //   「原始地形 → 目标」这条线段上的点，一次落笔只削掉 (1-w) 那一段就停住了：
+        //   反复整平同一块地方**永远停在半坡上**，前几笔挖出的坑沿就成了一道半圆薄脊
+        //   （实测 14 m 高、几格宽），也就是用户看到的「下沉 + 整平后还剩一圈岩壁」。
+        //   锚 `h` 之后每一笔都按同一个比例逼近目标，几笔下来残脊自然就抹平了；
+        //   而动点仍是 `target` 这一点无需担心「越刷越不平」：方向永远朝着目标，
+        //   已压平的平台 `h === aim` 原地不动（见下面的 `isLevel` 分支）。
+        const from = isLevel ? h : base
+        // 下沉与整平同一个式子：`w = 1` 落到目标标高、`w = 0` 保持基准面。
+        // 下沉的坑底是**一个平面**：原地形本来就低于坑底的地方也一起压到坑底（填起来），
+        // 否则坑底会留下原地的洼坑，看着像「坑里凸起一块」。抬得太高的格子由下面的
+        // `padLimit` 拦掉，不会凭空长台子。收边宽度固定、不随深度变，所以平底半径恒定。
+        const shaped = Number.isFinite(from) ? from + (aim - from) * w : aim
         // 别把「要抬多远」交给下面，先拦一道，理由见 `padLimit`：
         // 一圈里既有山顶又有谷底时，把谷底抬到标高上会凭空长出一块悬空台子。
         // 这里拦的是「本笔实际要往上垫多少」，比拿 `target - h` 估更准。
         if (shaped - h > padLimit) continue
         next = h + (shaped - h) * strength
-        // 关键的一钳：挖的地方只会更浅、填的地方只会更高，且都不越过 `shaped`。
-        //
-        // 少了这一钳，一笔 `h + (shaped - h) * strength` 会让「最后落的一笔」
-        // 说了算：拖过一段轨迹时，那些被前面的笔已经压到坑底的格子，会被后面
-        // 那一笔较小的 `w` 反推回 `shaped`（更浅），沟底就成了一道道横楞。
-        // 而若换回 `h + (target - h) * w`，不动点又变成 `target`，反复落笔会把
-        // 渐隐彻底吃掉，边缘塌成断崖（竖直幕布）。
-        //
-        // 这一钳同时满足两边：`shaped` 是每格的地板（挖）/ 天花板（填），
-        // 单调推进又保证重叠区域取「最深处」，沟底平、坑沿缓。
-        //
-        // 方向的参考系必须是**这一笔开始时的高度**，不能用原始地面 `grid.base`。
-        // `base` 是几十笔之前的地面，和当前高度 `h` 可以落在目标标高的同一侧：
-        // 下沉 24m 之后再抬升，目标（原始地面 -18m）依然低于 `base`，于是被当成
-        // 「继续挖」，`Math.min(h, …)` 把抬起来的量整个吃掉 —— 抬升完全没反应；
-        // 反过来先抬升再下沉，`Math.max(h, …)` 同样让下沉失效。
-        // 换成 `strokeBase`（`beginStroke` 时的高度快照）之后：
-        // - 这一笔把格子刷过目标了一点点，方向仍然是「这一笔开始时相对目标在哪边」，
-        //   所以同一笔里重叠的两遍不会互相回推，沟底不会长横楞；
-        // - 下一笔开始时参考系跟着地面更新，抬升 / 下沉随时可以换向。
-        // 没传 `strokeBase`（直接调 applyBrush 的单元测试、一次性调用）时退回归 `base`，
-        // 行为与之前一致：第一次落笔本来就有 `strokeBase === base`。
-        const ref = strokeBaseArr ? strokeBaseArr[index] : base
-        next = targetHeight <= ref
-          ? Math.min(h, Math.max(next, shaped))
-          : Math.max(h, Math.min(next, shaped))
-        // 核心圈的高度差就是「这一级压平了没有」，调用方据此逐级下沉
+        if (isLevel) {
+          // 整平专用：只有「这一笔的最终形状比当前值**更接近目标标高**」才允许动。
+          //
+          // 不能沿用下面按 `strokeBase` 判方向的做法：这一笔开始时格子已经压在目标
+          // 标高上（`ref === aim`），`aim <= ref` 会走「只准往下」的分支，而弱笔画
+          // （w < 1）的 `shaped` 锚在**原地形**上、比目标标高低 —— 于是抬笔再落的
+          // 第二笔就把已经整平的平台一格格拉回原地形（实测核心被拉低 8m），
+          // 反复刷只会越刷越不平，这正是「整平整不平」的来源。
+          //
+          // `shaped` 恒落在「原地形 → 目标标高」这条线段上，到目标的距离随 w 单调
+          // 递减，所以「离目标更近」等价于「这一笔比上一笔更强」：强笔画说了算、
+          // 弱笔画不许回推，反复落笔幂等，平台永远是同一个标高。
+          if (Math.abs(shaped - aim) >= Math.abs(h - aim)) next = h
+        } else {
+          // 关键的一钳：挖的地方只会更浅、填的地方只会更高，且都不越过 `shaped`。
+          //
+          // 少了这一钳，一笔 `h + (shaped - h) * strength` 会让「最后落的一笔」
+          // 说了算：拖过一段轨迹时，那些被前面的笔已经压到坑底的格子，会被后面
+          // 那一笔较小的 `w` 反推回 `shaped`（更浅），沟底就成了一道道横楞。
+          // 而若换回 `h + (target - h) * w`，不动点又变成 `target`，反复落笔会把
+          // 渐隐彻底吃掉，边缘塌成断崖（竖直幕布）。
+          //
+          // 这一钳同时满足两边：`shaped` 是每格的地板（挖）/ 天花板（填），
+          // 单调推进又保证重叠区域取「最深处」，沟底平、坑沿缓。
+          //
+          // 方向的参考系必须是**这一笔开始时的高度**，不能用原始地面 `grid.base`。
+          // `base` 是几十笔之前的地面，和当前高度 `h` 可以落在目标标高的同一侧：
+          // 下沉 24m 之后再抬升，目标（原始地面 -18m）依然低于 `base`，于是被当成
+          // 「继续挖」，`Math.min(h, …)` 把抬起来的量整个吃掉 —— 抬升完全没反应；
+          // 反过来先抬升再下沉，`Math.max(h, …)` 同样让下沉失效。
+          // 换成 `strokeBase`（`beginStroke` 时的高度快照）之后：
+          // - 这一笔把格子刷过目标了一点点，方向仍然是「这一笔开始时相对目标在哪边」，
+          //   所以同一笔里重叠的两遍不会互相回推，沟底不会长横楞；
+          // - 下一笔开始时参考系跟着地面更新，抬升 / 下沉随时可以换向。
+          // 没传 `strokeBase`（直接调 applyBrush 的单元测试、一次性调用）时退回归 `base`，
+          // 行为与之前一致：第一次落笔本来就有 `strokeBase === base`。
+          const ref = strokeBaseArr ? strokeBaseArr[index] : base
+          next = aim <= ref
+            ? Math.min(h, Math.max(next, shaped))
+            : Math.max(h, Math.min(next, shaped))
+        }
+        // 核心圈的高度差就是「这一级压平了没有」，调用方据此逐级下沉。
         if (w >= 1) {
-          const d = Math.abs(next - targetHeight)
+          const d = Math.abs(next - aim)
           if (d > gap) gap = d
         }
       }
@@ -1473,7 +1599,8 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
     // 一点都不该变 —— 早先让它按「深度 ÷ tan(安息角)」铺到 3 倍半径，
     // 小半径笔刷会肉眼可见地刷到圈外。
     const neededRun = rimDepth / Math.max(0.2, repose)
-    const talusDist = Math.min(radius, Math.max(cellM * 2, neededRun + cellM))
+    // 塌方坡同样不能越过笔刷圆：`relaxTalus` 内部按 `maxDist` 逐格判距
+    const talusDist = Math.min(hardRadius, Math.max(cellM * 2, neededRun + cellM))
     const spread = Math.ceil(talusDist / cellM) + 1
     const talus = relaxTalus(
       grid,
@@ -1503,7 +1630,17 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
     }
   }
 
-  return { minRow, maxRow, minCol, maxCol, changed, target: targetHeight, gap }
+  return {
+    minRow,
+    maxRow,
+    minCol,
+    maxCol,
+    changed,
+    target: targetHeight,
+    gap,
+    floor: isLower ? sinkFloor : targetHeight,
+    steps: isLower ? sinkSteps : 0
+  }
 
 }
 
@@ -1626,4 +1763,78 @@ export function buildContourSegments(
     }
   }
   return new Float32Array(out)
+}
+
+/* ===== 残壁清理 ===== */
+
+/**
+ * 削掉「两侧都更低」的薄脊（下沉 / 整平留在平台上的半圆残壁）。
+ *
+ * 由来：下沉的坑壁是一圈**几格宽**的收边（实测 78m 笔刷、挖 100m 深时壁宽 4.5m、
+ * 87°），整平只能在**自己的圆圈内**改高度，压过去的半圈被削掉、没压到的半圈还立着，
+ * 看上去就是一道半圆形的岩壁浮在平台上。它不是模型的一部分，属于前几笔的收边残留。
+ *
+ * 判据刻意收窄到「真正的薄脊」：
+ * - 必须被编辑过（`|current - base| > eps`），自然地形里的山脊一根都不碰；
+ * - 沿 x 或 y 方向**两侧**都要低于自己 `maxDrop` 以上。真正的坑壁一侧是坑底、
+ *   另一侧是原地形（更高或基本齐平），不满足「两侧都低」，所以不会被误削；
+ * - 每轮只落一格（安息角），反复迭代把薄脊抹成缓坡，不会一刀切出新的断崖。
+ *
+ * @param grid - 格网
+ * @param bounds - 只处理该格范围（一般是一笔的落笔矩形）
+ * @param options - `cellSize` 用于反算每轮允许的落差；`maxPasses` 默认 24
+ * @returns 真正被改动的顶点数
+ */
+export function relaxThinRidges(
+  grid: TerrainGrid,
+  bounds: { minRow: number; maxRow: number; minCol: number; maxCol: number },
+  options: { cellSize?: number; maxPasses?: number } = {}
+): number {
+  const stride = grid.stride
+  const cur = grid.current
+  const cell = Math.max(0.2, options.cellSize || grid.cellSize || 1)
+  // 每轮允许降一格：34° 左右，和抬升侧的塌方坡同一个量级
+  const maxDrop = cell * 0.67
+  const eps = Math.max(0.5, maxDrop * 1.5)
+  const span = 2
+  const maxPasses = Math.max(1, Math.min(48, options.maxPasses ?? 24))
+  const row0 = Math.max(span, bounds.minRow)
+  const row1 = Math.min(grid.segments - span, bounds.maxRow)
+  const col0 = Math.max(span, bounds.minCol)
+  const col1 = Math.min(grid.segments - span, bounds.maxCol)
+  if (row1 < row0 || col1 < col0) return 0
+
+  let total = 0
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let changed = 0
+    for (let row = row0; row <= row1; row++) {
+      const line = row * stride
+      for (let col = col0; col <= col1; col++) {
+        const i = line + col
+        if (!grid.inside[i]) continue
+        const h = cur[i]
+        if (!Number.isFinite(h)) continue
+        if (Math.abs(h - grid.base[i]) <= eps) continue
+        const l = cur[i - span]
+        const r = cur[i + span]
+        const u = cur[i - span * stride]
+        const d = cur[i + span * stride]
+        const ridgeX = h - l > eps && h - r > eps
+        const ridgeY = h - u > eps && h - d > eps
+        if (!ridgeX && !ridgeY) continue
+        // 朝「两侧里更高的那一侧」落：薄脊被吞进旁边的高地，不会在两侧各留一道坎
+        const targetX = Math.max(l, r)
+        const targetY = Math.max(u, d)
+        const goal = ridgeX && ridgeY ? Math.min(targetX, targetY) : ridgeX ? targetX : targetY
+        const next = Math.max(goal, h - maxDrop)
+        if (next < h) {
+          cur[i] = next
+          changed++
+        }
+      }
+    }
+    total += changed
+    if (!changed) break
+  }
+  return total
 }

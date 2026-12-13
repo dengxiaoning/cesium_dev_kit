@@ -199,6 +199,83 @@ describe('buildEditMask 复用缓冲', () => {
   })
 })
 
+describe('buildEditMask 增量扫描', () => {
+  it('一笔一笔带着 dirty 矩形推进，结果与一次性全量扫描完全一致', () => {
+    const grid = flatGrid(64)
+    let reuse: any = null
+    // 沿对角线分 6 段落笔，每段只把「这一段」交给 dirty
+    for (let step = 0; step < 6; step++) {
+      const r0 = 8 + step * 8
+      sinkCellBlock(grid, r0, r0 + 5, r0, r0 + 5, 20 + step)
+      reuse = buildEditMask({
+        ...grid,
+        padCells: 2,
+        fadeCells: 2,
+        clipInsetCells: 1,
+        reuse,
+        dirty: { minR: r0, maxR: r0 + 5, minC: r0, maxC: r0 + 5 }
+      }).buffers
+    }
+    const incremental = buildEditMask({
+      ...grid,
+      padCells: 2,
+      fadeCells: 2,
+      clipInsetCells: 1,
+      reuse,
+      dirty: null
+    })
+    const full = buildEditMask({
+      ...grid,
+      padCells: 2,
+      fadeCells: 2,
+      clipInsetCells: 1
+    })
+    expect(Array.from(incremental.alpha)).toEqual(Array.from(full.alpha))
+    expect(Array.from(incremental.cells)).toEqual(Array.from(full.cells))
+    expect(Array.from(incremental.clipCells)).toEqual(Array.from(full.clipCells))
+    expect(incremental.range).toEqual(full.range)
+    expect(incremental.rings.length).toBe(full.rings.length)
+  })
+
+  it('高度回退（撤销）后不传 dirty，能重新扫出空掩膜', () => {
+    const grid = flatGrid(32)
+    sinkCellBlock(grid, 10, 14, 10, 14, 20)
+    const first = buildEditMask({ ...grid, padCells: 2, fadeCells: 2 })
+    expect(first.active).toBe(true)
+    // 撤销：高度回到原值，且调用方没有 dirty
+    grid.current.fill(100)
+    const back = buildEditMask({ ...grid, padCells: 2, fadeCells: 2, reuse: first.buffers })
+    expect(back.active).toBe(false)
+    expect(countOnes(back.cells)).toBe(0)
+  })
+
+  it('刷过又回填到原地面时，带 dirty 的增量扫描也要把那片格子清掉', () => {
+    // 回归用例：早先增量路径沿用上一次的 `moved`（`movedCells[ci]` 为 1 就跳过），
+    // 整平回填 / 抬升抵消 / 收笔残壁清理把高度退回 `base` 之后，格子永远算「刷过」——
+    // 块面照旧不透明、地形照旧挖洞，屏幕上就是一块不该存在的黑斑 / 穿孔。
+    const grid = flatGrid(32)
+    const opts = { ...grid, padCells: 2, fadeCells: 2, clipInsetCells: 1 }
+    sinkCellBlock(grid, 10, 14, 10, 14, 20)
+    const first = buildEditMask(opts)
+    expect(first.active).toBe(true)
+    // `dirty` 必须覆盖这一笔碰过的**全部格子**：改的是顶点 10..14，落在格上就是 9..14
+    // （真实调用里 `_pendingRect` 就是 `applyBrush` 的格矩形，只会比这更大）。
+    const dirty = { minR: 9, maxR: 14, minC: 9, maxC: 14 }
+    expect(first.cells[12 * grid.segments + 12]).toBe(1)
+
+    // 回填到原地面（下沉后又整平回原标高），调用方这次**仍然带着 dirty**
+    sinkCellBlock(grid, 10, 14, 10, 14, -20)
+    const back = buildEditMask({ ...opts, reuse: first.buffers, dirty })
+    expect(back.active).toBe(false)
+    expect(countOnes(back.cells)).toBe(0)
+    expect(back.rings.length).toBe(0)
+    // 再和全量扫描的结果对齐（`moved` 已被清干净，不会留下旧痕迹）
+    const full = buildEditMask(opts)
+    expect(Array.from(back.alpha)).toEqual(Array.from(full.alpha))
+    expect(Array.from(back.cells)).toEqual(Array.from(full.cells))
+  })
+})
+
 describe('traceMaskRings', () => {
   it('单个格给出一圈 4 个拐点', () => {
     const mask = new Uint8Array(3 * 3)

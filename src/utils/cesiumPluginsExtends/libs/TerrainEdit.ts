@@ -9,6 +9,7 @@ import type { ThreeJsInstance } from './ThreeJs'
 import {
   applyBrush,
   benchHeight,
+  brushCenterHeight,
   buildContourSegments,
   buildGridFromHeightField,
   buildTerrainGrid,
@@ -20,6 +21,7 @@ import {
   niceContourInterval,
   polygonArea,
   polygonCenter,
+  relaxThinRidges,
   resolveWaterLevel,
   sampleGridHeight,
   terrainStats,
@@ -27,6 +29,7 @@ import {
 } from './terrain/terrainGrid'
 import { buildImageryTexture, slopeDrapeOffset } from './terrain/terrainTexture'
 import { buildEditMask } from './terrain/terrainEditMask'
+import { rayMarchStep } from './terrain/terrainPick'
 import { packHeights, unpackHeights } from './terrain/terrainData'
 import type { TerrainHeightsPayload } from './terrain/terrainData'
 import { applyTerrainTemplate } from './terrain/terrainTemplates'
@@ -101,6 +104,23 @@ const MASK_REFRESH_MS = 90
 const CONTOUR_REFRESH_MS = 260
 
 /**
+ * 拖拽期间重建「原地形挖洞（裁剪多边形）」的最短间隔（毫秒）。
+ *
+ * `globe.clippingPolygons` 一改，Cesium 就要重算裁剪纹理并让地形瓦片重绘，
+ * 一次能吃掉几毫秒到十几毫秒。拖动时每 90ms 跟着掩膜重建一次，等于每秒十几次
+ * 全量裁剪更新；放宽到 200ms，洞口比笔迹慢半拍，收笔时 `endStroke` 会补一次准的。
+ */
+const CLIP_REFRESH_MS = 200
+
+/**
+ * 收笔后延迟多久补做「涂抹期间被挡下的整块重建」（毫秒）。
+ *
+ * 重建本身是几百毫秒的同步开销，紧接着收笔的局部重算一起做会叠成一次长卡顿；
+ * 隔一帧多点再做，用户看到的是「松手后过一下地表贴图变清晰」，而不是拖到一半定住。
+ */
+const REBUILD_SETTLE_MS = 120
+
+/**
  * 指针移动时，每走过这么远才施加一次（按笔刷半径的比例算）。
  *
  * 不能「每次 mousemove 都施加」：鼠标 16ms 报一次位置，慢慢拖时几十次都落在
@@ -111,6 +131,15 @@ const STROKE_STEP_RATIO = 0.1
 
 /** 小于这个屏幕像素位移视为「指针没动」（手抖 / 亚像素噪声） */
 const MOVE_IDLE_PX = 1
+
+/**
+ * 离「按下点」超过这么多屏幕像素，就认定用户是在**拖着刷**，本笔从此冻结加深。
+ *
+ * 判据为什么不取帧间位移：按住不动时手也会飘一两像素，帧间判据会把「按住不动」
+ * 误锁成「在拖动」，加深彻底没反应。取离按下点的位移，抖动累积到 8px 已经是
+ * 明显在挪手了（拖一个笔刷半径通常上百像素）。
+ */
+const MOVE_DRAG_PX = 8
 
 /** 导出数据的格式标识：用来判断一份 JSON 到底是不是本模块导出的地形 */
 const TERRAIN_SNAPSHOT_KIND = 'cesium-dev-kit:terrain-edit' as const
@@ -252,6 +281,9 @@ const EARTH_APPLY_GLSL = `
       float bump = ((bumpX - bump0) * 0.32 + (bumpZ - bump0) * 0.27) * 3.2;
       rock *= clamp(1.0 + bump * fineFade, 0.55, 1.6);
     }
+    // 岩土地色自身的亮度兜底：碎屑凹凸 / 地层调色相乘后可能掉到近黑
+    float rockLum = dot(rock, vec3(0.299, 0.587, 0.114));
+    if (rockLum > 0.0001 && rockLum < 0.10) rock *= 0.10 / rockLum;
     diffuseColor.rgb = mix(diffuseColor.rgb, rock, teAmt);
   }
 }
@@ -595,6 +627,24 @@ export interface TerrainEditAreaOptions {
    * 需要完全保留影像时显式关掉。
    */
   cutSurface?: boolean
+  /**
+   * 是否让编辑块「始终贴着屏幕上看到的地形」，默认 `false`。
+   *
+   * 打开后语义变成 **所见即所得**，专治「地形编辑 + 道路绘制 / 贴地模型」一起用的场景：
+   *
+   * - `sampleHeight()` 在**没刷过的格子**上返回 Cesium 当前渲染地形的高度，而不是块面
+   *   真值。块面在那些格子是完全透明的（掩膜 alpha = 0），屏幕上看到的是真实地球，
+   *   按真值贴上去的路 / 模型就会浮在可见地形上方（远景粗 LOD 下同一座山能差几十米，
+   *   而且越远越飘）；
+   * - `pickSurface()` 拾到透明的块面时不算命中，落回真实地形，避免「鼠标和落点对不上」。
+   *
+   * 注意：**不会**拿 `globe.getHeight()` 去改块面高度。粗 LOD / 掠射视角下它和
+   * 精确采样的基准面能差几十到几百米，整块贴合会把刷出来的坑抬成悬空台地、
+   * 或者在陡坡上把笔迹拉成漏斗。刷过的地方永远是「挖多深就是多深」的绝对高程。
+   *
+   * 和 `cutSurface` 一样是「实例选项」：不传就沿用上一次 `setArea` 的值，要关掉必须显式传 `false`。
+   */
+  followVisible?: boolean
 }
 
 /** 笔刷参数快照（不含只在一次笔画内有效的 `targetHeight`） */
@@ -928,6 +978,15 @@ export interface TerrainEditModuleOptions {
    * 才能「化」进去，若一直挖到块边界，渐隐带会变成透明的洞。
    */
   cutInset?: number
+  /**
+   * 收笔后是否自动削掉薄脊（下沉 / 整平留下的半圆残壁），默认 `true`。
+   *
+   * 下沉的坑壁只有几格宽的收边，整平又只能在自圈内改高度，两个圈叠在一起时，
+   * 前一笔的坑沿会剩下一道半圆形的「纸片墙」立在平台上。开启后在**这一笔的范围**
+   * 内按安息角把这种两侧都更低的薄脊并进旁边的高地；真正的坑壁（一侧是坑底）
+   * 与自然山脊不受影响。想要保留原始笔触可以关掉。
+   */
+  ridgeCleanup?: boolean
 }
 
 /**
@@ -1493,6 +1552,8 @@ export function createTerrainEditModule() {
   const FIT_FADE_CELLS = 8
   /** 「被编辑过」的判定阈值（米）：低于这个高差视为没动过 */
   const EDIT_EPS = 0.05
+  /** 拾取时块面「透明到什么程度就算没命中」 */
+  const PICK_SHOWN_MIN = 0.02
   /** 编辑区出现后，外圈再保持不透明的一格数（保证裁剪洞边被完全盖住） */
   const EDIT_PLATEAU_CELLS = 1
   /**
@@ -1593,6 +1654,8 @@ export function createTerrainEditModule() {
     this._lastMoveAt = 0
     this._lastHit = null
     this._lastMovePos = null
+    // 按下时的屏幕位置：用来判断「这一笔到底有没有拖过」（见 MOVE_DRAG_PX）
+    this._downPos = null
     this._strokeDist = 0
     // 本笔起始高度快照，仅用于「一笔 = 一步撤销」
     this._strokeBase = null
@@ -1600,6 +1663,8 @@ export function createTerrainEditModule() {
     this._strokeTarget = null
     // 定时器按拍施加时置位，用来把「按住不动」和「拖动」区分开
     this._sprayTick = false
+    // 本次笔画里指针是否**真的拖动过**：拖过就冻结加深（见 `_startSpray`）
+    this._strokeMoved = false
     // level 模式自动推断出来的目标高度：只在本次笔画内有效，抬笔后清掉
     this._targetAuto = false
     // 贴图与网格缓存
@@ -1609,6 +1674,9 @@ export function createTerrainEditModule() {
     // 但它会明显改变陡壁的观感，属于「风格化」选项，不该默认生效 —— 需要时再
     // `setCutSurfaceEnabled(true)` / `setArea({ cutSurface: true })`。
     this._cutSurface = false
+    // 是否让块面 / 采样都跟着「屏幕上看到的地形」走（见 TerrainEditAreaOptions.followVisible）。
+    // 默认关闭：纯地形编辑场景要的是绝对高程，不能被 LOD 拖着走。
+    this._followVisible = false
     this._texture = null
     // 当前 `_texture` 实际烘到的经纬度范围（见 `_requestTexture`）。
     // 掩膜长出这个范围时必须补烘，否则盒外的 UV 会被 ClampToEdge 夹到边缘像素，
@@ -1643,6 +1711,11 @@ export function createTerrainEditModule() {
     this._textureToken = 0
     this._contourInterval = 0
     this._dirty = false
+    // 本帧 / 本笔改动过的格网矩形（行列范围）。拖动时只回写这一小块顶点，
+    // 不再每帧扫 60 万顶点；收笔后也只重算这一块的法线 / 明暗。
+    this._pendingRect = null
+    // 最近一次落笔是否因为「落在可编辑区之外」被跳过（示例页据此提示）
+    this._lastStrokeOutOfArea = false
     this._prevController = undefined
     this._drawing = false
     this._drawPurpose = 'region'
@@ -1684,7 +1757,14 @@ export function createTerrainEditModule() {
     this._editCells = null
     this._editClipBounds = null
     this._editClipRings = null
-    this._editClipSig = ''
+    this._editClipSig = 0
+    // 上一次重建裁剪集合的时间（拖拽期限流用，见 CLIP_REFRESH_MS）
+    this._lastClipAt = 0
+    // 包围球极值缓存（拖拽期只扫改动过的矩形，见 _updateSurfaceBounds）
+    this._boundsMinH = Infinity
+    this._boundsMaxH = -Infinity
+    // 涂抹期间被挡下的整块重建（收笔后补做，见 _rebuild / endStroke）
+    this._rebuildPending = false
     // 陡壁 UV 弧长展开强度：默认 0，UV 与经纬度严格一一对应（见 textureDrape 选项）
     this._drapeStrength = Math.max(0, Math.min(1, Number(this._options.textureDrape) || 0))
     this._hideWhenUnderground = this._options.hideWhenUnderground !== false
@@ -1959,18 +2039,33 @@ export function createTerrainEditModule() {
       // 建区域时采样服务还没就绪、基准退回了粗 LOD 渲染高度：趁现在画面稳定重采一次。
       // 异步跑，不阻塞这一帧的缝合计算。
       if (this._baseCoarse && !this._baseRetry) void this._retryCoarseBase()
-      const stitch = this._ensureStitch(grid)
       let anySample = false
+      let stitch: Float32Array
 
       // 区域模式已经改成「只显示编辑范围」：裁剪洞边就是编辑范围外扩一格，
       // 网格在洞边 alpha=1 已经完全盖住，不需要再做整块内缩的环形对齐。
       // 没有编辑时连 getHeight 采样都省掉，整块保持透明、真实地球原样显示。
       if (this._areaMode) {
-        stitch.fill(0)
+        // 区域模式只显示笔刷范围，未刷格子透明、看到的是 Cesium 自己的地形。
+        // followVisible 在 _sampleSurfaceOnce 里已经按掩膜在「编辑真值」和
+        // 「当前渲染地形」之间插值，块面本身不能再拿 getHeight 去对齐：
+        // 粗 LOD 的 getHeight 与精确基准面能差几十米，整块贴合会把笔迹在陡坡上
+        // 拉成漏斗、或把刷出来的坑抬成悬空台地。这里只保证修正量归零。
+        const current = this._ensureStitch(grid)
+        let changed = false
+        for (let i = 0; i < current.length; i++) {
+          if (current[i] !== 0) {
+            changed = true
+            break
+          }
+        }
+        if (!changed) return true
+        current.fill(0)
+        stitch = current
+        // 修正量变了：顶点位置 / 法线 / UV / 等高线必须一起跟上
         this._updateSurfacePositions()
-        surface.geometry.computeVertexNormals()
-        this._updateSurfaceUVs(surface.geometry)
-        surface.geometry.computeBoundingSphere()
+        this._updateSurfaceNormals()
+        if (this._drapeStrength > 0) this._updateSurfaceUVs(surface.geometry)
         this._buildContours()
         this._stitchDirty = true
         // 边缘对齐量变了，贴地模型的位置也要跟着更新
@@ -1978,6 +2073,7 @@ export function createTerrainEditModule() {
         return true
       }
 
+      stitch = this._ensureStitch(grid)
       if (this._areaMode && this._clip) {
         anySample = this._fitAreaEdge(grid, stitch)
       } else {
@@ -1989,9 +2085,8 @@ export function createTerrainEditModule() {
       // 这里刻意不走 `_updateSurface()`：它会把 `_seamDirty` 重新点着，
       // 于是每 320ms 又跑一遍本函数，永远停不下来。
       this._updateSurfacePositions()
-      surface.geometry.computeVertexNormals()
-      this._updateSurfaceUVs(surface.geometry)
-      surface.geometry.computeBoundingSphere()
+      this._updateSurfaceNormals()
+      if (this._drapeStrength > 0) this._updateSurfaceUVs(surface.geometry)
       this._buildContours()
       // 显式开启了裙边（`skirtDepth > 0`）时，顶边跟着块面一起走
       if (this._skirtMesh) this._updateSkirtGeometry(grid, stitch)
@@ -3118,6 +3213,28 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 这个落点是不是「刷得动」的地方。
+     *
+     * 可编辑区只是格网里 `inside` 覆盖的那一块（`setArea` 的矩形 / 手绘多边形），
+     * 格网外围还有羽化带。以前的实现不管落点在哪儿都照发一笔：`applyBrush` 在
+     * 圈外一格都不写，于是「笔刷圈跟着鼠标、按下去什么都不发生」——
+     * 用户看到的是「很多地方刷不动」，其实是刷到了不可编辑的地面上。
+     * 拾取、光标和落笔共用这一个判据。
+     * @private
+     */
+    _isBrushablePoint(this: TerrainEditInstance & Record<string, any>, lng: number, lat: number) {
+      const grid: TerrainGrid | null = this._grid
+      if (!grid || !Number.isFinite(lng) || !Number.isFinite(lat)) return false
+      const b = grid.bounds
+      if (lng < b.minLng || lng > b.maxLng || lat < b.minLat || lat > b.maxLat) return false
+      if (!(grid.dLng > 0) || !(grid.dLat > 0)) return false
+      const col = Math.round((lng - b.minLng) / grid.dLng)
+      const row = Math.round((lat - b.minLat) / grid.dLat)
+      if (col < 0 || row < 0 || col > grid.segments || row > grid.segments) return false
+      return grid.inside[row * grid.stride + col] !== 0
+    },
+
+    /**
      * 算一次「块面整体下沉量」（米）。
      *
      * 默认 **0**：块面不再整体沉进地形，而是按当前画面里的地形逐点对齐
@@ -3171,6 +3288,35 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 取经纬度处「块面被画出来的比例」（0 = 完全透明，1 = 完全不透明）。
+     *
+     * 区域模式下，没被刷过的格子是按掩膜透明的，屏幕上看到的是 Cesium 自己的
+     * 地形而不是块面 —— 这时候块面的高度并不代表「用户看到的地表」。凡是需要
+     * 「贴到地表」的功能（道路、模型落位、拾取）都得先问一下这里。
+     *
+     * 没有掩膜（多边形模式 / 整块可见）时返回 1。
+     * @private
+     */
+    _shownAt(this: TerrainEditInstance & Record<string, any>, lng: number, lat: number) {
+      const alpha: Float32Array | null = this._editAlpha
+      const grid: TerrainGrid | null = this._grid
+      if (!alpha || !grid || alpha.length !== grid.vertexCount) return 1
+      const b = grid.bounds
+      const fx = ((lng - b.minLng) / (b.maxLng - b.minLng)) * grid.segments
+      const fy = ((lat - b.minLat) / (b.maxLat - b.minLat)) * grid.segments
+      if (!(fx >= 0 && fy >= 0 && fx <= grid.segments && fy <= grid.segments)) return 0
+      const stride = grid.stride
+      const col = Math.min(grid.segments - 1, Math.max(0, Math.floor(fx)))
+      const row = Math.min(grid.segments - 1, Math.max(0, Math.floor(fy)))
+      const tx = Math.max(0, Math.min(1, fx - col))
+      const ty = Math.max(0, Math.min(1, fy - row))
+      const i00 = row * stride + col
+      const a = alpha[i00] * (1 - tx) + alpha[i00 + 1] * tx
+      const c = alpha[i00 + stride] * (1 - tx) + alpha[i00 + stride + 1] * tx
+      return Math.max(0, Math.min(1, a * (1 - ty) + c * ty))
+    },
+
+    /**
      * 清空 three 场景里的地形对象
      * @private
      */
@@ -3195,10 +3341,19 @@ export function createTerrainEditModule() {
 
     /**
      * 重建 three 网格、水面与等高线
+     *
+     * **涂抹期间不重建**：重建要按 36 万个顶点重算局部坐标、索引、法线、明暗，
+     * 是一次几百毫秒的同步开销。它会由「后台高清贴图到货」（`_upgradeTexture`）
+     * 之类的异步链路触发，正好落在用户按住左键挖坑的中间 —— 表现就是拖到一半
+     * 整页定住半秒。这里改成记账，收笔后再补（见 `endStroke`）。
      * @private
      */
     _rebuild(this: TerrainEditInstance & Record<string, any>) {
       if (!this._grid || !THREE || !this._polygon.length) return this
+      if (this._stroking) {
+        this._rebuildPending = true
+        return this
+      }
       const scene = this._getScene()
       // 以多边形中心为新原点：three 局部坐标范围更小，避免远离原点时的精度抖动
       const center = polygonCenter(this._polygon)
@@ -3285,6 +3440,12 @@ export function createTerrainEditModule() {
         colors[i * 3 + 2] = color[2]
       }
       this._localXZ = localXZ
+      // 换了一块格网 / 整块重建（含撤销）：掩膜的「已刷动格」记录全部作废，
+      // 否则上一块地形的编辑痕迹会被当成这一块的，块面与洞口都会错位
+      this._maskBuffers = null
+      // 换了一块格网：包围球的极值缓存必须作废，否则会带着上一块的最高 / 最低点算半径
+      this._boundsMinH = Infinity
+      this._boundsMaxH = -Infinity
 
       const indices: number[] = []
       for (let row = 0; row < grid.segments; row++) {
@@ -3329,7 +3490,14 @@ export function createTerrainEditModule() {
       // 编辑区域掩膜：初始全 0（未编辑），刷过之后由 _refreshEditRegion 更新
       geometry.setAttribute('aEdit', new THREE.BufferAttribute(new Float32Array(grid.vertexCount), 1))
       geometry.setIndex(indices)
-      geometry.computeVertexNormals()
+      // 规则高度场的法线直接用高度差算（见 `_updateSurfaceNormals`）：
+      // 600 段上 `computeVertexNormals()` 要 100ms 以上，而贴图升级会重建好几次，
+      // 用户正在涂抹时就会一下一下地卡住。
+      geometry.setAttribute(
+        'normal',
+        new THREE.BufferAttribute(new Float32Array(grid.vertexCount * 3), 3)
+      )
+      this._updateSurfaceNormals(null, geometry)
       // 法线出来之后才能算「立面展开」UV：把陡壁的贴图坐标按坡面弧长铺开
       this._updateSurfaceUVs(geometry)
       geometry.computeBoundingSphere()
@@ -3470,10 +3638,16 @@ export function createTerrainEditModule() {
         clipInsetCells: EDIT_MASK_CLIP_INSET,
         // 块最外圈是羽化带（半透明），那里不显示也不挖洞，否则洞会挖到羽化带上透空
         marginCells: Math.max(1, Math.ceil(this._clipInsetMeters() / cellM)),
-        reuse: this._maskBuffers
+        reuse: this._maskBuffers,
+        // 只把这一帧改过的矩形交给掩膜做增量扫描（见 buildEditMask 的 `dirty`）：
+        // 全量重扫 600 段格网要 20ms 以上，而拖拽期每 90ms 就要重算一次。
+        // `_pendingRect` 是「上一帧成功刷新之后所有落笔的并集」，比实际改动只大不小。
+        dirty: this._pendingRect || null
       })
       this._maskBuffers = mask.buffers
-    ;(alpha as Float32Array).set(mask.alpha)
+      // 掩膜的缓冲是复用同一块 `Float32Array` 的（`reuse`），直接把引用接过来即可：
+      // 早先这里再 `alpha.set(mask.alpha)` 拷贝一遍 36 万个 float，拖拽期每 90ms 白拷一次。
+      this._editAlpha = mask.alpha
       this._editActive = mask.active
       this._editRange = mask.range
       this._editCells = mask.active ? mask.cells : null
@@ -3632,7 +3806,15 @@ export function createTerrainEditModule() {
       stride: number
     ) {
       const size = Math.max(1, stride | 0)
-      const data = new Uint8Array(size * size)
+      // 复用同一块 data：拖拽期每 90ms 就要重建一次 60 万像素的掩膜纹理，
+      // 每次都 new 一个 Uint8Array 会让 GC 周期性抖一下。
+      let data = this._maskTexData as Uint8Array | null
+      if (!data || data.length !== size * size) {
+        data = new Uint8Array(size * size)
+        this._maskTexData = data
+      } else if (!alpha) {
+        data.fill(0)
+      }
       if (alpha) {
         const n = Math.min(alpha.length, data.length)
         for (let i = 0; i < n; i++) {
@@ -3667,23 +3849,41 @@ export function createTerrainEditModule() {
       const rings: Array<Array<[number, number]>> | null = this._editClipRings || null
       if (!bounds || !rings || !rings.length) {
         if (this._clip || this._editClipSig) {
-          this._editClipSig = ''
+          this._editClipSig = 0
           this._clearTerrainClip()
         }
         return this
       }
       // 签名用环本身：笔迹每扩一格，环就会变，裁剪必须重建。
       // 只比对包围盒会出现「环变形但包围盒没变」→ 洞还留在旧位置的情况。
-      let sig = ''
+      //
+      // 用整数累加而不是拼字符串：一笔画大以后环上有一两千个点，`toFixed(5)` 拼出来
+      // 是一段几十 KB 的字符串，每 90ms 拼一次、比较一次，纯属给 GC 送垃圾。
+      let sig = 2166136261
       for (const ring of rings) {
-        sig += ring.length + ':'
-        for (const p of ring) sig += p[0].toFixed(5) + ',' + p[1].toFixed(5) + ';'
-        sig += '|'
+        sig = Math.imul(sig ^ ring.length, 16777619)
+        for (const p of ring) {
+          sig = Math.imul(sig ^ Math.round(p[0] * 1e5), 16777619)
+          sig = Math.imul(sig ^ Math.round(p[1] * 1e5), 16777619)
+        }
+      }
+      const sigKey = (sig | 0) === 0 ? 1 : sig | 0
+      // 拖拽期限流：重建裁剪集合会让 Cesium 重算整张裁剪纹理、并让地形瓦片重绘。
+      // 90ms 一次等于每秒 11 次全量裁剪更新，是拖动时最贵的一笔开销；
+      // 洞口比笔迹晚 200ms 跟上，肉眼看不出来（收笔时 `endStroke` 会无条件补一次）。
+      const now = nowMs()
+      if (
+        this._stroking &&
+        this._editClipSig &&
+        now - (this._lastClipAt || 0) < CLIP_REFRESH_MS
+      ) {
+        return this
       }
       // 外部 clear()/setPolygon() 可能已经把裁剪撤掉了，这里用 _clip 兜底判断，
       // 避免签名相同却不再重新挖洞。
-      if (sig === this._editClipSig && this._clip) return this
-      this._editClipSig = sig
+      if (sigKey === this._editClipSig && this._clip) return this
+      this._editClipSig = sigKey
+      this._lastClipAt = now
       this._applyTerrainClip(bounds, rings)
       return this
     },
@@ -4179,25 +4379,34 @@ export function createTerrainEditModule() {
 
     /**
      * 把格网高度同步到 three 网格（只改位置，不重建几何体）
+     *
+     * 传 `rect` 时只处理这一块（拖动 / 单笔收尾都走这里）；不传则全量刷新。
+     * 法线用高度场解析式（见 `_updateSurfaceNormals`），不再调
+     * `computeVertexNormals()` —— 600 段上后者一次要 100ms 以上。
      * @private
      */
-    _updateSurface(this: TerrainEditInstance & Record<string, any>) {
+    _updateSurface(
+      this: TerrainEditInstance & Record<string, any>,
+      rect?: { minRow: number; maxRow: number; minCol: number; maxCol: number } | null
+    ) {
       if (!this._surface || !this._grid) return this
-      this._updateSurfacePositions()
+      this._updateSurfacePositions(rect)
       const mesh = this._surface
       // 重新计算编辑区域掩膜：刷到哪儿，three 网格就显示到哪儿
       this._refreshEditRegion(mesh.geometry)
-      mesh.geometry.computeVertexNormals()
-      // 高度/法线变了，陡壁的展开 UV 得一起重算，否则刚挖出的立面又会退回成竖条
-      this._updateSurfaceUVs(mesh.geometry)
+      this._updateSurfaceNormals(rect)
+      // 高度/法线变了，陡壁的展开 UV 得一起重算，否则刚挖出的立面又会退回成竖条。
+      // 默认 drape = 0 时 UV 就是纯经纬度映射，重建几何体时已经写好，不必每笔重算。
+      if (this._drapeStrength > 0) this._updateSurfaceUVs(mesh.geometry)
       // 法线变了，明暗得跟着重烘，不然刚挖出来的坡面还是按旧法线打光，看着像贴了张图
-      this._bakeShading(mesh.geometry)
+      this._bakeShading(mesh.geometry, rect)
       // 块面高度变了，边界裙边的顶边得跟着走，否则刷到边界时裙边会脱开一条缝
       this._seamDirty = true
       this._seamDeadline = nowMs() + SEAM_SETTLE_MS
       // 高度场已经变了，贴地对象立刻重算：调用方 await apply() 之后就能拿到摆好的模型，
       // 不用等下一帧（overlay 模式下没有逐帧回调，等也等不到）
       if (this._surfaceBindings && this._surfaceBindings.size) this._refreshSurfaceBindings()
+      this._pendingRect = null
       return this
     },
 
@@ -4224,9 +4433,10 @@ export function createTerrainEditModule() {
       this._surfaceDirty = false
       if (!this._surface || !this._grid) return this
       if (this._stroking) {
-        // 拖拽期：顶点位置每次都回写（高度不滞后），但编辑掩膜是全格网操作，
-        // 按节拍重算即可；法线 / 明暗继续挂起，停顿或收笔后补算。
-        this._updateSurfacePositions()
+        // 拖拽期：只回写这一笔改动过的矩形（高度不滞后），不再每帧扫全格网。
+        // 编辑掩膜是全格网操作，按节拍重算即可；法线 / 明暗继续挂起，
+        // 停顿或收笔后补算。
+        this._updateSurfacePositions(this._pendingRect)
         const now = nowMs()
         if (now - (this._lastMaskRefreshAt || 0) >= MASK_REFRESH_MS) {
           this._lastMaskRefreshAt = now
@@ -4235,7 +4445,8 @@ export function createTerrainEditModule() {
         this._armNormalsTimer()
         return this
       }
-      this._updateSurface()
+      this._updateSurface(this._pendingRect)
+      this._pendingRect = null
       return this
     },
 
@@ -4253,10 +4464,48 @@ export function createTerrainEditModule() {
     },
 
     /**
-     * 只更新顶点位置（不算法线 / UV / 明暗），用于相机移动中的低频粗校正。
+     * 把当前格网改动合并进待更新矩形（行列范围），供拖动期只刷局部。
      * @private
      */
-    _updateSurfacePositions(this: TerrainEditInstance & Record<string, any>) {
+    _markSurfaceRect(
+      this: TerrainEditInstance & Record<string, any>,
+      minRow: number,
+      maxRow: number,
+      minCol: number,
+      maxCol: number
+    ) {
+      if (!(maxRow >= minRow) || !(maxCol >= minCol)) return this
+      // 法线用相邻高度差算：笔迹边缘那圈「没被改动、但邻居变了」的顶点也要跟着重算，
+      // 否则笔刷边界会留一圈旧法线（明暗突变）。扩一格即可，越界由下游 clamp。
+      minRow -= 1
+      maxRow += 1
+      minCol -= 1
+      maxCol += 1
+      const rect = this._pendingRect
+      if (!rect) {
+        this._pendingRect = { minRow, maxRow, minCol, maxCol }
+      } else {
+        if (minRow < rect.minRow) rect.minRow = minRow
+        if (maxRow > rect.maxRow) rect.maxRow = maxRow
+        if (minCol < rect.minCol) rect.minCol = minCol
+        if (maxCol > rect.maxCol) rect.maxCol = maxCol
+      }
+      return this
+    },
+
+    /**
+     * 只更新顶点位置（不算法线 / UV / 明暗），用于相机移动中的低频粗校正。
+     *
+     * 传 `rect` 时只写这一块顶点：涂抹期间一笔只动几十格见方，没必要每帧把
+     * 60 万顶点（900m / 600 段）全写一遍。包围球刻意不在这里重算 ——
+     * `computeBoundingSphere` 一次要十几毫秒，逐帧调用就是拖动卡顿的主因；
+     * 高度变化对包围球的影响用 `_updateSurfaceBounds` 的解析估算补上。
+     * @private
+     */
+    _updateSurfacePositions(
+      this: TerrainEditInstance & Record<string, any>,
+      rect?: { minRow: number; maxRow: number; minCol: number; maxCol: number } | null
+    ) {
       const mesh = this._surface
       const grid: TerrainGrid = this._grid
       if (!mesh || !grid) return this
@@ -4268,14 +4517,188 @@ export function createTerrainEditModule() {
       const sink = this._sinkDepth || 0
       // 边缘缝合：最外几圈还要再按「当前渲染地形」让下去（见 _refreshSeam）
       const stitch: Float32Array | null = this._stitch
-      for (let i = 0; i < grid.vertexCount; i++) {
-        const h = grid.current[i] - sink - (stitch ? stitch[i] : 0)
-        arr[i * 3] = xz[i * 3] + up.x * h
-        arr[i * 3 + 1] = xz[i * 3 + 1] + up.y * h
-        arr[i * 3 + 2] = xz[i * 3 + 2] + up.z * h
+      const stride = grid.stride
+      const row0 = rect ? Math.max(0, rect.minRow) : 0
+      const row1 = rect ? Math.min(grid.segments, rect.maxRow) : grid.segments
+      const col0 = rect ? Math.max(0, rect.minCol) : 0
+      const col1 = rect ? Math.min(grid.segments, rect.maxCol) : grid.segments
+      for (let row = row0; row <= row1; row++) {
+        const base = row * stride
+        for (let col = col0; col <= col1; col++) {
+          const i = base + col
+          const h = grid.current[i] - sink - (stitch ? stitch[i] : 0)
+          arr[i * 3] = xz[i * 3] + up.x * h
+          arr[i * 3 + 1] = xz[i * 3 + 1] + up.y * h
+          arr[i * 3 + 2] = xz[i * 3 + 2] + up.z * h
+        }
       }
       attr.needsUpdate = true
-      mesh.geometry.computeBoundingSphere()
+      // 只把改动过的行段传给 GPU。600 段的位置缓冲有 4.3MB，整块上传每帧都会
+      // 占用几毫秒带宽；笔刷通常只覆盖几十行，局部上传几乎不花钱。
+      this._setAttributeUpdateRange(attr, rect, row0, row1, col0, col1, stride)
+      this._updateSurfaceBounds(rect)
+      return this
+    },
+
+    /** 给 BufferAttribute 标记本次需要上传的行段（rect 为空表示整块）。 */
+    _setAttributeUpdateRange(
+      this: TerrainEditInstance & Record<string, any>,
+      attr: any,
+      rect: { minRow: number; maxRow: number; minCol: number; maxCol: number } | null | undefined,
+      row0: number,
+      row1: number,
+      col0: number,
+      col1: number,
+      stride: number
+    ) {
+      if (!attr) return this
+      try {
+        if (typeof attr.clearUpdateRanges === 'function') attr.clearUpdateRanges()
+        if (rect && typeof attr.addUpdateRange === 'function') {
+          const start = (row0 * stride + col0) * (attr.itemSize || 1)
+          const count = (((row1 - row0) * stride + (col1 - col0) + 1) * (attr.itemSize || 1))
+          if (count > 0) attr.addUpdateRange(start, count)
+        } else if (attr.updateRange) {
+          attr.updateRange.offset = 0
+          attr.updateRange.count = -1
+        }
+      } catch {
+        // 老版本 three 没有 updateRanges：退回整块上传即可，不影响正确性
+      }
+      return this
+    },
+
+    /**
+     * 用解析式更新包围球：只扫一遍高度取极值，避免 `computeBoundingSphere`
+     * 逐三角面遍历（600 段要 ~19ms）。格网水平范围固定，球心取中心顶点、
+     * 半径按对角线 + 高度跨度保守估计，永远包得住。
+     *
+     * 传入 `rect` 时只扫这一块，并把极值并进上一次的结果（拖拽期每次回写都要调，
+     * 600 段全格网扫一遍 36 万个顶点约 1~2ms，属于白花的钱）。极值只会**变宽**
+     * 不会变窄，多算一点只会让包围球偏大 —— 保守方向，不影响正确性。
+     * @private
+     */
+    _updateSurfaceBounds(
+      this: TerrainEditInstance & Record<string, any>,
+      rect?: { minRow: number; maxRow: number; minCol: number; maxCol: number } | null
+    ) {
+      const mesh = this._surface
+      const grid: TerrainGrid = this._grid
+      if (!mesh || !grid || !THREE) return this
+      const xz: Float32Array | null = this._localXZ
+      const up = this._up
+      if (!xz || !up) return this
+      const current = grid.current
+      const stride = grid.stride
+      // 只有已经扫过一次全格网（缓存有效）才敢走增量：否则局部矩形的极值不是全块的极值，
+      // 包围球会算小，块面在视野边缘会被误剔除。
+      const cached = Number.isFinite(this._boundsMinH) && Number.isFinite(this._boundsMaxH)
+      let minH = cached ? this._boundsMinH : Infinity
+      let maxH = cached ? this._boundsMaxH : -Infinity
+      if (rect && cached) {
+        const row0 = Math.max(0, rect.minRow)
+        const row1 = Math.min(grid.segments, rect.maxRow)
+        const col0 = Math.max(0, rect.minCol)
+        const col1 = Math.min(grid.segments, rect.maxCol)
+        for (let row = row0; row <= row1; row++) {
+          const base = row * stride
+          for (let col = col0; col <= col1; col++) {
+            const h = current[base + col]
+            if (h < minH) minH = h
+            if (h > maxH) maxH = h
+          }
+        }
+      } else {
+        for (let i = 0; i < grid.vertexCount; i++) {
+          const h = current[i]
+          if (h < minH) minH = h
+          if (h > maxH) maxH = h
+        }
+      }
+      if (!Number.isFinite(minH) || !Number.isFinite(maxH)) return this
+      this._boundsMinH = minH
+      this._boundsMaxH = maxH
+      const midRow = grid.segments >> 1
+      const midCol = grid.segments >> 1
+      const mid = midRow * stride + midCol
+      const hMid = (minH + maxH) / 2 - (this._sinkDepth || 0)
+      const cx = xz[mid * 3] + up.x * hMid
+      const cy = xz[mid * 3 + 1] + up.y * hMid
+      const cz = xz[mid * 3 + 2] + up.z * hMid
+      const halfDiag = Math.SQRT1_2 * grid.cellSize * grid.segments
+      const halfHeight = (maxH - minH) / 2
+      const radius =
+        Math.sqrt(halfDiag * halfDiag + halfHeight * halfHeight) + grid.cellSize * 2
+      mesh.geometry.boundingSphere = new THREE.Sphere(
+        new THREE.Vector3(cx, cy, cz),
+        Math.max(1, radius)
+      )
+      return this
+    },
+
+    /**
+     * 规则高度场的解析法线。
+     *
+     * `geometry.computeVertexNormals()` 在 600 段（72 万三角面）上要 100ms 以上，
+     * 每次收笔都卡一下；但地形就是一个高度场，法线可以直接由相邻高度差算出来：
+     * `n = normalize(up - east * dh/dx - north * dh/dy)`。
+     * 只更新改动过的矩形（多扩一格，让边界顶点的法线也跟上），通常几毫秒。
+     * @private
+     */
+    _updateSurfaceNormals(
+      this: TerrainEditInstance & Record<string, any>,
+      rect?: { minRow: number; maxRow: number; minCol: number; maxCol: number } | null,
+      geometry?: any
+    ) {
+      const geo = geometry || (this._surface && this._surface.geometry)
+      const grid: TerrainGrid = this._grid
+      if (!geo || !grid) return this
+      const attr = geo.getAttribute('normal')
+      const up = this._up
+      const east = this._east
+      const north = this._north
+      if (!attr || !up || !east || !north) return this
+      const arr = attr.array as Float32Array
+      const current = grid.current
+      const stitch: Float32Array | null = this._stitch
+      const sink = this._sinkDepth || 0
+      const stride = grid.stride
+      const seg = grid.segments
+      const row0 = rect ? Math.max(0, rect.minRow) : 0
+      const row1 = rect ? Math.min(seg, rect.maxRow) : seg
+      const col0 = rect ? Math.max(0, rect.minCol) : 0
+      const col1 = rect ? Math.min(seg, rect.maxCol) : seg
+      // 一格对应的米数（经度随纬度收缩，这里用格网中心的纬度，几公里内足够准）
+      const centerLat = (grid.bounds.minLat + grid.bounds.maxLat) / 2
+      const mLng = Math.max(1e-6, Math.abs(grid.dLng) * metersPerDegLng(centerLat))
+      const mLat = Math.max(1e-6, Math.abs(grid.dLat) * 111319.49079327358)
+      const heightAt = (i: number) => current[i] - sink - (stitch ? stitch[i] : 0)
+      for (let row = row0; row <= row1; row++) {
+        const base = row * stride
+        for (let col = col0; col <= col1; col++) {
+          const i = base + col
+          const hL = col > 0 ? heightAt(i - 1) : heightAt(i)
+          const hR = col < seg ? heightAt(i + 1) : heightAt(i)
+          const hU = row > 0 ? heightAt(i - stride) : heightAt(i)
+          const hD = row < seg ? heightAt(i + stride) : heightAt(i)
+          const spanX = col > 0 && col < seg ? mLng * 2 : mLng
+          const spanY = row > 0 && row < seg ? mLat * 2 : mLat
+          const hx = (hR - hL) / spanX
+          const hy = (hD - hU) / spanY
+          let nx = up.x - east.x * hx - north.x * hy
+          let ny = up.y - east.y * hx - north.y * hy
+          let nz = up.z - east.z * hx - north.z * hy
+          const len = Math.hypot(nx, ny, nz) || 1
+          nx /= len
+          ny /= len
+          nz /= len
+          arr[i * 3] = nx
+          arr[i * 3 + 1] = ny
+          arr[i * 3 + 2] = nz
+        }
+      }
+      attr.needsUpdate = true
+      this._setAttributeUpdateRange(attr, rect, row0, row1, col0, col1, stride)
       return this
     },
 
@@ -4317,8 +4740,10 @@ export function createTerrainEditModule() {
       const dLat = grid.dLat
       const b = grid.bounds
       const mPerDegLat = 111319.49079327358
-      // 弧长展开强度：0 时 UV 就是纯经纬度映射，逐顶点直接算完，连法线都不用读
+      // 弧长展开强度：0 时 UV 就是纯经纬度映射，逐顶点直接算完，连法线都不用读。
+      // 默认就是 0：重建几何体时已经按经纬度写好 UV，涂抹期间不必再扫一遍全网格。
       const drape = Math.max(0, Math.min(1, Number(this._drapeStrength) || 0))
+      if (!(drape > 0)) return this
       // 每纬度 1 度的经度米数只随行变化，按行缓存一次即可（涂抹时每帧都会跑），
       // 只有真正要做弧长展开时才需要它
       let mLng = metersPerDegLng(b.minLat)
@@ -4385,16 +4810,16 @@ export function createTerrainEditModule() {
         // 未编辑区域的 alpha 由 aEdit 顶点属性压到 0；alphaTest 把这些片元直接丢弃，
         // 既不写深度也不盖住底下的真实地球影像。编辑区域 alpha=1，正常参与深度测试。
         alphaTest: 0.02,
-        // **不参与深度测试**：Cesium 的全局地形裁剪只按**瓦片顶点**算距离，
-        // 洞口（几十米）比瓦片顶点间距小的时候（低分辨率地形、EllipsoidTerrainProvider
-        // 最明显）洞里一个顶点都落不进裁剪多边形，裁剪等于没生效 —— 原地形整片悬在
-        // 坑口上方，只有它参与深度比较，坑壁的下半段被判成「被地形挡住」丢掉，
-        // 低视角看进去就是一条横贯坑口的暗带（深挖时像整块被抠掉）。而把洞口放大到
-        // 裁得干净，块面又会变成一大片肉眼可见的贴片，两害相权还是从绘制顺序解决：
-        // 块面直接盖住地形，编辑区的表面永远以块面为准。
-        // 代价：立在编辑区里的其它三维物体（模型 / 3D Tiles）会被块面盖掉 ——
-        // 块面只显示在「刷过的那一片」，实际场景里几乎碰不到。
-        depthTest: false,
+        // **必须参与深度测试**：块面是 DoubleSide + 一整块网格，关掉深度测试之后，
+        // 三角形只能按索引顺序互相覆盖 —— 坑的**远处内壁**排在后面，会整片糊到坑底
+        // 和坑口上，一个几十米深的坑就渲染成「立在原地的一根带竖条纹的圆柱」。
+        // 用户那个「中间凸出来 / 从地里往外冒」的观感，一大半是这里来的，跟挖多深无关。
+        //
+        // 之前关掉它是为了躲「坑里横一道暗带」：那是不带地形（EllipsoidTerrainProvider）
+        // 或低分辨率影像时，`globe.clippingPolygons` 挖洞跟不上、原地形残片悬在坑口上方
+        // 把坑壁挡掉了。正解是把洞挖准（见 `_applyClip` 的 inset），不是让块面不测深度。
+        depthTest: true,
+        depthWrite: true,
         // 编辑网格和 Cesium 地形高度对齐后几乎共面，不加深度偏移会出现
         // 一条条闪烁的接缝（时而露出底下地形）；让编辑面稳定压在地形之上。
         polygonOffset: true,
@@ -4426,9 +4851,26 @@ export function createTerrainEditModule() {
           // stride×stride 的单通道贴图，几何体重建、属性上传时序都不会再把
           // 整块地表误显示出来。未刷过的地方贴图为 0 → alphaTest 直接丢弃。
           .replace(
-            '#include <alphamap_fragment>',
-            '#include <alphamap_fragment>\ndiffuseColor.a *= texture2D(uEditMask, vMaskUv).r;'
+            '#include <color_fragment>',
+            // 编辑区**最终**的亮度兜底，必须挂在 color_fragment 之后：
+            // 顶点色（`_bakeShading` 里算的 `shade` 下限 ~0.57，陡壁 / 深挖还会再乘
+            // 两道压暗）就是这一步乘进来的，挂在 map_fragment 之后的兜底管不到它 ——
+            // 影像、岩土都正常，最后被顶点色压成 2/255，屏幕上就是一块纯黑斑。
+            // 只抬亮度、不改色相，并且只在「真被搬动过」的格子上生效（vMoved），
+            // 未编辑的地面、天然阴影完全不受影响。
+            '#include <color_fragment>\n' +
+              'float teFinalLum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));\n' +
+              'float teFloorGate = smoothstep(0.004, 0.05, vMoved);\n' +
+              'float teLumFloor = 0.055;\n' +
+              'if (teFloorGate > 0.001 && teFinalLum > 0.0001 && teFinalLum < teLumFloor) {\n' +
+              '  float teLift = mix(1.0, teLumFloor / teFinalLum, teFloorGate);\n' +
+              '  diffuseColor.rgb *= teLift;\n' +
+              '}'
           )
+          .replace(
+              '#include <alphamap_fragment>',
+              '#include <alphamap_fragment>\ndiffuseColor.a *= texture2D(uEditMask, vMaskUv).r;'
+            )
         {
           // 注入顺序决定图层顺序：影像 → 底部材质 → 开挖岩土 → 边坑材质。
           // `EARTH_APPLY_GLSL` 夹在中间是刻意的，见 WALL_APPLY_GLSL 的注释。
@@ -4440,10 +4882,15 @@ export function createTerrainEditModule() {
             '\nvec3 teNrm = normalize(vNormalL);' +
             // 分界按像素宽度做一层抗锯齿：不加的话坑沿的分界线会是一排台阶状锯齿
             '\nfloat teAa = fwidth(vSteep) * 1.5;' +
-            // 挖填区整体压暗一档（最多 8%）：坑底被坑壁挡掉一部分天光，是「深」的主要观感来源。
-            // 编辑区的贴图与周围严格同色，只靠这道很浅的明度差把「挖下去了」交代清楚；
-            // 渐变按挖填量走（2.5m 起、7m 满），边缘没有任何台阶。
-            '\ndiffuseColor.rgb *= mix(1.0, 0.92, smoothstep(0.12, 0.8, vMoved));'
+            // 挖填区整体压暗一档（最多 7%）：坑底被坑壁挡掉一部分天光，是「深」的主要观感来源。
+            // 编辑区的贴图与周围严格同色，只靠这道很浅的明度差把「挖下去了」交代清楚。
+            //
+            // 渐变必须在**很短**的挖填量区间里就饱和（vMoved 0 → 0.18，即 2 m → 3 m）：
+            // vMoved 是「这一格被搬动了多少米」，它在平台上是逐格变化的（原地形越高、
+            // 削得越多），早先按 2.7 m → 6.8 m 做长渐变，等于把原地形的高低当成明暗
+            // 重新画在平平台上，看着就是「压平了还在起伏」。饱和之后，只要动过
+            // 3 m 以上，整片平台就是一个常数明度，起伏只剩几何本身。
+            '\ndiffuseColor.rgb *= mix(1.0, 0.93, smoothstep(0.0, 0.18, vMoved));'
           shader.fragmentShader = shader.fragmentShader.replace(
             '#include <map_fragment>',
             '#include <map_fragment>\n' +
@@ -4957,7 +5404,11 @@ export function createTerrainEditModule() {
      * 时才由片元着色器据此把陡壁渐变成程序化岩土，默认关闭。
      * @private
      */
-    _bakeShading(this: TerrainEditInstance & Record<string, any>, geometry?: any) {
+    _bakeShading(
+      this: TerrainEditInstance & Record<string, any>,
+      geometry?: any,
+      rect?: { minRow: number; maxRow: number; minCol: number; maxCol: number } | null
+    ) {
       const geo = geometry || (this._surface && this._surface.geometry)
       const base: Float32Array | undefined = this._baseColors
       const up = this._up
@@ -4972,7 +5423,6 @@ export function createTerrainEditModule() {
       const cutArr = cutAttr ? (cutAttr.array as Float32Array) : null
       const movedArr = movedAttr ? (movedAttr.array as Float32Array) : null
       const steepArr = steepAttr ? (steepAttr.array as Float32Array) : null
-      const count = this._grid.vertexCount
       const current = this._grid.current
       const origin = this._grid.base
       const stride = this._grid.stride
@@ -4982,86 +5432,108 @@ export function createTerrainEditModule() {
       const sx = SUN_DIR.x / sunLen
       const sy = SUN_DIR.y / sunLen
       const sz = SUN_DIR.z / sunLen
-      for (let i = 0; i < count; i++) {
-        const nx = normals.getX(i)
-        const ny = normals.getY(i)
-        const nz = normals.getZ(i)
-        const moved = Math.abs(current[i] - origin[i])
-        // 没被编辑过的顶点：亮度保持 1.0，让编辑区的影像和周围地球完全一致，
-        // 看不出「贴上去的一块」。坡面明暗只在真的刷动过之后才烘进去。
-        let shade = 1
-        // 方向性明暗：只作用于被刷动过的顶点，迎光立面提亮、背光立面压暗。
-        // 台阶「一眼看得出来」靠的是折点处这道明暗突变，而不是换一张贴图；
-        // 天然陡崖没被刷过（moved = 0），保持影像原样。
-        if (moved > 0.001) {
-          const ndl = Math.abs(nx * up.x + ny * up.y + nz * up.z)
-          shade = 0.84 + 0.16 * Math.min(1, ndl)
-          const sunDot = nx * sx + ny * sy + nz * sz
-          shade *= 1 + Math.min(1, moved / 6) * 0.3 * sunDot
-        }
-        let cut = 0
-        // 材质门控：2m 以内算「没动」，8m 以上算「整块动过」。
-        // 与 _cutSurface 无关，所以关掉开挖面岩土也能正确门控。
-        if (movedArr) movedArr[i] = Math.min(1, Math.max(0, (moved - 2) / 6))
-        // 真实坡度：同样与 _cutSurface 无关，材质据此分「平面 / 立面」
-        if (steepArr) {
-          const r = Math.floor(i / stride)
-          const c = i % stride
-          let step = 0
-          if (c > 0) step = Math.max(step, Math.abs(current[i] - current[i - 1]))
-          if (c < segments) step = Math.max(step, Math.abs(current[i] - current[i + 1]))
-          if (r > 0) step = Math.max(step, Math.abs(current[i] - current[i - stride]))
-          if (r < segments) step = Math.max(step, Math.abs(current[i] - current[i + stride]))
-          steepArr[i] = cellM > 0 ? step / cellM : 0
-        }
-        if (cutArr) {
-          const delta = current[i] - origin[i]
-          if (this._cutSurface && moved > 2) {
-            // 只对「真的动过」的顶点生效：没刷到的地方即使天然陡峭也保持影像原样
-            const edited = Math.min(1, (moved - 2) / 6)
-            // 坡度**直接由高度场算**，不要用顶点法线。
-            // 法线是相邻三角面平均出来的：一整面陡壁上的法线会被上下两端的缓坡拉平，
-            // `ndl` 仍然接近 1，于是「陡壁」判定几乎不触发（实测整面墙只有几十个顶点
-            // 越过门槛），墙面上只剩被 UV 展开拉长的影像 —— 就是那条竖条纹「幕布」。
-            // 高度场里的相邻高差不会骗人：一格之内差多少米，就是真实坡度。
-            const row = Math.floor(i / stride)
-            const col = i % stride
-            let maxStep = 0
-            if (col > 0) maxStep = Math.max(maxStep, Math.abs(current[i] - current[i - 1]))
-            if (col < segments) maxStep = Math.max(maxStep, Math.abs(current[i] - current[i + 1]))
-            if (row > 0) maxStep = Math.max(maxStep, Math.abs(current[i] - current[i - stride]))
-            if (row < segments) maxStep = Math.max(maxStep, Math.abs(current[i] - current[i + stride]))
-            const slope = Number.isFinite(maxStep) ? maxStep / cellM : 0
-            // 约 39° 起、58° 满
-            const steep = Math.min(1, Math.max(0, (slope - 0.8) / 0.8))
-            const deep = Math.min(1, Math.max(0, (moved - 60) / 160))
-            // `deep` 只对下挖生效：抬升出来的平台顶部是平的，应该保留影像，
-            // 不能因为「高差大」就把整个平台顶也刷成岩土。
-            let amount = edited * Math.max(steep, delta < 0 ? deep * 0.85 : 0)
-            // 中间段往上顶一点：避免出现「半影像半岩石」的糊状过渡
-            amount = Math.pow(amount, 0.7)
-            if (amount > 0.002) {
-              const sunDot = Math.min(1, Math.max(0, nx * sx + ny * sy + nz * sz))
-              // 这一层只是「方向性明暗」，不能当成遮光罩：
-              // `color_fragment` 在 `map_fragment` 之后执行，顶点色会**乘在岩土色上**，
-              // 之前的 0.34 下限和 0.22 的深度压暗叠起来，把岩土压到 1/3 以下，
-              // 屏幕上就是黑块。留 0.68 的下限，明暗只是「看得出体积」的程度。
-              shade *= 1 - amount * (1 - (0.68 + 0.32 * sunDot))
-              // 越深越暗：坑底见不到斜射光，靠这个把「深度」交代清楚
-              shade *= 1 - 0.10 * Math.min(1, moved / 320) * amount
-              cut = delta < 0 ? -amount : amount
-            }
+      const row0 = rect ? Math.max(0, rect.minRow) : 0
+      const row1 = rect ? Math.min(segments, rect.maxRow) : segments
+      const col0 = rect ? Math.max(0, rect.minCol) : 0
+      const col1 = rect ? Math.min(segments, rect.maxCol) : segments
+      for (let row = row0; row <= row1; row++) {
+        const rowBase = row * stride
+        for (let col = col0; col <= col1; col++) {
+          const i = rowBase + col
+          const nx = normals.getX(i)
+          const ny = normals.getY(i)
+          const nz = normals.getZ(i)
+          const moved = Math.abs(current[i] - origin[i])
+          // 没被编辑过的顶点：亮度保持 1.0，让编辑区的影像和周围地球完全一致，
+          // 看不出「贴上去的一块」。坡面明暗只在真的刷动过之后才烘进去。
+          let shade = 1
+          // 方向性明暗：只作用于被刷动过的顶点，迎光立面提亮、背光立面压暗。
+          // 台阶「一眼看得出来」靠的是折点处这道明暗突变，而不是换一张贴图；
+          // 天然陡崖没被刷过（moved = 0），保持影像原样。
+          //
+          // 明暗**只能由当前这个面的法线决定**，不能再乘「这个顶点被搬动了多少米」：
+          // 整平 / 下沉做出来的是水平平台，可各顶点的搬动量恰好就是原地形的高低图
+          // （原地形越高、削掉的越多）。乘上去等于给平平台印一张原地形的浮雕 ——
+          // 用户看到的就是「整平了，可这块还是跟着原地形起伏」。水平平台 ndl = 1，
+          // 亮度恒为 1.0，与没编辑过的平地同色；只有立面上才有明暗。
+          if (moved > 0.02) {
+            const ndl = Math.abs(nx * up.x + ny * up.y + nz * up.z)
+            shade = 0.84 + 0.16 * Math.min(1, ndl)
           }
-          cutArr[i] = cut
+          let cut = 0
+          // 材质门控：2m 以内算「没动」，8m 以上算「整块动过」。
+          // 与 _cutSurface 无关，所以关掉开挖面岩土也能正确门控。
+          if (movedArr) movedArr[i] = Math.min(1, Math.max(0, (moved - 2) / 6))
+          // 真实坡度：同样与 _cutSurface 无关，材质据此分「平面 / 立面」
+          if (steepArr) {
+            let step = 0
+            if (col > 0) step = Math.max(step, Math.abs(current[i] - current[i - 1]))
+            if (col < segments) step = Math.max(step, Math.abs(current[i] - current[i + 1]))
+            if (row > 0) step = Math.max(step, Math.abs(current[i] - current[i - stride]))
+            if (row < segments) step = Math.max(step, Math.abs(current[i] - current[i + stride]))
+            steepArr[i] = cellM > 0 ? step / cellM : 0
+          }
+          if (cutArr) {
+            const delta = current[i] - origin[i]
+            if (this._cutSurface && moved > 2) {
+              // 只对「真的动过」的顶点生效：没刷到的地方即使天然陡峭也保持影像原样
+              const edited = Math.min(1, (moved - 2) / 6)
+              // 坡度**直接由高度场算**，不要用顶点法线。
+              // 法线是相邻三角面平均出来的：一整面陡壁上的法线会被上下两端的缓坡拉平，
+              // `ndl` 仍然接近 1，于是「陡壁」判定几乎不触发（实测整面墙只有几十个顶点
+              // 越过门槛），墙面上只剩被 UV 展开拉长的影像 —— 就是那条竖条纹「幕布」。
+              // 高度场里的相邻高差不会骗人：一格之内差多少米，就是真实坡度。
+              let maxStep = 0
+              if (col > 0) maxStep = Math.max(maxStep, Math.abs(current[i] - current[i - 1]))
+              if (col < segments) maxStep = Math.max(maxStep, Math.abs(current[i] - current[i + 1]))
+              if (row > 0) maxStep = Math.max(maxStep, Math.abs(current[i] - current[i - stride]))
+              if (row < segments) maxStep = Math.max(maxStep, Math.abs(current[i] - current[i + stride]))
+              const slope = Number.isFinite(maxStep) ? maxStep / cellM : 0
+              // 约 39° 起、58° 满
+              const steep = Math.min(1, Math.max(0, (slope - 0.8) / 0.8))
+              const deep = Math.min(1, Math.max(0, (moved - 60) / 160))
+              // 坡度门槛：约 24° 起、44° 满。
+              //
+              // `deep` 必须再乘这道门槛，否则「深」本身就够格刷成岩土：整平 / 下沉
+              // 做出来的平台是水平的，只要它比原地形低 60m 以上，整片平底就被
+              // 程序化岩石铺满，而岩土是按三维噪声画碎石颗粒的 —— 一块绝对水平
+              // 的平台看起来仍然「坑坑洼洼跟着原地形起伏」，就是这里来的。
+              // 岩土断面只该出现在立面上：坡度门控住之后平台恒为 0，保留影像。
+              const slopeGate = Math.min(1, Math.max(0, (slope - 0.45) / 0.35))
+              // `deep` 只对下挖生效：抬升出来的平台顶部是平的，应该保留影像，
+              // 不能因为「高差大」就把整个平台顶也刷成岩土。
+              let amount = edited * Math.max(steep, delta < 0 ? deep * 0.85 * slopeGate : 0)
+              // 中间段往上顶一点：避免出现「半影像半岩石」的糊状过渡
+              amount = Math.pow(amount, 0.7)
+              if (amount > 0.002) {
+                const sunDot = Math.min(1, Math.max(0, nx * sx + ny * sy + nz * sz))
+                // 这一层只是「方向性明暗」，不能当成遮光罩：
+                // `color_fragment` 在 `map_fragment` 之后执行，顶点色会**乘在岩土色上**，
+                // 之前的 0.34 下限和 0.22 的深度压暗叠起来，把岩土压到 1/3 以下，
+                // 屏幕上就是黑块。留 0.68 的下限，明暗只是「看得出体积」的程度。
+                shade *= 1 - amount * (1 - (0.68 + 0.32 * sunDot))
+                // 越深越暗：坑底见不到斜射光，靠这个把「深度」交代清楚。
+                // 同样只在有岩土量（= 立面）的地方生效，平平台 amount = 0 不参与。
+                shade *= 1 - 0.10 * Math.min(1, moved / 320) * amount
+                cut = delta < 0 ? -amount : amount
+              }
+            }
+            cutArr[i] = cut
+          }
+          arr[i * 3] = base[i * 3] * shade
+          arr[i * 3 + 1] = base[i * 3 + 1] * shade
+          arr[i * 3 + 2] = base[i * 3 + 2] * shade
         }
-        arr[i * 3] = base[i * 3] * shade
-        arr[i * 3 + 1] = base[i * 3 + 1] * shade
-        arr[i * 3 + 2] = base[i * 3 + 2] * shade
       }
       colorsAttr.needsUpdate = true
       if (cutAttr) cutAttr.needsUpdate = true
       if (movedAttr) movedAttr.needsUpdate = true
       if (steepAttr) steepAttr.needsUpdate = true
+      // 顶点色 / 开挖量也只上传改动过的行段（属性可能是 vec3 或 float）
+      this._setAttributeUpdateRange(colorsAttr, rect, row0, row1, col0, col1, stride)
+      this._setAttributeUpdateRange(cutAttr, rect, row0, row1, col0, col1, stride)
+      this._setAttributeUpdateRange(movedAttr, rect, row0, row1, col0, col1, stride)
+      this._setAttributeUpdateRange(steepAttr, rect, row0, row1, col0, col1, stride)
       return this
     },
 
@@ -5318,6 +5790,10 @@ export function createTerrainEditModule() {
       this._useTexture = options.texture !== false
       // 只有显式传 true 才开启；不传 / 传 false 都保持关闭
       if (options.cutSurface !== undefined) this._cutSurface = options.cutSurface === true
+      if (options.followVisible !== undefined) {
+        this._followVisible = options.followVisible === true
+        this._seamDirty = true
+      }
       await this.setPolygon(
         [
           [point.lng - dLng, point.lat - dLat],
@@ -5445,6 +5921,7 @@ export function createTerrainEditModule() {
       this._strokeBase = new Float32Array(this._grid.current)
       this._strokeTarget = null
       this._sprayTick = false
+      this._strokeMoved = false
       // 新的一笔第一次落笔就刷新掩膜 / 等高线，不等节流窗口
       this._lastMaskRefreshAt = 0
       this._lastContourAt = 0
@@ -5459,6 +5936,12 @@ export function createTerrainEditModule() {
      */
     strokeAt(this: TerrainEditInstance & Record<string, any>, lng: number, lat: number) {
       if (!this._grid) return this
+      // 落点不在可编辑区（块外 / 羽化带 / 多边形之外）：一格都不会被写入。
+      // 直接返回，别把「空刷」记成一笔 —— 否则撤销栈里会多出一条什么都没改的记录。
+      if (!this._isBrushablePoint(lng, lat)) {
+        this._lastStrokeOutOfArea = true
+        return this
+      }
       if (!this._stroking) this.beginStroke()
       const brush = this._brush
       let target = brush.targetHeight
@@ -5477,10 +5960,16 @@ export function createTerrainEditModule() {
           // 拖动时沿途的新地面同样被压到这里，于是刷出来是平底平台 / 沟槽，
           // 而不是每笔各降一级、坑底跟着原地形起伏的一串碗。
           this._strokeTarget = benchHeight(this._heightAt(lng, lat) + dir * step, step, dir)
-        } else if (this._sprayTick) {
-          // 指针停住不动、定时器按拍施加：每拍再走一级，按住才会一层层往下掉
+        } else if (this._sprayTick && !this._strokeMoved) {
+          // 指针停住不动、定时器按拍施加：每拍再走一级，按住才会一层层往下掉。
+          // **拖动期间一律不推进**（`_strokeMoved`）：按着不放拖一条沟时，所有落笔
+          // 必须共用 `_strokeTarget` 这一个标高，沟底才是平的；否则每次手停顿一下
+          // 就多挖一级，拖完地上就是一个越拖越深的天坑。
           this._strokeTarget += dir * step
         }
+        // 不再夹深度上限：下沉是「整圈等宽下压」，每拍再降一级、直径始终是 2R，
+        // 夹一个「平底至少剩 30% 半径」的深度只会让用户按到一半突然不动
+        // （那正是「一圈圈往里收、越挖越小」那版留下的限制，已经撤掉）。
         target = this._strokeTarget
       }
       this._sprayTick = false
@@ -5499,6 +5988,7 @@ export function createTerrainEditModule() {
       })
       if (impact && impact.changed) {
         this._dirty = true
+        this._markSurfaceRect(impact.minRow, impact.maxRow, impact.minCol, impact.maxCol)
         this._scheduleSurfaceUpdate()
         // 等高线跟着笔迹实时重画（120ms 一次，折中流畅与开销）
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
@@ -5531,10 +6021,44 @@ export function createTerrainEditModule() {
         this._targetAuto = false
       }
       if (this._dirty || this._surfaceDirty) {
+        // 收笔先清理这一笔留下的薄脊（半圆残壁）：下沉 / 整平的收边叠在一起时，
+        // 圈边会剩下一道几格宽、几十米高的「纸片墙」。它不是地形的一部分，
+        // 这里按安息角把它并进旁边的高地，见 `relaxThinRidges`。
+        if (this._options.ridgeCleanup !== false && this._grid && this._brush) {
+          const mode = this._brush.mode
+          if (mode === 'lower' || mode === 'level') {
+            const rect = this._pendingRect
+            if (rect) {
+              const changed = relaxThinRidges(this._grid, rect)
+              // 往外多带两格：薄脊被削低后会改变邻格法线 / 明暗，范围不外扩就会留一圈硬边
+              if (changed) {
+                this._markSurfaceRect(
+                  rect.minRow - 2,
+                  rect.maxRow + 2,
+                  rect.minCol - 2,
+                  rect.maxCol + 2
+                )
+              }
+            }
+          }
+        }
         this._dirty = false
         this._surfaceDirty = false
-        this._updateSurface()
+        this._updateSurface(this._pendingRect)
+        // 收笔再补一次**全量**掩膜：上面那次带的是 `rect`（增量扫描，只覆盖这一笔的
+        // 落笔矩形），而残壁清理 / 回填 / 撤销都可能让格子退回原地面。增量路径按矩形
+        // 重扫、范围外沿用旧记录，掩膜与「真实高差」之间可能留下几格的漂移 ——
+        // 块面照旧不透明、地形照旧挖洞，屏幕上就是一小块黑斑 / 穿孔。
+        // `_updateSurface` 结束时已经把 `_pendingRect` 置空，这里再刷一次就是全量。
+        this._refreshEditRegion(this._surface && this._surface.geometry)
         this._buildContours()
+      }
+      // 涂抹期间被挡下的整块重建（后台贴图升级到货等）：拖到这里再补，
+      // 用一个定时器让本次收笔的收尾先画完，别把两笔开销叠在同一帧里。
+      if (this._rebuildPending) {
+        this._rebuildPending = false
+        if (typeof window !== 'undefined') window.setTimeout(() => this._rebuild(), REBUILD_SETTLE_MS)
+        else this._rebuild()
       }
       return this
     },
@@ -5551,6 +6075,18 @@ export function createTerrainEditModule() {
       if (next === this._cutSurface) return this
       this._cutSurface = next
       if (this._surface) this._bakeShading(this._surface.geometry)
+      return this
+    },
+
+    /**
+     * 开关「收笔自动清理薄脊」
+     *
+     * 关掉后笔触完全按落笔结果保留：下沉 / 整平叠在一起时，前一笔的坑沿可能留下
+     * 一道半圆形的薄壁（两侧都是低地）。开着时收笔会把它按安息角并进旁边的高地。
+     * @param enabled - 是否启用（默认开启）
+     */
+    setRidgeCleanupEnabled(this: TerrainEditInstance & Record<string, any>, enabled: boolean) {
+      this._options.ridgeCleanup = !!enabled
       return this
     },
 
@@ -5833,17 +6369,82 @@ export function createTerrainEditModule() {
     },
 
     /**
-     * 沿拾取射线求与「编辑后地表」的交点
+     * 沿射线对高度场做一次「行进 + 二分」求交。
      *
-     * 这里**必须用沿射线行进 + 二分求根**，不能用牛顿从「未编辑地形」的交点迭代：
-     * - 牛顿的收敛判据是「高度差」，而平缓的视线下 1m 高度差可以对应几百米水平距离，
-     *   于是迭代“收敛”了、落点却在几百米开外 —— 表现就是笔刷圈和鼠标错位；
-     * - 块面被抬高 / 挖低之后，起点（原地形交点）离新地表很远，牛顿常常直接跑飞，
-     *   最后退回原地形交点，落笔点就更偏了。
+     * 这里**不能用牛顿从「未编辑地形」的交点迭代**：牛顿的收敛判据是高度差，
+     * 平缓视线下 1 m 高度差能对应几百米水平距离，迭代“收敛”了落点却偏得很远。
+     * 沿射线找「射线高度 - 地表高度」的符号翻转，几何上永远不偏离射线，
+     * 投影回屏幕必然落在鼠标下面。
      *
-     * 射线行进只依赖「射线高度 - 地表高度」这个标量场的符号翻转，几何上永远不会偏离
-     * 射线，所以拿到的点投影回屏幕必然落在鼠标下面。
-     *
+     * `heightAt(lng, lat, rayHeight)` 返回地表高度；`acceptPoint()` 用在昂贵的
+     * 经纬度换算之前，先按块的切平面把块外采样剔掉（掠射视角下能省掉九成开销）。
+     * @private
+     */
+    _marchRaySurface(
+      this: TerrainEditInstance & Record<string, any>,
+      ray: any,
+      tStart: number,
+      tEnd: number,
+      cellSize: number,
+      heightAt: (lng: number, lat: number, rayHeight: number) => number | null | undefined,
+      acceptPoint?: (point: any) => boolean
+    ) {
+      const point = new Cesium.Cartesian3()
+      const carto = new Cesium.Cartographic()
+      const at = (t: number) => {
+        Cesium.Cartesian3.multiplyByScalar(ray.direction, t, point)
+        Cesium.Cartesian3.add(ray.origin, point, point)
+        return point
+      }
+      const sample = (t: number) => {
+        const p = at(t)
+        if (acceptPoint && !acceptPoint(p)) return null
+        Cesium.Cartographic.fromCartesian(p, undefined, carto)
+        if (!Number.isFinite(carto.longitude) || !Number.isFinite(carto.latitude)) return null
+        const lng = Cesium.Math.toDegrees(carto.longitude)
+        const lat = Cesium.Math.toDegrees(carto.latitude)
+        const h = heightAt(lng, lat, carto.height)
+        if (h == null || !Number.isFinite(h)) return null
+        // 射线在该处的高度 - 地表高度：>0 在面上方，<0 已钻到面下
+        return { lng, lat, diff: carto.height - h }
+      }
+
+      // 掠射视角下射线穿过包围球的一段可能有好几公里；固定半格步长会做几千次
+      // 经纬度换算，pointermove 直接卡到 500ms 以上。按区间长度反推步长上限，
+      // 交点精度仍由下面的 24 次二分保证。
+      const step = rayMarchStep(tEnd - tStart, cellSize)
+      let prev = sample(tStart)
+      let tPrev = tStart
+      for (let t = tStart + step; t <= tEnd; t += step) {
+        const cur = sample(t)
+        if (cur && prev && prev.diff > 0 && cur.diff <= 0) {
+          let lo = tPrev
+          let hi = t
+          let loDiff = prev.diff
+          for (let k = 0; k < 24; k++) {
+            const mid = (lo + hi) * 0.5
+            const s = sample(mid)
+            if (!s) break
+            if (s.diff > 0) {
+              lo = mid
+              loDiff = s.diff
+            } else {
+              hi = mid
+            }
+          }
+          const hitT = loDiff > 0 ? hi : lo
+          return Cesium.Cartographic.fromCartesian(at(hitT))
+        }
+        if (cur) {
+          prev = cur
+          tPrev = t
+        }
+      }
+      return null
+    },
+
+    /**
+     * 拾取射线与「屏幕上真正可见的地表」的交点（编辑块或渲染地形高度场）。
      * @private
      */
     _pickEditedSurface(
@@ -5887,70 +6488,63 @@ export function createTerrainEditModule() {
       }
       if (!(tEnd > tStart)) return null
 
-      const point = new Cesium.Cartesian3()
-      const b = grid.bounds
-      const padLng = grid.dLng
-      const padLat = grid.dLat
-      const sample = (t: number) => {
-        Cesium.Cartesian3.multiplyByScalar(ray.direction, t, point)
-        Cesium.Cartesian3.add(ray.origin, point, point)
-        const carto = Cesium.Cartographic.fromCartesian(point)
-        if (!carto) return null
-        const lng = Cesium.Math.toDegrees(carto.longitude)
-        const lat = Cesium.Math.toDegrees(carto.latitude)
-        // 块外（留一格余量）不算命中：否则光标会跑到范围外的空气里
-        if (
-          lng < b.minLng - padLng ||
-          lng > b.maxLng + padLng ||
-          lat < b.minLat - padLat ||
-          lat > b.maxLat + padLat
-        ) {
-          return null
-        }
-        // 求交要对「画出来的那一层」做：块面整体下沉了 sink 米、边缘还缝了
-        // stitch 米，这里也必须用同样的高度，否则平缓视线下落点会偏出几百米
-        const h = this._heightAt(lng, lat) - (this._sinkDepth || 0) - this._stitchAt(lng, lat)
-        if (!Number.isFinite(h)) return null
-        // 射线在该处的高度 - 地表高度：>0 在面上方，<0 已钻到面下
-        return { lng, lat, diff: carto.height - h }
+      // 先用块中心切平面做廉价的范围判定：包围球里大部分射线点其实在矩形块外，
+      // 在经纬度换算之前剔掉它们，避免每个 pointermove 都做几千次 fromCartesian。
+      const bounds = grid.bounds
+      const midLng = (bounds.minLng + bounds.maxLng) / 2
+      const midLat = (bounds.minLat + bounds.maxLat) / 2
+      const midH = sampleGridHeight(grid, midLng, midLat, { height: grid.base })
+      const center = Cesium.Cartesian3.fromDegrees(midLng, midLat, midH ?? 0)
+      const enu = Cesium.Transforms.eastNorthUpToFixedFrame(center)
+      const east = Cesium.Matrix4.getColumn(enu, 0, new Cesium.Cartesian3())
+      const north = Cesium.Matrix4.getColumn(enu, 1, new Cesium.Cartesian3())
+      const delta = new Cesium.Cartesian3()
+      const half = (grid.cellSize * grid.segments) / 2 + grid.cellSize * 2
+      const acceptPoint = (p: any) => {
+        Cesium.Cartesian3.subtract(p, center, delta)
+        return (
+          Math.abs(Cesium.Cartesian3.dot(delta, east)) <= half &&
+          Math.abs(Cesium.Cartesian3.dot(delta, north)) <= half
+        )
       }
 
-      // 步长取半个格网：再细没必要（格网本身就这么密），再粗会漏掉薄脊
-      const step = Math.max(1, grid.cellSize * 0.5)
-      let prev = sample(tStart)
-      let tPrev = tStart
-      for (let t = tStart + step; t <= tEnd; t += step) {
-        const cur = sample(t)
-        if (cur && prev && prev.diff > 0 && cur.diff <= 0) {
-          // 夹住符号翻转，再二分 24 次（16m 区间 -> 微米级，远小于一个像素）
-          let lo = tPrev
-          let hi = t
-          let loDiff = prev.diff
-          for (let k = 0; k < 24; k++) {
-            const mid = (lo + hi) * 0.5
-            const s = sample(mid)
-            if (!s) break
-            if (s.diff > 0) {
-              lo = mid
-              loDiff = s.diff
-            } else {
-              hi = mid
-            }
-          }
-          const hitT = loDiff > 0 ? hi : lo
-          Cesium.Cartesian3.multiplyByScalar(ray.direction, hitT, point)
-          Cesium.Cartesian3.add(ray.origin, point, point)
-          const carto = Cesium.Cartographic.fromCartesian(point)
-          if (!carto) return null
-          return carto
-        }
-        if (cur) {
-          prev = cur
-          tPrev = t
-        }
+      // 求交要对「画出来的那一层」做：块面整体下沉了 sink 米、边缘还缝了
+      // stitch 米，这里也必须用同样的高度，否则平缓视线下落点会偏出几百米
+      const hit = this._marchRaySurface(
+        ray,
+        tStart,
+        tEnd,
+        grid.cellSize,
+        (lng: number, lat: number) =>
+          this._heightAt(lng, lat) - (this._sinkDepth || 0) - this._stitchAt(lng, lat),
+        acceptPoint
+      )
+      if (!hit) return null
+
+      // 命中的是「透明的块面」：那一带屏幕上看到的是 Cesium 的地形，块只是
+      // 隐形地挡在前面。followVisible 下必须拾真实地形，否则落点会沿射线偏出
+      // 几米到几十米。这里直接沿同一条射线对渲染高度场再求一次交，不再调用
+      // globe.pick —— 后者在低视角 / 有裁剪洞的编辑区上每次要几百毫秒。
+      if (
+        this._followVisible &&
+        this._areaMode &&
+        this._shownAt(Cesium.Math.toDegrees(hit.longitude), Cesium.Math.toDegrees(hit.latitude)) <
+          PICK_SHOWN_MIN
+      ) {
+        const rendered = this._marchRaySurface(
+          ray,
+          tStart,
+          tEnd,
+          grid.cellSize,
+          (lng: number, lat: number) => this._sampleRenderedHeight(lng, lat),
+          acceptPoint
+        )
+        if (!rendered) return null
+        ;(rendered as any).edited = false
+        return rendered
       }
-      // 射线没有穿过编辑块：交回调用方退回原始地形
-      return null
+      ;(hit as any).edited = true
+      return hit
     },
 
     /**
@@ -5970,10 +6564,21 @@ export function createTerrainEditModule() {
         const hit = this._pickLngLat(movement.position)
         this._updateBrushCursor(hit)
         if (!hit) return
+        // 落点在可编辑区之外（块外 / 羽化带 / 多边形之外）：不落笔。
+        // 以前这里照发一笔，`applyBrush` 却一格都写不进去 —— 用户看到「圈跟着鼠标、
+        // 按下去毫无反应」，只能一遍遍地点同一处，误以为笔刷坏了。
+        if (!this._isBrushablePoint(hit.lng, hit.lat)) {
+          this._lastStrokeOutOfArea = true
+          return
+        }
+        this._lastStrokeOutOfArea = false
         this._sprayAt = { lng: hit.lng, lat: hit.lat }
         this._lastHit = { lng: hit.lng, lat: hit.lat }
         this._lastMovePos = { x: movement.position.x, y: movement.position.y }
+        this._downPos = { x: movement.position.x, y: movement.position.y }
+        this._strokeMoved = false
         this._strokeDist = 0
+        this._moveAccum = 0
         this._lastMoveAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
         this.beginStroke().strokeAt(hit.lng, hit.lat)
         // 按住不放也要继续挖：起一个固定节拍的循环反复施加，
@@ -5997,8 +6602,24 @@ export function createTerrainEditModule() {
         // 只要指针真的动了就先记账，**哪怕这一帧没拾取到地形**。
         // 否则指针滑出地表时 hit 为 null 直接 return，`_lastMoveAt` 停在旧值，
         // 定时器会误以为用户「按着没动」，继续在旧位置往下挖。
-        this._lastMoveAt = now
+        //
+        // 但「真的动了」不能按单帧位移算：`MOVE_IDLE_PX` 只有 1px，按住不动的手抖
+        // 每帧都在 1~2px 之间抖，帧帧刷新 `_lastMoveAt`，定时器等的 SPRAY_IDLE
+        // 就永远等不到 —— 表现就是「按住不放根本不加深，得松开重按才掉一层」。
+        // 这里把抖动攒起来：累计超过 MOVE_DRAG_PX 才算用户在拖。
+        this._moveAccum = (this._moveAccum || 0) + pixelDist
+        if (pixelDist >= MOVE_DRAG_PX || this._moveAccum >= MOVE_DRAG_PX) {
+          this._lastMoveAt = now
+          this._moveAccum = 0
+        }
         this._lastMovePos = { x: p.x, y: p.y }
+        // 真的拖动了：从这一刻起冻结加深（见 `_startSpray`）。判据用「离按下点的
+        // 屏幕位移」而不是每帧抖动 —— 按住不动时手也会飘一两像素，用帧间位移判断
+        // 会把「按住不动」误锁成「在拖动」，加深就彻底没反应了。
+        const down = this._downPos
+        if (!this._strokeMoved && down && Math.hypot(p.x - down.x, p.y - down.y) > MOVE_DRAG_PX) {
+          this._strokeMoved = true
+        }
         const hit = this._pickLngLat(p)
         this._updateBrushCursor(hit)
         if (!this._stroking) return
@@ -6052,7 +6673,9 @@ export function createTerrainEditModule() {
       this._sprayAt = null
       this._lastHit = null
       this._lastMovePos = null
+      this._downPos = null
       this._strokeDist = 0
+      this._strokeMoved = false
       this.endStroke()
       // 块面高度变了，边界裙边的顶边得跟着走（底边保持扎在地形以下）
       this._seamDirty = true
@@ -6071,6 +6694,11 @@ export function createTerrainEditModule() {
       if (typeof window === 'undefined') return this
       this._sprayTimer = window.setInterval(() => {
         if (!this._brushEnabled || !this._stroking || !this._sprayAt) return
+        // 这一笔已经拖过了：加深 / 抬高到此为止，剩下的整条轨迹都按同一个标高刷。
+        // 用户的原话是「按着不动才加深，按着拖动要保持深度」——拖动时只要鼠标停一下
+        // 就多挖一级，一条沟拖完就是一个越拖越深的天坑，所以按整笔锁死，不按拍的间隔放行。
+        // 想再挖深一层：松开左键重新按下即可（新的一笔重新从一级开始）。
+        if (this._strokeMoved) return
         // 指针还在移动：这一笔由 MOUSE_MOVE 按路径施加，定时器不参与，
         // 否则「移动 + 定时」会把同一位置叠加两遍，拖一下就成深井
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
@@ -6193,6 +6821,18 @@ export function createTerrainEditModule() {
       const mLng = metersPerDegLng(hit.lat)
       const ring = group.children[1]
       const disc = group.children[0]
+      // 落点是否刷得动：刷不动的地方把圈画成红色、去掉填充，用户一眼就能看出
+      // 「这里不是编辑区」。以前所有位置都画同一个白圈，块外按压毫无反应，
+      // 只能靠反复试错去猜边界（「很多地方刷不动」多半就是这么来的）。
+      const brushable = this._isBrushablePoint(hit.lng, hit.lat)
+      const ringMat: any = ring.material
+      if (ringMat) {
+        if (ringMat.color && typeof ringMat.color.setHex === 'function') {
+          ringMat.color.setHex(brushable ? 0xffffff : 0xff6b6b)
+        }
+        ringMat.opacity = brushable ? 0.85 : 0.95
+      }
+      disc.visible = brushable
       const ringAttr = ring.geometry.getAttribute('position')
       const discAttr = disc.geometry.getAttribute('position')
       const segments = ringAttr.count
@@ -6486,6 +7126,8 @@ export function createTerrainEditModule() {
       this._polygon = []
       this._polygonHeight = []
       this._history = []
+      // 掩膜的增量缓冲跟着地块一起丢掉（含「已刷动格」记录）
+      this._maskBuffers = null
       this._waterLevel = null
       this._texture = null
       this._texturePending = false
@@ -6773,6 +7415,11 @@ export function createTerrainEditModule() {
 
     /**
      * 取一次地表高度，不做 footprint 合并（`sampleHeight` 的内核）。
+     *
+     * 返回的是**屏幕上看得见的那层地表**，不是「编辑后的真值」：
+     * 区域模式里没被刷过的格子是透明的，看得见的是 Cesium 自己的地形，
+     * 此时块面高度不能直接拿去贴道路 / 摆模型，否则它们会浮在可见地形之上
+     * （远景粗 LOD 下同一座山能差几十米）。
      * @private
      */
     _sampleSurfaceOnce(
@@ -6786,7 +7433,25 @@ export function createTerrainEditModule() {
           sink: this._sinkDepth || 0,
           stitch: this._stitch
         })
-        if (height != null) return height
+        if (height != null) {
+          if (this._followVisible && this._areaMode) {
+            const shown = this._shownAt(lng, lat)
+            if (shown < 0.999) {
+              // 透明的地方按当前渲染地形给高度；半透明过渡带按掩膜比例插值，
+              // 这样从「看得见的地形」到「刷出来的块面」之间不会有个高度断层。
+              const rendered = this._sampleRenderedHeight(lng, lat)
+              const base = sampleGridHeight(grid, lng, lat, { height: grid.base })
+              if (
+                rendered != null &&
+                base != null &&
+                Math.abs(rendered - base) <= SEAM_TRUST_GAP
+              ) {
+                return rendered + (height - rendered) * shown
+              }
+            }
+          }
+          return height
+        }
       }
       // 格网外 / 还没圈定范围：退回真实地形。它读的是当前 LOD，
       // 会随视角变（同一座山能差一两米），只适合当兜底，不能当编辑后的基准面。
@@ -6795,6 +7460,11 @@ export function createTerrainEditModule() {
 
     /**
      * 取某个经纬度处「编辑后地表」的高度（米）
+     *
+     * 默认返回的是**编辑后的真值**（导出的高度场、挖填方统计都以它为准）。
+     * 建区域时传了 `followVisible: true` 时改为「屏幕上看得见的那层地表」：
+     * 没刷过的格子返回当前渲染地形高度，半透明过渡带按掩膜比例插值。
+     * 道路 / 贴地模型要跟着可见地形走，就用后一种语义。
      * @function
      */
     sampleHeight(
@@ -6921,7 +7591,8 @@ export function createTerrainEditModule() {
           lng,
           lat,
           height: height == null ? edited.height : height,
-          edited: true
+          // followVisible 下命中透明块面时，交点来自渲染地形高度场而不是编辑块
+          edited: edited.edited !== false
         }
       }
 

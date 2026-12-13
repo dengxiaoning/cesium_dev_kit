@@ -2,7 +2,6 @@
   <div class="terrain-edit-page">
     <div id="cesiumContainer" class="map3d-contaner"></div>
     <div id="threeContainer"></div>
-
     <div class="panel">
       <div class="panel-title">
         <span class="dot"></span>
@@ -54,7 +53,7 @@
       <div class="slider">
         <label>台阶落差 <b>{{ brush.maxDelta }} m</b></label>
         <input type="range" min="0.5" max="20" step="0.5" v-model.number="brush.maxDelta" @input="syncBrush" />
-        <span class="hint">每刷一级的落差；按住左键不放会逐级下挖，拖动沿轨迹刷出平底平台</span>
+        <span class="hint">每刷一级的落差；按着不动会一级级往下挖，按着拖动则保持这一级深度沿轨迹刷出平底</span>
       </div>
 
       <div class="slider" v-if="brush.mode === 'level'">
@@ -74,6 +73,10 @@
       <label class="check">
         <input type="checkbox" v-model="cutSurface" @change="toggleCutSurface" />
         开挖面岩土（陡壁更自然）
+      </label>
+      <label class="check">
+        <input type="checkbox" v-model="ridgeCleanup" @change="toggleRidgeCleanup" />
+        残壁清理（收笔抹平薄脊）
       </label>
 
       <div class="group-title">材质替换</div>
@@ -176,6 +179,7 @@ export default {
       showContour: false,
       useTexture: true,
       cutSurface: true,
+      ridgeCleanup: true,
       targetHeight: null,
       activeTemplate: null,
       brush: { mode: 'lower', radius: 10, maxDelta: 3 },
@@ -353,13 +357,14 @@ export default {
           segments: 600,
           feather: 40,
           texture: this.useTexture,
-          cutSurface: this.cutSurface
+          cutSurface: this.cutSurface,
+          ridgeCleanup: this.ridgeCleanup
         })
         this.syncBrush()
         this.terrainEdit.enableBrush(true)
         this.painting = true
         this.updateStats()
-        this.tip = '按住左键逐级下挖，拖动沿轨迹刷出平底平台；右键转视角，滚轮缩放'
+        this.tip = '按着不动逐级下挖，按着拖动保持同一深度刷平底；右键转视角，滚轮缩放'
       } catch (err) {
         this.error = '生成地形区域失败：' + (err && err.message ? err.message : err)
       } finally {
@@ -386,7 +391,7 @@ export default {
       if (this.painting && this.boxDragMode) this.setBoxDragMode(false)
       this.terrainEdit.enableBrush(this.painting)
       this.tip = this.painting
-        ? '按住左键逐级下挖，拖动刷出平底平台；右键拖动转视角，滚轮缩放'
+        ? '按着不动逐级下挖，按着拖动保持同一深度刷平底；右键拖动转视角，滚轮缩放'
         : '笔刷已关闭：左键拖动可旋转地图、滚轮缩放，随时可以再开启'
       this.updateStats()
     },
@@ -415,6 +420,9 @@ export default {
     },
     toggleCutSurface () {
       this.terrainEdit.setCutSurfaceEnabled(this.cutSurface)
+    },
+    toggleRidgeCleanup () {
+      this.terrainEdit.setRidgeCleanupEnabled(this.ridgeCleanup)
     },
     undo () {
       this.terrainEdit.undo()
@@ -915,6 +923,7 @@ export default {
       const view = data.view || {}
       this.useTexture = view.texture !== false
       this.cutSurface = view.cutSurface === true
+      this.ridgeCleanup = view.ridgeCleanup !== false
       this.showContour = view.contour === true
       if (data.brush) {
         this.brush.mode = data.brush.mode || 'lower'

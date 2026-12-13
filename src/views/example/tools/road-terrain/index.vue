@@ -51,7 +51,14 @@
         </div>
         <div class="row">
           <button class="btn" :disabled="!ready || loading" @click="undo">撤销</button>
-          <button class="btn ghost" :disabled="!ready || loading" @click="rebuildArea">重建区域</button>
+          <button class="btn ghost" :disabled="!ready || loading" @click="rebuildArea"
+            title="按当前视野重新铺设编辑区，镜头不跳回初始位置">
+            重建区域
+          </button>
+        </div>
+        <div v-if="areaInfo" class="area-meta">
+          <span>编辑区 {{ areaInfo.size }} m · {{ areaInfo.lng.toFixed(5) }}, {{ areaInfo.lat.toFixed(5) }}</span>
+          <button class="link" @click="focusArea">定位</button>
         </div>
         <div class="row">
           <button class="btn" :class="{ active: painting }" :disabled="!ready || loading" @click="toggleBrush">
@@ -167,9 +174,24 @@ import type {
 /** 默认场地：泰山一带，原始地形起伏明显，刷出来的坑 / 堆一眼能看出来 */
 const DEFAULT_CENTER: [number, number] = [117.1, 36.25]
 
-/** 编辑区边长（米）与网格分段，沿用地形编辑示例的参数 */
+/** 初始编辑区边长（米）与网格分段，沿用地形编辑示例的参数 */
 const AREA_SIZE = 2400
 const AREA_SEGMENTS = 160
+
+/**
+ * 「按视野重建」时的尺寸上下限。
+ * 上限刻意压到 3000 m：6 km 的块是 58k 个采样点，比 2400 m 的 26k 翻倍还多，
+ * 重建要多等好几秒；远景粗 LOD 下块面与地球的高差也被放大，路面看着就浮在空中。
+ */
+const AREA_SIZE_MIN = 300
+const AREA_SIZE_MAX = 3000
+
+/** 格网分段上下限：顶点数封顶 160×160，重建耗时和逐帧开销都可控 */
+const AREA_SEGMENTS_MIN = 80
+const AREA_SEGMENTS_MAX = 160
+
+/** 每度纬度的米数，用来把经纬度跨度换算成米 */
+const METERS_PER_DEG = 111319.49079327358
 
 /** 内置路面贴图（竖版黄虚线，长边沿路） */
 const DEFAULT_ROAD_TEXTURE = '/static/data/images/Textures/road.png'
@@ -196,6 +218,13 @@ interface HeightCheck {
   native: number | null
   /** edited - native */
   diff: number | null
+}
+
+/** 一块地形编辑区：中心 + 边长 + 分段 */
+interface AreaSpec {
+  center: { lng: number; lat: number }
+  size: number
+  segments: number
 }
 
 export default defineComponent({
@@ -238,6 +267,14 @@ export default defineComponent({
       bindings: [] as Array<{ id: string; model: string }>,
       roads: [] as RoadState[],
       selectedId: null as string | null,
+      /**
+       * 道路高程缓存：编辑区外的点一旦取到过高度就固定下来。
+       * 重建区域 / 缩放时这些点已经不在当前网格里，若退回 globe.getHeight()
+       * 会按当前 LOD 每次取到不同的值——路面因此飘起来，还会产生几千次同步采样卡顿。
+       */
+      roadHeightCache: new Map<string, number>(),
+      /** 当前编辑区（面板展示 + 「定位」用），随每次重建更新 */
+      areaInfo: null as { lng: number; lat: number; size: number } | null,
       check: null as HeightCheck | null,
       tip: '先在①里刷几笔，再切到②沿地形画路，看路面是否跟着坡走',
       error: '',
@@ -245,6 +282,12 @@ export default defineComponent({
       containerInfo: '未初始化',
       checkTimer: 0,
       strokeHandler: null as Cesium.ScreenSpaceEventHandler | null,
+      /** 相机停稳（moveEnd）监听：用来在镜头换 LOD 后重贴道路 */
+      cameraSettleHandler: null as (() => void) | null,
+      /** 重贴道路的防抖定时器（连续缩放时只算最后一次） */
+      roadResampleTimer: 0,
+      /** 重建后延时补贴路面的定时器集合，卸载时统一清掉 */
+      roadFollowTimers: [] as number[],
       /** 地形瓦片渲染出错后是否已退回 0 高程平面（只退一次） */
       terrainFallbackUsed: false,
       renderErrorHandler: null as ((scene: any, error: any) => void) | null
@@ -264,6 +307,14 @@ export default defineComponent({
     window.removeEventListener('keydown', this.onKeyDown)
     if (this.checkTimer) window.clearInterval(this.checkTimer)
     this.checkTimer = 0
+    if (this.roadResampleTimer) window.clearTimeout(this.roadResampleTimer)
+    this.roadResampleTimer = 0
+    this.roadFollowTimers.forEach((timer) => window.clearTimeout(timer))
+    this.roadFollowTimers = []
+    if (this.cameraSettleHandler && this.viewer) {
+      this.viewer.camera.moveEnd.removeEventListener(this.cameraSettleHandler)
+    }
+    this.cameraSettleHandler = null
     this.bindings = []
     if (this.viewer && this.renderErrorHandler) {
       this.viewer.scene.renderError.removeEventListener(this.renderErrorHandler)
@@ -395,6 +446,8 @@ export default defineComponent({
 
       // 两个关键注入：高程来源 + 地表拾取都指向地形编辑器，而不是 Cesium 的原生地形
       this.applyTerrainBindings()
+      // 刻意不在 camera.moveEnd 里重贴路面：缩放时 LOD 每变一次就重取几千个
+      // 高程点，既卡又让路面跟着抖。路面只在地形真正被编辑 / 重建时重算。
 
       kit.road.on('create', (payload) => {
         this.drawing = false
@@ -455,17 +508,83 @@ export default defineComponent({
     /** 把道路的高程 / 拾取接到地形编辑器上；可重复调用，等价于「按当前地形重算」 */
     applyTerrainBindings () {
       if (!this.kit) return
-      const terrain = this.terrainEdit
+      // 两个关键注入：高程来源 + 地表拾取都指向地形编辑器，而不是 Cesium 的原生地形
       this.kit.road.setHeightProvider((lng: number, lat: number) => {
-        const h = terrain?.sampleHeight(lng, lat)
-        // 取不到（区域外）时返回 undefined，交给 Cesium 原生地形兜底
-        return typeof h === 'number' && Number.isFinite(h) ? h : undefined
+        const key = `${lng.toFixed(6)},${lat.toFixed(6)}`
+        const te = this.terrainEdit
+        const grid = (te as any)?._grid
+        // sampleHeight() 在格网外会退回 globe.getHeight()（当前 LOD），
+        // 这个值每次缩放都变。区域外的点必须走缓存，不能让它污染路面高度。
+        const inside = !!grid &&
+          lng >= grid.bounds.minLng && lng <= grid.bounds.maxLng &&
+          lat >= grid.bounds.minLat && lat <= grid.bounds.maxLat
+        if (inside) {
+          const h = te!.sampleHeight(lng, lat)
+          if (typeof h === 'number' && Number.isFinite(h)) {
+            this.roadHeightCache.set(key, h)
+            return h
+          }
+        }
+        const cached = this.roadHeightCache.get(key)
+        return typeof cached === 'number' && Number.isFinite(cached) ? cached : undefined
       })
-      this.kit.road.setSurfacePicker((position: { x: number; y: number }) => {
-        const hit = terrain?.pickSurface(position)
-        if (!hit) return null
+      this.kit.road.setSurfacePicker((position: { x: number; y: number }) =>
+        this.pickSurfaceAt(position)
+      )
+    },
+
+    /**
+     * 光标下的地表点：拾取结果必须真的落在光标正下方。
+     *
+     * `pickSurface` 会同时打编辑块和原生地形，编辑块被抬高 / 挖低、或者重建后块面
+     * 还没对齐当前这一帧时，命中的点会沿视线滑出去，屏幕上就表现为「点不在鼠标下」。
+     * 这里把命中的经纬度投回屏幕复核一次，偏出 8 px 就改用 Cesium 自己的射线命中
+     * ——它一定在光标下，路面高度随后由 heightProvider 逐点重取。
+     */
+    pickSurfaceAt (position: { x: number; y: number }) {
+      const terrain = this.terrainEdit
+      let hit: { lng: number; lat: number; height: number } | null = null
+      try {
+        hit = terrain?.pickSurface(position) ?? null
+      } catch (err) {
+        hit = null
+      }
+      if (hit && this.isUnderCursor(position, hit.lng, hit.lat, hit.height)) {
         return { lng: hit.lng, lat: hit.lat, height: hit.height }
-      })
+      }
+
+      const viewer = this.viewer
+      const windowPosition = new Cesium.Cartesian2(position.x, position.y)
+      const ray = viewer?.camera.getPickRay(windowPosition)
+      const picked = viewer && ray ? viewer.scene.globe.pick(ray, viewer.scene) : null
+      if (!picked) return hit
+      const carto = Cesium.Cartographic.fromCartesian(picked)
+      if (!carto) return hit
+      const lng = Cesium.Math.toDegrees(carto.longitude)
+      const lat = Cesium.Math.toDegrees(carto.latitude)
+      // 高度用射线自己打到的这个面：保证点就压在光标下。
+      // 路面最终高度由 heightProvider 逐点重取，这条兜底只影响控制点本身。
+      return { lng, lat, height: carto.height }
+    },
+
+    /** 拾取点投回屏幕，判断是否就在光标下方（阈值 8 px，约一指宽） */
+    isUnderCursor (
+      position: { x: number; y: number },
+      lng: number,
+      lat: number,
+      height: number
+    ): boolean {
+      const scene = this.viewer?.scene
+      if (!scene) return true
+      try {
+        const p = scene.cartesianToCanvasCoordinates(
+          Cesium.Cartesian3.fromDegrees(lng, lat, height)
+        )
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return false
+        return Math.hypot(p.x - position.x, p.y - position.y) <= 8
+      } catch (err) {
+        return true
+      }
     },
 
     /** 地形改完：让所有道路按新地表重建（setHeightProvider 内部会重渲染） */
@@ -473,6 +592,48 @@ export default defineComponent({
       this.applyTerrainBindings()
       this.refreshRoads()
       this.updateCheck()
+    },
+
+    /**
+     * 镜头停稳后把道路按当前 LOD 再贴一次地面。
+     *
+     * 道路高程是建路时按当时的地形网格取的，而 Cesium 的 globe 会随视角换 LOD——
+     * 远景粗、近景细，同一经纬度能差十几米。滚轮缩放到新层级后不重贴，就会看到
+     * 路面悬在地面上一截；重建到新地点后尤其明显（新地点的瓦片是刚加载的）。
+     *
+     * 触发点用 `camera.moveEnd`（滚轮、拖拽、flyTo 结束都会抛），而不是瓦片进度：
+     * 实测 tileLoadProgressEvent 在连续缩放时长期停在几十个待加载，等不到 0。
+     */
+    bindTerrainSettle () {
+      const camera = this.viewer?.camera
+      if (!camera) return
+      if (this.cameraSettleHandler) {
+        camera.moveEnd.removeEventListener(this.cameraSettleHandler)
+      }
+      this.cameraSettleHandler = () => this.scheduleRoadResample()
+      camera.moveEnd.addEventListener(this.cameraSettleHandler)
+    },
+
+    /** 防抖后重贴道路；正在建区 / 画路时不打扰 */
+    scheduleRoadResample () {
+      if (!this.roads.length || this.loading || this.drawing) return
+      if (this.roadResampleTimer) window.clearTimeout(this.roadResampleTimer)
+      // 留 600 ms 让这一批瓦片精化完，再按新的 LOD 取样
+      this.roadResampleTimer = window.setTimeout(() => {
+        this.roadResampleTimer = 0
+        if (!this.roads.length || this.loading || this.drawing) return
+        // 只重取高程，不动选中态和面板上的其他状态
+        this.applyTerrainBindings()
+      }, 600)
+    },
+
+    /** 延时再贴一次路面（重建后库里可能异步精化基准面，不在同一帧完成） */
+    followRoadsSoon (delay: number) {
+      const timer = window.setTimeout(() => {
+        this.roadFollowTimers = this.roadFollowTimers.filter((item) => item !== timer)
+        this.scheduleRoadResample()
+      }, delay)
+      this.roadFollowTimers.push(timer)
     },
 
     refreshRoads () {
@@ -507,18 +668,36 @@ export default defineComponent({
       }
     },
 
-    async buildArea () {
+    /**
+     * 铺一块可涂抹的编辑区。
+     * 不传 area 时用默认场地（首屏）；传 area 时按给定中心 / 尺寸 / 分段建，
+     * 「按视野重建」走的就是后者。
+     */
+    async buildArea (area?: AreaSpec) {
       if (!this.terrainEdit) return
+      const spec: AreaSpec = area ?? {
+        center: { lng: DEFAULT_CENTER[0], lat: DEFAULT_CENTER[1] },
+        size: AREA_SIZE,
+        segments: AREA_SEGMENTS
+      }
       this.loading = true
       this.tip = '正在采样地形高度并生成可编辑网格…'
       try {
-        await this.terrainEdit.setArea(
-          { lng: DEFAULT_CENTER[0], lat: DEFAULT_CENTER[1] },
-          { size: AREA_SIZE, segments: AREA_SEGMENTS, feather: 90, texture: true, cutSurface: true }
-        )
+        await this.terrainEdit.setArea(spec.center, {
+          size: spec.size,
+          segments: spec.segments,
+          // 羽化按边长走：2400 m 时仍是原来的 90 m，小区域不会出现一圈巨宽的斜坡
+          feather: Math.max(20, Math.round(spec.size * 0.0375)),
+          texture: true,
+          cutSurface: true,
+          // 「所见即所得」：没刷过的格子上 sampleHeight() 返回当前渲染地形高度，
+          // 道路不会按透明块面的真值浮起来；刷过的地方仍然是挖填后的绝对高程。
+          followVisible: true
+        })
+        this.areaInfo = { lng: spec.center.lng, lat: spec.center.lat, size: spec.size }
         this.syncBrush()
         this.terrainEdit.enableBrush(this.mode === 'terrain')
-        // 重建区域后路面高度也要跟着重算
+        // 重建区域后路面高度按新网格重算一次；区域外的点走缓存，不再逐点问 LOD。
         this.refreshRoadHeights()
         this.error = ''
         this.tip = '地形已就绪：左键涂抹，右键转视角；切到「画道路」再沿地形画线'
@@ -529,26 +708,119 @@ export default defineComponent({
       }
     },
 
+    /**
+     * 按当前视野重建编辑区：镜头看哪儿就在哪儿铺，建完不再把镜头拉回初始位置。
+     *
+     * 量取视野范围必须在 clear() 之前做：clear() 会把编辑块连同它盖住的那层地表
+     * 一起移除，之后再拾取只能打到原生地形，视野里自己刷出来的坑 / 台地就不算数了。
+     */
     async rebuildArea () {
-      if (!this.terrainEdit) return
+      if (!this.terrainEdit || this.loading) return
+      const view = this.pickViewArea()
       this.terrainEdit.clear()
       this.drawing = false
       this.kit?.road.cancelDraw()
-      await this.buildArea()
-      this.focusArea()
+      await this.buildArea(view ?? undefined)
+      if (view) {
+        // 关键：不调 focusArea()，镜头保持当前视角
+        this.tip = `已按当前视野重建编辑区（${view.size} m），镜头未移动`
+      } else {
+        // 整个视野都是天空 / 拾不到地表，只能回默认场地，那就把镜头带过去
+        this.focusArea()
+        this.tip = '视野内没有可拾取的地表，已回到默认场地重建'
+      }
+    },
+
+    /**
+     * 量取当前视野并换算成编辑区。
+     *
+     * 中心点定位 + 屏幕 3×3 采样点量尺寸：中心点命中哪儿编辑区就铺在哪儿（和用户
+     * 「看哪儿」一致，贴着地平线看也不会被远处的地面把中心拽偏），3×3 采样取经纬度
+     * 包围盒的较长边 ×1.12 作为边长；命中点不足 3 个时退回「相机离地高度」估算。
+     */
+    pickViewArea (): AreaSpec | null {
+      const viewer = this.viewer
+      const terrain = this.terrainEdit
+      if (!viewer || !terrain) return null
+      const canvas = viewer.scene.canvas
+      const width = canvas.clientWidth || canvas.width
+      const height = canvas.clientHeight || canvas.height
+      if (!width || !height) return null
+
+      const pickAt = (x: number, y: number) => {
+        const hit = terrain.pickSurface({ x, y })
+        if (!hit || !Number.isFinite(hit.lng) || !Number.isFinite(hit.lat)) return null
+        return hit
+      }
+
+      // 靠边采样点通常落在天空里，直接跳过，不留 NaN
+      const hits: Array<{ lng: number; lat: number; height: number }> = []
+      const RATIOS = [0.08, 0.5, 0.92]
+      for (const ry of RATIOS) {
+        for (const rx of RATIOS) {
+          const hit = pickAt(width * rx, height * ry)
+          if (hit) hits.push(hit)
+        }
+      }
+
+      const centerHit = pickAt(width / 2, height / 2)
+      let center = centerHit ? { lng: centerHit.lng, lat: centerHit.lat } : null
+      let size = 0
+      if (hits.length >= 3) {
+        const lngs = hits.map((hit) => hit.lng)
+        const lats = hits.map((hit) => hit.lat)
+        const minLng = Math.min(...lngs)
+        const maxLng = Math.max(...lngs)
+        const minLat = Math.min(...lats)
+        const maxLat = Math.max(...lats)
+        const midLat = (minLat + maxLat) / 2
+        const spanLng = (maxLng - minLng) * METERS_PER_DEG * Math.cos((midLat * Math.PI) / 180)
+        const spanLat = (maxLat - minLat) * METERS_PER_DEG
+        // 留 12% 余量：视野边缘压着的地方也能刷到
+        size = Math.max(spanLng, spanLat) * 1.12
+        // 中心点没打中地表时，退而用采样点的包围盒中心
+        if (!center) center = { lng: (minLng + maxLng) / 2, lat: midLat }
+      }
+      if (!center) return null
+      if (!(size > 0)) size = this.estimateViewSpan(centerHit ? centerHit.height : 0)
+
+      if (!Number.isFinite(size) || size <= 0) return null
+      size = Math.min(AREA_SIZE_MAX, Math.max(AREA_SIZE_MIN, Math.round(size / 100) * 100))
+      // 网格密度跟尺寸走，但顶点数封顶：2400 m ÷ 160 段 = 15 m 一格，和原来的手感一致
+      const segments = Math.min(
+        AREA_SEGMENTS_MAX,
+        Math.max(AREA_SEGMENTS_MIN, Math.round(size / 15))
+      )
+      return { center, size, segments }
+    },
+
+    /** 拾不到足够地表时的兜底：按相机离地高度 × 俯角 × fov 估视野跨度 */
+    estimateViewSpan (groundHeight: number): number {
+      const camera = this.viewer?.camera
+      if (!camera) return AREA_SIZE
+      const carto = Cesium.Cartographic.fromCartesian(camera.positionWC)
+      const height = Math.max(40, (carto ? carto.height : 0) - groundHeight)
+      const pitch = Math.abs(camera.pitch)
+      // 视线越平，同样的离地高度铺得越远
+      const distance = height / Math.max(0.25, Math.sin(pitch))
+      const fovy = (camera.frustum as any)?.fovy
+      const fov = typeof fovy === 'number' && fovy > 0 ? fovy : Math.PI / 3
+      return 2 * distance * Math.tan(fov / 2) * 1.2
     },
 
     focusArea () {
       if (!this.viewer || !this.terrainEdit) return
       const stats = this.terrainEdit.getStats()
       const height = stats ? (stats.minHeight + stats.maxHeight) / 2 : 0
-      const cartesian = Cesium.Cartesian3.fromDegrees(DEFAULT_CENTER[0], DEFAULT_CENTER[1], height)
-      const sphere = new Cesium.BoundingSphere(cartesian, AREA_SIZE / 2)
+      const center = this.areaInfo ?? { lng: DEFAULT_CENTER[0], lat: DEFAULT_CENTER[1], size: AREA_SIZE }
+      const cartesian = Cesium.Cartesian3.fromDegrees(center.lng, center.lat, height)
+      const sphere = new Cesium.BoundingSphere(cartesian, center.size / 2)
       this.viewer.camera.flyToBoundingSphere(sphere, {
         offset: new Cesium.HeadingPitchRange(
           Cesium.Math.toRadians(18),
           Cesium.Math.toRadians(-46),
-          2600
+          // range 跟着区域边长走：2400 m 时还是原来的 2600 m
+          center.size * 1.083
         ),
         duration: 0
       })
@@ -1073,6 +1345,22 @@ export default defineComponent({
   padding: 6px 0;
   font-size: 11px;
   color: #6f93a4;
+}
+.area-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: -2px 0 8px;
+  font-size: 10px;
+  color: #7fa5b6;
+}
+.area-meta span {
+  word-break: break-all;
+}
+.area-meta .link {
+  flex: 0 0 auto;
+  color: #8fe9ff;
 }
 .check-box {
   display: grid;
