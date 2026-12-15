@@ -6,6 +6,36 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.12.0 - 2026-12-15
+
+### 新增 / 变更（Added / Changed）
+
+- `threeJs.renderer`：新增只读访问器，并把 `initThree()` 返回的 `renderer` 从 `any` 收窄为结构化类型。
+  
+  - `kit.threeJs.renderer` 在 `initThree()` 之后即可拿到 three 的 `WebGLRenderer`，之前为 `null`；
+    之前只有 `kit.threeJs._three.renderer` 这种私有写法，或者必须接住 `initThree()` 的返回值；
+  - 新增 `ThreeRenderer` 类型：声明 `info` / `capabilities` / `getContext()` / `domElement` /
+    `getDrawingBufferSize()` / `setViewport()` 等常用成员，其余成员走索引签名兜底。
+    `threeObj.renderer` 与 `ThreeJsInstance.renderer` 都改用该类型，`any` 只留在确实无法约束的地方；
+  - `initThree()` 改为先建 camera / renderer，再一次性组装 `_three`，不再出现「renderer、camera
+    为 null 的半个对象」；
+  - `guides/cesium-three-fusion.*`（中英）补充单上下文下 renderer 的可用 / 禁用清单：
+    `info`、`capabilities`、`readRenderTargetPixels()` 可以读；`setSize`、`setPixelRatio`、
+    `setAnimationLoop`、`render()`、`dispose()` 不要调。
+
+### 修复（Fixed）
+
+- fix(road): 路面与预览面材质补 `forceSinglePass: true`
+  
+  路面（`roadThree.ts` 的 surface）和画路时的预览面都是「带索引 + 透明 + `DoubleSide`」，
+  three 会把这种材质拆成「背面 + 正面」两遍绘制，两遍的 `flippedSided` 参数不同 → 两个 program →
+  `bindingStates` 为同一个 geometry 缓存两个 VAO，每帧白付一次 draw call。融合模式下「同一 geometry
+  多个 VAO」还会放大「three 认为的当前 VAO 与 GL 实际绑定不一致」这类状态错配的面（参照地形地表
+  的 `glDrawElements: Must have element array buffer bound`）。
+  
+  补上 `forceSinglePass: true` 后双面只画一遍，外观不变，draw call 减半，与地形地表 / 水面 /
+  笔刷圆盘的既有做法保持一致。
+
 ## 1.11.0 - 2026-12-14
 
 ### 新增 / 变更（Added / Changed）

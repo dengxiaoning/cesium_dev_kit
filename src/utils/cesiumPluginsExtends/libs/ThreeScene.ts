@@ -536,14 +536,20 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
 
         //three 在背后可能改动任意 GL 状态，这里让它的状态缓存全部失效。
         //
-        //必须用 renderer.resetState() 而不是 state.reset()：Cesium 在它自己的一帧里
-        //会绑定自己的 VAO，而 three 的 bindingStates 仍以为上一个 VAO 还绑着。
-        //正常情况下一帧的开始和结束画的是不同对象（例如地表网格 + 等高线），
-        //`currentState !== state` 会让 three 重新 bindVertexArray，恰好把错误掩盖过去；
-        //一旦场景里只剩一个可绘制对象（关闭等高线后只剩地表网格），两帧的「当前 VAO」
-        //相同，three 直接跳过绑定，drawElements 就会报
-        //"Must have element array buffer bound"，整块地表绘制失败——看起来就是一片漆黑。
-        //resetState() 会连 bindingStates（VAO / 元素缓冲缓存）一起重置并强制重绑。
+        //必须用 renderer.resetState() 而不是 state.reset()：
+        //resetState() = WebGLState.reset() + WebGLBindingStates.reset()。前者只管
+        //blend / depthMask / program / buffer 这些（整个文件没有一处 bindVertexArray），
+        //后者才会把 three 记录的 currentState 打回 defaultState 并置 forceUpdate。
+        //于是下一笔绘制必然重新 bindVertexArray、重设顶点属性与元素缓冲，不会沿用
+        //Cesium 在它自己那一帧里绑上去的 VAO。
+        //
+        //bindingStates.reset() 里那句 `if (currentState === defaultState) return` 只是
+        //幂等短路：只在「上次 reset 之后 three 一笔没画」时命中，此时没有脏绑定要清，
+        //而且真要画时 setup() 仍会因 currentState !== state 重新绑定，不影响正确性。
+        //
+        //不重置的后果：场景里只剩一个可绘制对象时（关闭等高线后只剩地表网格），
+        //两帧的「当前 VAO」相同，three 会跳过 bindVertexArray，drawElements 报
+        //"Must have element array buffer bound"，整块地表不画——看起来就是一片漆黑。
         glTouched = true
         const renderer: any = this.renderer
         if (typeof renderer.resetState === 'function') {

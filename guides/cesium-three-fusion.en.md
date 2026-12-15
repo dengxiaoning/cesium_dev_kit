@@ -72,6 +72,29 @@ kit.threeJs.loop(() => {
 - Do **not** call `renderer.setSize()` in fused mode: assigning canvas width/height clears the
   drawing buffer (and wipes Cesium's frame). Size is driven by Cesium's canvas.
 
+## Getting hold of the renderer
+
+It comes back from `initThree()`, and there is a read-only accessor afterwards:
+
+```ts
+const { renderer } = kit.threeJs.initThree({ fusion: 'single-context' })
+// same thing
+const r = kit.threeJs.renderer
+```
+
+In single-context mode it shares Cesium's canvas and GL context, so:
+
+- Fine to read: `info` (draw calls / triangles), `capabilities`, `getContext()` (which is
+  Cesium's gl), `domElement`, `getDrawingBufferSize()`, `readRenderTargetPixels()`;
+- Do not call: `setSize` / `setPixelRatio` (clears the drawing buffer and wipes Cesium's
+  frame), `setAnimationLoop` (fights Cesium for the render loop), `render()` (bypasses the
+  per-frame state isolation and depth blit, so the next frame tears), `dispose()` (takes
+  Cesium's context down with it);
+- Change with care: `autoClear*` and `setClearColor`. The kit turns autoClear off; turning
+  it back on makes three wipe the globe;
+- Adding post-processing (`EffectComposer`): the composer changes viewport / scissor, so
+  restore Cesium's drawing-buffer size afterwards with `scene.syncViewport()`.
+
 ## Check whether occlusion is active
 
 ```ts

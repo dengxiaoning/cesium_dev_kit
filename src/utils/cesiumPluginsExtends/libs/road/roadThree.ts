@@ -308,6 +308,10 @@ export class RoadThreeLayer {
       transparent: true,
       opacity: surface.opacity ?? 0.95,
       side: THREE.DoubleSide,
+      // 同地形地表：透明 + 双面不拆「背面 + 正面」两遍绘制。
+      // 拆开会按 program.id 各建一个 VAO、每帧多一次 draw call，融合模式下还会放大
+      // 「three 以为的 VAO 与 GL 实际绑定的 VAO 不一致」这类状态错配的面。
+      forceSinglePass: true,
       depthWrite: true,
       // 双保险：几何已抬 15 cm，再加一点深度偏移，陡坡 / 远距离也不会和地形互相裁切
       polygonOffset: true,
@@ -411,6 +415,8 @@ export class RoadThreeLayer {
           transparent: true,
           opacity: 0.55,
           side: THREE.DoubleSide,
+          // 同上：预览面也是索引 + 透明 + 双面，避免拆两遍 / 两个 VAO
+          forceSinglePass: true,
           depthTest: false
         })
       )

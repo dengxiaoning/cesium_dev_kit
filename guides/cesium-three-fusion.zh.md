@@ -68,6 +68,28 @@ kit.threeJs.loop(() => {
 - 融合模式**不要**调 `renderer.setSize()`：给 canvas 宽高赋值会清空绘制缓冲
   （连带擦掉 Cesium 的画面），尺寸由 Cesium 画布决定。
 
+## 拿到 renderer 之后
+
+`initThree()` 的返回值里就有；`initThree()` 之后还可以用只读访问器：
+
+```ts
+const { renderer } = kit.threeJs.initThree({ fusion: 'single-context' })
+// 等价写法
+const r = kit.threeJs.renderer
+```
+
+单上下文下它和 Cesium 共用同一个 canvas 与 GL 上下文，所以：
+
+- 可以读：`info`（draw call / 三角形数）、`capabilities`、`getContext()`（就是 Cesium 那个
+  gl）、`domElement`、`getDrawingBufferSize()`、`readRenderTargetPixels()`；
+- 不要调：`setSize` / `setPixelRatio`（清空绘制缓冲，会擦掉地球）、`setAnimationLoop`
+  （和 Cesium 抢渲染循环）、`render()`（绕过每帧的状态隔离与深度搬运，下一帧花屏）、
+  `dispose()`（会连 Cesium 的上下文一起废掉）；
+- 慎改：`autoClear*` 与 `setClearColor`。kit 已经把它们设成「全关」，改了 three 就会把
+  地球擦掉；
+- 上后处理（`EffectComposer`）：composer 会改 viewport / scissor，画完要恢复成 Cesium 的
+  绘制缓冲尺寸，调 `scene.syncViewport()`。
+
 ## 排查遮挡是否生效
 
 ```ts

@@ -14,12 +14,36 @@ export type ThreeDepthOption = 'none' | 'canvas-blit' | 'shader-copy'
 
 /* ===== 由原 JSDoc @typedef 生成的类型 ===== */
 
+/**
+ * three 的 `WebGLRenderer` 结构（只声明调用方常用的成员）。
+ *
+ * 本库不引 `three` 的类型声明：three 由使用方运行时注入，也允许没装 `@types/three`，
+ * 所以这里给出常用成员，其余成员走索引签名兜底为 `any`。需要完整类型时自行断言：
+ * `kit.threeJs.renderer as unknown as import('three').WebGLRenderer`。
+ */
+export interface ThreeRenderer {
+  /** 渲染统计：`render.calls`（draw call）、`render.triangles`、`memory` 等 */
+  readonly info: any
+  /** GPU 能力查询：`isWebGL2`、`maxTextureSize`、`maxSamples` 等 */
+  readonly capabilities: any
+  /** 画布：single-context 下就是 Cesium 的 canvas */
+  readonly domElement: HTMLCanvasElement
+  /** 底层 WebGL 上下文：single-context 下就是 Cesium 的那个 */
+  getContext(): WebGL2RenderingContext | WebGLRenderingContext
+  /** 绘制缓冲尺寸（设备像素）；传 target 时原地写入并返回 */
+  getDrawingBufferSize(target?: any): any
+  /** 设置视口；融合模式下每帧由 kit 同步，不要长期覆盖 */
+  setViewport(x: number, y: number, width: number, height: number): void
+  /** 其余成员（setSize / dispose 等）不做类型约束，但融合模式下请勿调用 */
+  [key: string]: any
+}
+
 /** three 实例对象（initThree 的返回值） */
 export interface threeObj {
   /** three 场景对象 */
   scene: any
-  /** three 的 WebGLRenderer */
-  renderer: any
+  /** three 的 WebGLRenderer（single-context 下与 Cesium 共用同一个 GL 上下文） */
+  renderer: ThreeRenderer
   /** three 的透视相机 */
   camera: any
 }
@@ -86,6 +110,8 @@ export interface ThreeJsInstance {
   cesiumContainer: any
   threeContainer: any
   _three: threeObj
+  /** three 的 WebGLRenderer（`initThree()` 之前为 `null`，只读） */
+  readonly renderer: ThreeRenderer | null
   /** requestAnimationFrame 句柄 */
   _rafId: number | null
   /** 构造时指定的默认融合模式 */
@@ -279,17 +305,13 @@ ThreeJs.prototype = {
       far = frustum.far
     }
 
-    this._three = {
-      renderer: null,
-      camera: null,
-      scene: null
-    }
-
-    this._three.camera = new THREE.PerspectiveCamera(fov, aspect, near, far)
+    const camera = new THREE.PerspectiveCamera(fov, aspect, near, far)
+    //renderer 先用 any 承接：THREE 由使用方注入，版本差异（outputEncoding 等）交给运行时判断
+    let renderer: any
 
     if (useSingleContext) {
       const context = cesiumScene.context
-      this._three.renderer = new THREE.WebGLRenderer({
+      renderer = new THREE.WebGLRenderer({
         canvas: cesiumScene.canvas,
         context: context._gl,
         alpha: true,
@@ -301,14 +323,13 @@ ThreeJs.prototype = {
         preserveDrawingBuffer: false,
         powerPreference: 'high-performance'
       })
-      const renderer = this._three.renderer
       //四个 autoClear 必须全关，否则 three 会把地球擦掉
       renderer.autoClear = false
       renderer.autoClearColor = false
       renderer.autoClearDepth = false
       renderer.autoClearStencil = false
     } else {
-      this._three.renderer = new THREE.WebGLRenderer({
+      renderer = new THREE.WebGLRenderer({
         alpha: true,
         antialias: true,
         logarithmicDepthBuffer: true,
@@ -317,7 +338,6 @@ ThreeJs.prototype = {
       })
     }
 
-    const renderer = this._three.renderer
     //色彩空间：优先用新 API（r152+ 移除了 outputEncoding）
     if (THREE.SRGBColorSpace !== undefined && 'outputColorSpace' in renderer) {
       renderer.outputColorSpace = THREE.SRGBColorSpace
@@ -327,19 +347,22 @@ ThreeJs.prototype = {
     renderer.shadowMap.enabled = true
     renderer.shadowMap.type = THREE.PCFSoftShadowMap
 
-    this._three.scene = new this._Scene({
+    const scene = new this._Scene({
       // 传元素而不是 id：ThreeScene 内部同样兼容两种写法，这里用已解析的元素更直接
       cesiumDom: this.cesiumContainer || this._containerId,
       threeHabit: this._objHasOwnProperty(options, 'threeHabit', true),
       enableLighting: this._objHasOwnProperty(options, 'enableLighting', true),
       axesHelper: this._objHasOwnProperty(options, 'axesHelper', false),
-      camera: this._three.camera,
-      renderer: renderer,
+      camera,
+      renderer,
       lngLat: options.center || [104.081701757991, 30.627042558105988],
       fusion: useSingleContext ? 'single-context' : 'overlay',
       depth: useSingleContext ? depthOption : 'none',
       precision: precision
     })
+
+    //一次性组装：renderer 一定非空，`threeObj.renderer` 才能收窄成 ThreeRenderer
+    this._three = { renderer, camera, scene }
 
     if (!useSingleContext && this.threeContainer) {
       this.threeContainer.appendChild(renderer.domElement)
@@ -362,6 +385,24 @@ ThreeJs.prototype = {
     }
 
     return this._three
+  },
+
+  /**
+   * three 的 WebGLRenderer（只读）
+   *
+   * `initThree()` 之前为 `null`。`fusion: 'single-context'` 下它与 Cesium 共用同一个
+   * canvas 与 WebGL 上下文：可以读 `info` / `capabilities` / `getContext()` / `domElement`，
+   * 也可以 `readRenderTargetPixels()`；但不要调 `setSize` / `setPixelRatio` /
+   * `setAnimationLoop` / `render` / `dispose`，也不要改 `autoClear*` 与 clear 颜色——
+   * 这些都会打乱 Cesium 自己的帧，取舍见 `guides/cesium-three-fusion`。
+   * @function
+   * @example
+   * const drawCalls = kit.threeJs.renderer?.info.render.calls
+   * @returns {THREE.WebGLRenderer | null}
+   */
+  get renderer(): ThreeRenderer | null {
+    const self = this as unknown as ThreeJsInstance
+    return (self._three && self._three.renderer) || null
   },
 
   /**
