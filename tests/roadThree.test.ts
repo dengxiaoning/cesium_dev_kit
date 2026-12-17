@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest'
+import * as THREE from 'three'
+import { RoadThreeLayer } from '../src/utils/cesiumPluginsExtends/libs/road/roadThree'
+
+function makeLayer () {
+  const scene = new THREE.Scene()
+  const cesium = {
+    Cartesian3: {
+      fromDegrees (lng: number, lat: number, height: number) {
+        return { x: lng * 111000, y: lat * 111000, z: height }
+      }
+    }
+  }
+  return new RoadThreeLayer({
+    three: THREE as any,
+    scene: scene as any,
+    cesium,
+    persistOrientation: false
+  })
+}
+
+function meshPositions (layer: RoadThreeLayer, id: string): Float32Array {
+  const item = (layer as any).roads.get(id)
+  return item.mesh.geometry.getAttribute('position').array as Float32Array
+}
+
+describe('RoadThreeLayer.setRoad 顶点清洗（路面带整条消失加固）', () => {
+  const base = [
+    { lng: 117.1, lat: 36.25, height: 1000 },
+    { lng: 117.102, lat: 36.251, height: 1005 },
+    { lng: 117.104, lat: 36.252, height: 1010 }
+  ]
+
+  it('边线出现 NaN 坐标时顶点仍全部有限，包围球有效，且不做视锥剔除', () => {
+    const layer = makeLayer()
+    const left = base.map((p, i) => (i === 1 ? { ...p, lng: NaN } : { ...p }))
+    const right = base.map((p) => ({ ...p }))
+    const ok = layer.setRoad('r1', { points: base, width: 12, left, right })
+    expect(ok).toBe(true)
+    const pos = meshPositions(layer, 'r1')
+    // 非索引化（drawArrays）：每个路段 6 个顶点（2 个三角）
+    expect(pos.length).toBe((base.length - 1) * 6 * 3)
+    expect(Array.from(pos).every((v) => Number.isFinite(v))).toBe(true)
+    const mesh = (layer as any).roads.get('r1').mesh
+    expect(mesh.geometry.boundingSphere).toBeTruthy()
+    expect(Number.isFinite(mesh.geometry.boundingSphere.radius)).toBe(true)
+    expect(mesh.frustumCulled).toBe(false)
+  })
+
+  it('中心线高度为 NaN 且自带边线也无效时，退到相邻有效顶点对，不产生 NaN', () => {
+    const layer = makeLayer()
+    const points = base.map((p, i) => (i === 0 ? { ...p, height: NaN } : { ...p }))
+    const left = base.map((p, i) => (i === 0 ? { ...p, lng: NaN, lat: NaN } : { ...p }))
+    const right = base.map((p, i) => (i === 0 ? { ...p, lng: NaN, lat: NaN } : { ...p }))
+    const ok = layer.setRoad('r2', { points, width: 12, left, right })
+    expect(ok).toBe(true)
+    const pos = meshPositions(layer, 'r2')
+    expect(Array.from(pos).every((v) => Number.isFinite(v))).toBe(true)
+    // 第一个顶点对被后面的有效顶点对回填，不再落到原点 (0,0,0)
+    const first = [pos[0], pos[1], pos[2], pos[3], pos[4], pos[5]]
+    expect(first.some((v) => v !== 0)).toBe(true)
+    const mesh = (layer as any).roads.get('r2').mesh
+    expect(mesh.frustumCulled).toBe(false)
+  })
+
+  it('重复 setRoad（缩放重贴 / 调宽度）原地更新同一网格与材质，不 dispose 重建', () => {
+    const layer = makeLayer()
+    layer.setRoad('r3', { points: base, width: 12 })
+    const first = (layer as any).roads.get('r3')
+    const firstMesh = first.mesh
+    const firstMat = firstMesh.material
+    const posBefore = Array.from(meshPositions(layer, 'r3'))
+    layer.setRoad('r3', { points: base, width: 21 })
+    const second = (layer as any).roads.get('r3')
+    expect(second.mesh).toBe(firstMesh)
+    // 规格没变（宽度不进材质签名）：材质原样复用，不触发 dispose → 重建程序
+    expect(second.mesh.material).toBe(firstMat)
+    const posAfter = Array.from(meshPositions(layer, 'r3'))
+    expect(posAfter.length).toBe(posBefore.length)
+    expect(posAfter.every((v) => Number.isFinite(v))).toBe(true)
+    // 几何真的换成了新宽度：左右边线间距变大
+    // （非索引三角流首段 = L0,L1,R0,R0,L1,R1，v0=L0 与 v2=R0 的距离即路宽）
+    const span = (pos: number[]) =>
+      Math.hypot(pos[6] - pos[0], pos[7] - pos[1], pos[8] - pos[2])
+    expect(span(posAfter)).toBeGreaterThan(span(posBefore))
+  })
+
+  })

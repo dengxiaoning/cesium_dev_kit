@@ -746,6 +746,21 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
       const renderState = context._currentRenderState
       const passState = context._currentPassState
 
+      // **必须先解绑 three 的 VAO**：ELEMENT_ARRAY_BUFFER 的绑定是 VAO 状态的一部分。
+      // three 画完最后一笔后它的 VAO 还绑着，交还控制权后 Cesium 创建/上传缓冲区时
+      // 调用 `gl.bindBuffer(ELEMENT_ARRAY_BUFFER, ...)`，会直接写进 three 这个 VAO；
+      // 下一帧 three 复用该 VAO（EBO 是 VAO 状态，不会再重新 bind），drawElements
+      // 就报 `GL_INVALID_OPERATION: Must have element array buffer bound`，整块地表
+      // 不绘制 —— 裁剪洞底直接透出天空盒（那块带星点的黑斑）。解绑后 Cesium 的
+      // buffer 绑定落在默认 VAO 上，three 的 VAO 内部状态保持完整。
+      if (gl && typeof gl.bindVertexArray === 'function') {
+        try {
+          gl.bindVertexArray(null)
+        } catch (err) {
+          /* 个别实现不支持时忽略 */
+        }
+      }
+
       //帧缓冲：置 undefined 后 Cesium 下次一定会重新 bind（Cesium 自己在 endFrame 也这么干）
       context._currentFramebuffer = undefined
 

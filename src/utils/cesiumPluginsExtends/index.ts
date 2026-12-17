@@ -48,8 +48,22 @@ export type {
   TerrainHeightsPayload,
   HeightField,
   TerrainTemplateType,
-  TerrainTemplateOptions
+  TerrainTemplateOptions,
+  TerrainSurfaceChangeEvent,
+  TerrainSurfaceChangeKind,
+  TerrainSurfaceChangeHandler,
+  TerrainEditMultiSnapshot,
+  TerrainRegion,
+  TerrainRegionSummary,
+  TerrainStrokeRouteMode,
+  TerrainStrokeOptions,
+  TerrainSampleHeightOptions,
+  TerrainSurfaceBinding
 } from './libs/TerrainEdit'
+export type {
+  RoadRefreshSurfaceOptions,
+  RoadLngLatBounds
+} from './libs/Road'
 export type {
   PerfInstance,
   PerfConstructor,

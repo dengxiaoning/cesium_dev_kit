@@ -224,8 +224,18 @@ await kit.terrainEdit.setArea({ lng, lat }, { size: 2400, segments: 160 })
 - 参数语义：`sampleHeight` 的返回值是**编辑面**高程，`pickSurface` 在坑底 / 台阶立面也能命中；
 - 路面高程**逐点重新采样**：中心线按 8 m 补密后每个点都取一次地表高，左右边线也各自取高，
   所以陡坡、横坡上都是「面贴着面」，不是两个控制点之间拉一条直坡；
-- 地形再被改动后，重新调一次 `setHeightProvider(同一个函数)` 就会按新地表重建路面
-  （示例页在鼠标松开时自动做这件事）。
+- 地形再被改动后，路面会**自动**按新地表重建：`createKit()` 已经把
+  `terrainEdit.on('surfacechange')` 接到 `road.refreshSurface()`，形变 / 重建区域 /
+  撤销 / 导入之后都会在 120ms 内合并重烘一次，按事件带的范围只重做相交的道路。
+  自己管理实例（不走 kit）时手动接一行即可：
+
+  ```ts
+  terrainEdit.on('surfacechange', (e) => {
+    if (e.heightsChanged) road.refreshSurface({ bounds: e.bounds })
+  })
+  ```
+
+  仍保留老写法 `setHeightProvider(同一个函数)`（等价于全量重烘），但不再必需。
 
 ## 常见问题
 

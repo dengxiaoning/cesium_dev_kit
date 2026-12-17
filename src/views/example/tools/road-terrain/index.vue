@@ -7,7 +7,7 @@
     <div class="panel">
       <div class="panel-title">
         <span class="dot"></span>
-        道路 + 编辑地形
+        道路 + 多区域地形
         <span class="badge" :class="{ off: !terrainReady }">{{ terrainReady ? '世界地形' : '平面地形' }}</span>
       </div>
 
@@ -25,6 +25,39 @@
           ② 画道路
         </button>
       </div>
+
+      <!-- 多区域地形编辑：区域列表放在模式行下面，任何模式下首屏都能看到、能切区 -->
+      <div class="group-title">编辑区域（{{ regions.length }}）<span class="group-aside">多区域</span></div>
+      <div class="row">
+        <button class="btn" :disabled="!ready || loading" @click="addRegionInView"
+          title="按当前视野追加一块新的编辑区；已有区域及其中的编辑全部原样保留">
+          ＋ 按视野添加区域
+        </button>
+      </div>
+      <div v-if="!regions.length" class="empty">还没有编辑区域：点「＋ 按视野添加区域」在地面上建第一块</div>
+      <div v-for="region in regions" :key="region.id" class="road-item region-item"
+        :class="{ active: region.active, off: !region.visible }" @click="activateRegion(region.id)">
+        <span class="road-name">
+          {{ region.name }}<em v-if="region.active" class="tag">活动</em>
+        </span>
+        <span class="road-meta">z{{ region.zIndex }}<template v-if="regionSpan(region)"> · {{ regionSpan(region) }} m</template></span>
+        <button class="mini" :title="region.visible ? '隐藏这一块' : '显示这一块'"
+          @click.stop="toggleRegionVisible(region)">{{ region.visible ? '隐' : '显' }}</button>
+        <button class="mini" title="上移一层（重叠处优先）" @click.stop="raiseRegion(region)">↑</button>
+        <button class="mini" title="下移一层" @click.stop="lowerRegion(region)">↓</button>
+        <button class="link" @click.stop="deleteRegion(region)">删除</button>
+      </div>
+      <div class="row modes">
+        <button v-for="item in strokeRoutes" :key="item.value" class="chip" :disabled="!ready"
+          :class="{ active: strokeRoute === item.value }" @click="changeStrokeRoute(item.value)">
+          {{ item.label }}
+        </button>
+      </div>
+      <p class="hint">
+        多区域：点区域行切换「活动区域」，笔刷、撤销都只作用于它；重叠处按层级显示（z 大的压在上面）。
+        三个路由按钮是笔刷落点：仅当前区 / 只刷命中里最上层 / 所有命中区一起刷。
+        「重建区域」不再清空已刷地形——视野在已有区域内就切过去，在区域外才追加新块。单区域的用法和以前一样。
+      </p>
 
       <template v-if="mode === 'terrain'">
         <div class="row modes">
@@ -52,7 +85,7 @@
         <div class="row">
           <button class="btn" :disabled="!ready || loading" @click="undo">撤销</button>
           <button class="btn ghost" :disabled="!ready || loading" @click="rebuildArea"
-            title="按当前视野重新铺设编辑区，镜头不跳回初始位置">
+            title="按当前视野补一块编辑区：视野在已有区域内就切过去，在区域外就追加新块；不清空任何已刷地形">
             重建区域
           </button>
         </div>
@@ -168,7 +201,9 @@ import { staticUrl } from '@/utils/staticUrl'
 import type {
   ResModulesType,
   RoadState,
-  RoadSurfaceMaterial
+  RoadSurfaceMaterial,
+  TerrainRegionSummary,
+  TerrainStrokeRouteMode
 } from '@/utils/cesiumPluginsExtends/index'
 
 /** 默认场地：泰山一带，原始地形起伏明显，刷出来的坑 / 堆一眼能看出来 */
@@ -268,13 +303,28 @@ export default defineComponent({
       roads: [] as RoadState[],
       selectedId: null as string | null,
       /**
-       * 道路高程缓存：编辑区外的点一旦取到过高度就固定下来。
-       * 重建区域 / 缩放时这些点已经不在当前网格里，若退回 globe.getHeight()
-       * 会按当前 LOD 每次取到不同的值——路面因此飘起来，还会产生几千次同步采样卡顿。
+       * 道路高程缓存（**取高时缓存优先**）：
+       * 一条 5 km 的路，中心线 + 左右边线就有 3000+ 个采样点；其中编辑区外的点
+       * 走 `globe.getHeight()` 一次要 ~1.3 ms，每次拖动路宽都全量重采会同步阻塞
+       * 主线程 3 s 以上——表现就是「改一下路宽整页卡死、缩放点击全无反应」。
+       * 缓存失效靠 `terrainEdit.on('surfacechange')`（按变更 bounds 精确作废）。
        */
       roadHeightCache: new Map<string, number>(),
+      /** surfacechange 的取消订阅句柄 */
+      roadCacheOff: null as null | (() => void),
+      /** 路宽 / 抬高滑块的合并定时器（停手后只重渲染一次） */
+      roadParamTimer: 0,
       /** 当前编辑区（面板展示 + 「定位」用），随每次重建更新 */
       areaInfo: null as { lng: number; lat: number; size: number } | null,
+      /** 多区域：区域摘要列表（listRegions，zIndex 升序） */
+      regions: [] as TerrainRegionSummary[],
+      /** 多区域：当前笔刷路由（setStrokeRoute） */
+      strokeRoute: 'active' as TerrainStrokeRouteMode,
+      strokeRoutes: [
+        { value: 'active' as TerrainStrokeRouteMode, label: '仅当前区' },
+        { value: 'top' as TerrainStrokeRouteMode, label: '只刷最上层' },
+        { value: 'all' as TerrainStrokeRouteMode, label: '所有命中区' }
+      ] as Array<{ value: TerrainStrokeRouteMode; label: string }>,
       check: null as HeightCheck | null,
       tip: '先在①里刷几笔，再切到②沿地形画路，看路面是否跟着坡走',
       error: '',
@@ -305,6 +355,16 @@ export default defineComponent({
   },
   beforeUnmount () {
     window.removeEventListener('keydown', this.onKeyDown)
+    if (this.roadCacheOff) {
+      try {
+        this.roadCacheOff()
+      } catch (err) {
+        /* 忽略取消订阅失败 */
+      }
+      this.roadCacheOff = null
+    }
+    if (this.roadParamTimer) window.clearTimeout(this.roadParamTimer)
+    this.roadParamTimer = 0
     if (this.checkTimer) window.clearInterval(this.checkTimer)
     this.checkTimer = 0
     if (this.roadResampleTimer) window.clearTimeout(this.roadResampleTimer)
@@ -410,6 +470,38 @@ export default defineComponent({
       // rectangles 抛错，地形瓦片全废、整页黑屏。
       this.viewer = markRaw(kit.viewer)
       this.terrainEdit = markRaw(kit.terrainEdit)
+      // 地表一变（涂抹 / 模板 / 撤销 / 增删区域）就作废道路高程缓存：
+      // 有 bounds 就只丢受影响的那一片，没 bounds（清空 / 导入）整表清空。
+      if (this.terrainEdit && typeof (this.terrainEdit as any).on === 'function') {
+        this.roadCacheOff = (this.terrainEdit as any).on('surfacechange', (evt: any) => {
+          const bounds = evt && evt.bounds
+          if (!bounds || typeof bounds.minLng !== 'number') {
+            this.roadHeightCache.clear()
+          } else {
+            const pad = 0.002
+            const minLng = bounds.minLng - pad
+            const maxLng = bounds.maxLng + pad
+            const minLat = bounds.minLat - pad
+            const maxLat = bounds.maxLat + pad
+            for (const key of Array.from(this.roadHeightCache.keys())) {
+              const comma = key.indexOf(',')
+              const lng = Number(key.slice(0, comma))
+              const lat = Number(key.slice(comma + 1))
+              if (lng >= minLng && lng <= maxLng && lat >= minLat && lat <= maxLat) {
+                this.roadHeightCache.delete(key)
+              }
+            }
+          }
+          // 作废缓存还不够：路面几何还钉在旧高程上。让库按 bounds 把受影响的路
+          // 重贴一遍（120ms 合并、单路容错），否则「刷完地形路面不跟着走」——
+          // 地形刷低了路面悬空（飘），刷高了路面埋进地里（缩放后路面带消失）。
+          this.kit?.road.refreshSurface(
+            bounds && typeof bounds.minLng === 'number' ? { bounds } : {}
+          )
+        })
+      }
+      // 调试挂在 window 上：多区域接口可以直接从控制台验
+      ;(window as any).__terrainEdit = this.terrainEdit
       // 打印容器解析结果：确认 context.containerEl 就是刚传进去的那个元素
       this.containerInfo = this.describeContainer(kit, containerEl)
       // 地形瓦片坏掉时 Cesium 会停掉渲染循环（整页变黑），这里兜一层：
@@ -475,10 +567,18 @@ export default defineComponent({
         this.bindings = this.bindings.filter((item) => item.id !== payload.bindingId)
       })
 
-      // 松手即重算：笔刷把地形刷完，已有道路按新地表重新取高
+      // 松手即重算：笔刷把地形刷完，已有道路按新地表重新取高。
+      // 这里必须等 TerrainEdit 自己的收笔（LEFT_UP → _finishStroke → surfacechange
+      // 作废缓存）先跑完再重贴——这个 handler 比 TerrainEdit 的笔刷 handler 先注册、
+      // 同一个事件里先触发，立即 refreshRoadHeights 会用还没作废的旧缓存把路面
+      // 钉回编辑前的高度（用户反馈的「绘制道路还是会飘」的根因）。
       const handler = new Cesium.ScreenSpaceEventHandler(this.viewer.scene.canvas)
       handler.setInputAction(() => {
-        if (this.mode === 'terrain' && this.roads.length) this.refreshRoadHeights()
+        if (this.mode === 'terrain' && this.roads.length) {
+          window.setTimeout(() => {
+            if (this.mode === 'terrain' && this.roads.length) this.refreshRoadHeights()
+          }, 0)
+        }
         this.updateCheck()
       }, Cesium.ScreenSpaceEventType.LEFT_UP)
       this.strokeHandler = handler
@@ -508,25 +608,35 @@ export default defineComponent({
     /** 把道路的高程 / 拾取接到地形编辑器上；可重复调用，等价于「按当前地形重算」 */
     applyTerrainBindings () {
       if (!this.kit) return
+      // 路面离地抬量：近景（缩放到几百米）时路面三角面与地形瓦片深度打架，
+      // 路面会被地形啃成虚线甚至整段消失（用户反馈「缩放后路面带消失」）。
+      // 抬 0.35m 视觉上察觉不到，却能让路面稳定压在地表之上。
+      const surfaceLift = 0.35
       // 两个关键注入：高程来源 + 地表拾取都指向地形编辑器，而不是 Cesium 的原生地形
       this.kit.road.setHeightProvider((lng: number, lat: number) => {
         const key = `${lng.toFixed(6)},${lat.toFixed(6)}`
-        const te = this.terrainEdit
-        const grid = (te as any)?._grid
-        // sampleHeight() 在格网外会退回 globe.getHeight()（当前 LOD），
-        // 这个值每次缩放都变。区域外的点必须走缓存，不能让它污染路面高度。
-        const inside = !!grid &&
-          lng >= grid.bounds.minLng && lng <= grid.bounds.maxLng &&
-          lat >= grid.bounds.minLat && lat <= grid.bounds.maxLat
-        if (inside) {
-          const h = te!.sampleHeight(lng, lat)
-          if (typeof h === 'number' && Number.isFinite(h)) {
-            this.roadHeightCache.set(key, h)
-            return h
-          }
-        }
+        // 缓存优先：拖一次路宽滑块会连续触发几十次 _renderRoad，
+        // 每条路 3000+ 采样点若每次都走 globe.getHeight（~1.3 ms/点）就是几十秒的同步阻塞。
+        // 缓存由 surfacechange 按 bounds 精确作废，所以拖宽度 / 切缩放时直接命中。
         const cached = this.roadHeightCache.get(key)
-        return typeof cached === 'number' && Number.isFinite(cached) ? cached : undefined
+        if (typeof cached === 'number' && Number.isFinite(cached)) return cached + surfaceLift
+        const te = this.terrainEdit
+        // `fallback: 'none'`：只认编辑区（多区域时按落点路由到命中区域里 zIndex 最高的那块），
+        // 区域外返回 null，再退回 Cesium 原生地形高度，取到后同样写缓存固定下来
+        // （否则会随 LOD 抖动，路面飘起来）。
+        // 缓存上限护栏：拖路宽带出很多不同边线坐标，超限时整体丢掉重采，避免无限增长。
+        if (this.roadHeightCache.size > 120000) this.roadHeightCache.clear()
+        const h = te?.sampleHeight(lng, lat, { fallback: 'none' })
+        if (typeof h === 'number' && Number.isFinite(h)) {
+          this.roadHeightCache.set(key, h)
+          return h + surfaceLift
+        }
+        const native = this.nativeHeight(lng, lat)
+        if (native != null) {
+          this.roadHeightCache.set(key, native)
+          return native + surfaceLift
+        }
+        return undefined
       })
       this.kit.road.setSurfacePicker((position: { x: number; y: number }) =>
         this.pickSurfaceAt(position)
@@ -536,10 +646,10 @@ export default defineComponent({
     /**
      * 光标下的地表点：拾取结果必须真的落在光标正下方。
      *
-     * `pickSurface` 会同时打编辑块和原生地形，编辑块被抬高 / 挖低、或者重建后块面
-     * 还没对齐当前这一帧时，命中的点会沿视线滑出去，屏幕上就表现为「点不在鼠标下」。
-     * 这里把命中的经纬度投回屏幕复核一次，偏出 8 px 就改用 Cesium 自己的射线命中
-     * ——它一定在光标下，路面高度随后由 heightProvider 逐点重取。
+     * `pickSurface` 返回的已经是相机射线与可见地表（编辑块 / 渲染地形）的交点，高度也是
+     * 射线交点自己的高度 —— 投回屏幕必然在光标下。这里不能再因为二次投影超过几像素
+     * 就退回 `globe.pick`：那会命中编辑区底下被裁掉的原地形，坑越深落点沿视线偏出去
+     * 几十上百米，画路时控制点看着在光标下、画完按编辑高度重建一下子就「飘」走了。
      */
     pickSurfaceAt (position: { x: number; y: number }) {
       const terrain = this.terrainEdit
@@ -549,7 +659,7 @@ export default defineComponent({
       } catch (err) {
         hit = null
       }
-      if (hit && this.isUnderCursor(position, hit.lng, hit.lat, hit.height)) {
+      if (hit) {
         return { lng: hit.lng, lat: hit.lat, height: hit.height }
       }
 
@@ -557,9 +667,9 @@ export default defineComponent({
       const windowPosition = new Cesium.Cartesian2(position.x, position.y)
       const ray = viewer?.camera.getPickRay(windowPosition)
       const picked = viewer && ray ? viewer.scene.globe.pick(ray, viewer.scene) : null
-      if (!picked) return hit
+      if (!picked) return null
       const carto = Cesium.Cartographic.fromCartesian(picked)
-      if (!carto) return hit
+      if (!carto) return null
       const lng = Cesium.Math.toDegrees(carto.longitude)
       const lat = Cesium.Math.toDegrees(carto.latitude)
       // 高度用射线自己打到的这个面：保证点就压在光标下。
@@ -695,10 +805,15 @@ export default defineComponent({
           followVisible: true
         })
         this.areaInfo = { lng: spec.center.lng, lat: spec.center.lat, size: spec.size }
+        this.refreshRegions()
         this.syncBrush()
         this.terrainEdit.enableBrush(this.mode === 'terrain')
         // 重建区域后路面高度按新网格重算一次；区域外的点走缓存，不再逐点问 LOD。
         this.refreshRoadHeights()
+        // 重建当下瓦片还是新视野的粗 LOD，等它精化完再贴两次，
+        // 否则路面烘的是过渡期高度，瓦片细下来后就被地面盖住（看着像道路消失）。
+        this.followRoadsSoon(400)
+        this.followRoadsSoon(1200)
         this.error = ''
         this.tip = '地形已就绪：左键涂抹，右键转视角；切到「画道路」再沿地形画线'
       } catch (err) {
@@ -709,25 +824,95 @@ export default defineComponent({
     },
 
     /**
-     * 按当前视野重建编辑区：镜头看哪儿就在哪儿铺，建完不再把镜头拉回初始位置。
+     * 按当前视野「补一块可编辑区」——**不清空任何已编辑地形**。
      *
-     * 量取视野范围必须在 clear() 之前做：clear() 会把编辑块连同它盖住的那层地表
-     * 一起移除，之后再拾取只能打到原生地形，视野里自己刷出来的坑 / 台地就不算数了。
+     * 老实现是 clear() + setArea()：不管视野里有没有正在编辑的块，一律推倒重来，
+     * 用户刷出来的坑 / 台地被整块清掉。现在改成多区域语义：
+     * - 视野中心落在已有区域内 → 直接切到那块当活动区域（数据原样不动）；
+     * - 视野在区域外 → 按视野 addArea 追加一块新区域，老区域连同刷过的地形全部保留。
+     * 要丢掉某块请用区域行上的「删除」。
      */
     async rebuildArea () {
       if (!this.terrainEdit || this.loading) return
       const view = this.pickViewArea()
-      this.terrainEdit.clear()
-      this.drawing = false
-      this.kit?.road.cancelDraw()
-      await this.buildArea(view ?? undefined)
-      if (view) {
-        // 关键：不调 focusArea()，镜头保持当前视角
-        this.tip = `已按当前视野重建编辑区（${view.size} m），镜头未移动`
-      } else {
-        // 整个视野都是天空 / 拾不到地表，只能回默认场地，那就把镜头带过去
-        this.focusArea()
-        this.tip = '视野内没有可拾取的地表，已回到默认场地重建'
+      if (!view) {
+        this.tip = '视野内没有可拾取的地表，请把镜头挪到能看到地面的位置再重建区域'
+        return
+      }
+      const covering = this.regionAtViewCenter(view)
+      if (covering) {
+        this.activateRegion(covering.id)
+        this.tip = `当前视野在 ${covering.name} 内：已切到该区域继续编辑，没有清空任何已刷地形；要新建一块请先把镜头移到区域外`
+        return
+      }
+      await this.appendRegionInView(view, '已按当前视野新增编辑区')
+    },
+
+    /** 区域跨度（取包围盒较长边，米）；没有边界时返回 0 */
+    regionSpan (region: TerrainRegionSummary): number {
+      const b = region.bounds
+      if (!b) return 0
+      const midLat = ((b.minLat + b.maxLat) / 2) * Math.PI / 180
+      const spanLng = (b.maxLng - b.minLng) * METERS_PER_DEG * Math.cos(midLat)
+      const spanLat = (b.maxLat - b.minLat) * METERS_PER_DEG
+      return Math.round(Math.max(spanLng, spanLat))
+    },
+
+    /** 视野中心点落在哪些已有区域里（重叠时取 zIndex 最高的那块）；不在任何区域里返回 null */
+    regionAtViewCenter (view: AreaSpec): TerrainRegionSummary | null {
+      const lng = view.center.lng
+      const lat = view.center.lat
+      let best: TerrainRegionSummary | null = null
+      for (const region of this.regions) {
+        const b = region.bounds
+        if (!b) continue
+        if (lng < b.minLng || lng > b.maxLng || lat < b.minLat || lat > b.maxLat) continue
+        if (!best || region.zIndex > best.zIndex) best = region
+      }
+      return best
+    },
+
+    /** 视野是否整块都压在某个已有区域上（视野跨度 ≤ 该区域包围盒两边） */
+    regionCoversView (view: AreaSpec): TerrainRegionSummary | null {
+      const hit = this.regionAtViewCenter(view)
+      if (!hit || !hit.bounds) return null
+      const b = hit.bounds
+      const spanLat = view.size / METERS_PER_DEG
+      const spanLng = spanLat / Math.max(0.2, Math.cos((view.center.lat * Math.PI) / 180))
+      return b.maxLat - b.minLat >= spanLat && b.maxLng - b.minLng >= spanLng ? hit : null
+    },
+
+    /** 按视野追加一块编辑区（保留所有已有区域与其中的编辑），建完切为活动区域并重贴道路 */
+    async appendRegionInView (view: AreaSpec, tip: string) {
+      if (!this.terrainEdit) return
+      this.loading = true
+      this.tip = '正在按当前视野追加编辑区域…'
+      try {
+        await this.terrainEdit.addArea(
+          { lng: view.center.lng, lat: view.center.lat },
+          {
+            size: view.size,
+            segments: view.segments,
+            feather: Math.max(20, Math.round(view.size * 0.0375)),
+            texture: true,
+            cutSurface: true,
+            followVisible: true
+          }
+        )
+        this.areaInfo = { lng: view.center.lng, lat: view.center.lat, size: view.size }
+        this.refreshRegions()
+        this.syncBrush()
+        this.terrainEdit.enableBrush(this.mode === 'terrain')
+        // 新区域进来了：道路按新地表重算，并等瓦片精化后再贴两次
+        this.refreshRoadHeights()
+        this.followRoadsSoon(400)
+        this.followRoadsSoon(1200)
+        this.error = ''
+        this.tip = `${tip}（${view.size} m），原有区域的编辑全部保留；点区域行可切回别的块`
+      } catch (err) {
+        this.error = '添加编辑区域失败：' + this.errText(err)
+      } finally {
+        this.loading = false
       }
     },
 
@@ -826,6 +1011,132 @@ export default defineComponent({
       })
     },
 
+    /** 多区域：刷新面板上的区域列表（区域增删 / 切区 / 层级 / 显隐后统一调它） */
+    refreshRegions () {
+      try {
+        this.regions = this.terrainEdit ? this.terrainEdit.listRegions() : []
+      } catch (err) {
+        this.regions = []
+      }
+    },
+
+    /** 多区域：按当前视野追加一块编辑区（取景逻辑与「重建区域」相同，但不清掉已有区域） */
+    async addRegionInView () {
+      if (!this.terrainEdit || this.loading) return
+      const view = this.pickViewArea()
+      if (!view) {
+        this.tip = '视野内没有可拾取的地表，请先把镜头挪到能看到地面的位置再加区域'
+        return
+      }
+      // 视野整块已经被某区域盖住：再点一次只会叠一块一模一样的区域，直接切过去
+      const covered = this.regionCoversView(view)
+      if (covered) {
+        this.activateRegion(covered.id)
+        this.tip = `当前视野已被 ${covered.name} 覆盖，已切到它；要再叠一块请先把镜头挪开`
+        return
+      }
+      await this.appendRegionInView(view, '已追加编辑区域')
+    },
+
+    /** 多区域：切换活动区域（笔刷、撤销、「重建区域」都跟着它走） */
+    activateRegion (id: string) {
+      const te = this.terrainEdit
+      if (!te || this.loading) return
+      try {
+        if (te.getActiveRegion() !== id) {
+          te.setActiveRegion(id)
+          this.syncBrush()
+          te.enableBrush(this.mode === 'terrain')
+          this.tip = `已切换到 ${id}：笔刷与「重建区域」都作用于它`
+        }
+        this.refreshRegions()
+      } catch (err) {
+        this.error = '切换区域失败：' + this.errText(err)
+      }
+    },
+
+    /** 多区域：显隐某块区域 */
+    toggleRegionVisible (region: TerrainRegionSummary) {
+      const te = this.terrainEdit
+      if (!te) return
+      try {
+        te.setRegionVisible(region.id, !region.visible)
+        this.refreshRegions()
+      } catch (err) {
+        this.error = '切换显隐失败：' + this.errText(err)
+      }
+    },
+
+    /** 多区域：上移一层（重叠处优先显示） */
+    raiseRegion (region: TerrainRegionSummary) {
+      this.moveRegionZ(region, 1)
+    },
+
+    /** 多区域：下移一层 */
+    lowerRegion (region: TerrainRegionSummary) {
+      this.moveRegionZ(region, -1)
+    },
+
+    /** 多区域：与相邻区域交换 zIndex（相同时用 ±1 拉开，避免换完还是同一个值） */
+    moveRegionZ (region: TerrainRegionSummary, step: 1 | -1) {
+      const te = this.terrainEdit
+      if (!te) return
+      const list = this.regions
+      const index = list.findIndex((item) => item.id === region.id)
+      const target = index + step
+      if (index < 0 || target < 0 || target >= list.length) return
+      const neighbor = list[target]
+      try {
+        const a = neighbor.zIndex
+        const b = region.zIndex
+        te.setRegionZIndex(region.id, a)
+        te.setRegionZIndex(neighbor.id, b === a ? b - step : b)
+        this.refreshRegions()
+      } catch (err) {
+        this.error = '调整层级失败：' + this.errText(err)
+      }
+    },
+
+    /** 多区域：删除某块区域（删的是活动区域时自动切到剩下最后一块） */
+    deleteRegion (region: TerrainRegionSummary) {
+      const te = this.terrainEdit
+      if (!te || this.loading) return
+      try {
+        te.removeRegion(region.id)
+        this.refreshRegions()
+        if (!this.regions.length) {
+          this.areaInfo = null
+          this.tip = '已删除最后一块区域：编辑态已退出，点①里「重建区域」可重新建区'
+          return
+        }
+        this.syncBrush()
+        te.enableBrush(this.mode === 'terrain')
+        this.refreshRoadHeights()
+        this.followRoadsSoon(400)
+        this.tip = `已删除 ${region.name}，当前活动区域：${te.getActiveRegion() || '—'}`
+      } catch (err) {
+        this.error = '删除区域失败：' + this.errText(err)
+      }
+    },
+
+    /** 多区域：笔刷路由（仅活动区域 / 只刷最上层 / 所有命中区域） */
+    changeStrokeRoute (mode: TerrainStrokeRouteMode) {
+      const te = this.terrainEdit
+      if (!te) return
+      try {
+        te.setStrokeRoute(mode)
+        this.strokeRoute = mode
+        this.tip =
+          mode === 'active'
+            ? '笔刷路由：仅活动区域（与旧版一致）'
+            : mode === 'top'
+              ? '笔刷路由：只刷命中区域里最上层的那块'
+              : '笔刷路由：所有命中的区域一起刷'
+      } catch (err) {
+        this.error = '切换笔刷路由失败：' + this.errText(err)
+      }
+    },
+
     /** 模式切换：左键只能给一个东西，笔刷与道路绘制互斥 */
     setMode (mode: Mode) {
       if (this.mode === mode) return
@@ -833,7 +1144,14 @@ export default defineComponent({
       if (mode === 'terrain') {
         this.kit?.road.cancelDraw()
         this.drawing = false
-        this.terrainEdit?.enableBrush(true)
+        try {
+          this.terrainEdit?.enableBrush(true)
+        } catch (err) {
+          // 把区域全删了之后没有可刷的格网：不切换成涂抹态，给出提示
+          this.painting = false
+          this.tip = '当前没有编辑区域：先点「＋ 按视野添加区域」或①里「重建区域」'
+          return
+        }
         this.painting = true
         this.tip = '地形笔刷已开启：左键按住涂抹，右键转视角'
       } else {
@@ -874,14 +1192,33 @@ export default defineComponent({
       this.heightOffset = road.surface.heightOffset ?? 0
     },
 
+    /**
+     * 面板参数 → 选中道路：路宽 / 抬高滑块按 `input` 连续触发，这里**合并成一次**
+     * （停手 120 ms 后重渲染）。长道路一次重渲染要几百毫秒，逐格触发会排队叠加，
+     * 主线程被占满，看起来就是「整页卡死、缩放点击全无效」。
+     */
     applyWidth () {
-      if (!this.kit || !this.selectedId) return
-      this.kit.road.setWidth(this.selectedId, this.width)
+      this.scheduleRoadParamApply('width', this.width)
     },
 
     applyHeightOffset () {
-      if (!this.kit || !this.selectedId) return
-      this.kit.road.setSurface(this.selectedId, { heightOffset: this.heightOffset })
+      this.scheduleRoadParamApply('heightOffset', this.heightOffset)
+    },
+
+    scheduleRoadParamApply (kind: 'width' | 'heightOffset', value: number) {
+      const id = this.selectedId
+      if (!this.kit || !id) return
+      if (this.roadParamTimer) window.clearTimeout(this.roadParamTimer)
+      this.roadParamTimer = window.setTimeout(() => {
+        this.roadParamTimer = 0
+        if (!this.kit || this.selectedId !== id) return
+        try {
+          if (kind === 'width') this.kit.road.setWidth(id, value)
+          else this.kit.road.setSurface(id, { heightOffset: value })
+        } catch (err) {
+          this.error = '更新道路参数失败：' + this.errText(err)
+        }
+      }, 120)
     },
 
     applyMaterial () {
@@ -1311,6 +1648,15 @@ export default defineComponent({
   letter-spacing: 0.5px;
   color: #8fe9ff;
 }
+.group-aside {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: rgba(87, 224, 255, 0.16);
+  color: #8fe9ff;
+  font-size: 9px;
+  letter-spacing: 0;
+}
 .road-item {
   display: flex;
   align-items: center;
@@ -1325,6 +1671,35 @@ export default defineComponent({
 .road-item.active {
   border-color: rgba(87, 224, 255, 0.65);
   background: rgba(24, 70, 92, 0.6);
+}
+.region-item.off {
+  opacity: 0.5;
+}
+.region-item .tag {
+  margin-left: 5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(87, 224, 255, 0.22);
+  color: #8fe9ff;
+  font-size: 9px;
+  font-style: normal;
+}
+.region-item .mini {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(110, 226, 255, 0.25);
+  border-radius: 4px;
+  background: rgba(12, 32, 44, 0.85);
+  color: #9cc2d2;
+  font-size: 10px;
+  line-height: 18px;
+  cursor: pointer;
+}
+.region-item .mini:hover {
+  border-color: rgba(110, 226, 255, 0.7);
+  color: #eafaff;
 }
 .road-name {
   flex: 1;

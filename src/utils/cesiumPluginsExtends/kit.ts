@@ -310,6 +310,21 @@ export function createKit(options: CreateKitOptions): ResModulesType {
   _earthwork.bindTerrainEdit(_terrainEdit)
   // 道路：贴地绘制、材质与沿程行走（骨架阶段先接通模块与场景文档适配器）
   const _road = new Road(_viewer, cesiumGlobal)
+  // 地形改完自动把道路重新贴地。
+  //
+  // 路面高程是建路那一刻按当时的地表采样、烘进几何里的；地形重建 / 涂抹 / 撤销
+  // 之后不重烘，路就会停在旧高度上——抬高被埋、挖低悬空，也就是「重建区域后道路
+  // 飘在空中」。这里订阅地形的 `surfacechange`，按事件带的范围只重烘相交的道路。
+  // Road 内部在没有外部高程来源（没注入过 setHeightProvider）时会直接跳过。
+  let _terrainRoadOff: (() => void) | null = null
+  try {
+    _terrainRoadOff = _terrainEdit.on('surfacechange', (event) => {
+      if (!event || event.heightsChanged === false) return
+      _road.refreshSurface({ bounds: event.bounds || null })
+    })
+  } catch (err) {
+    reportError(err, { scope: 'createKit.terrainRoadSync' })
+  }
   // 场景文档：把地形编辑的结果接成 custom 节点，场景导出时一并保存
   const _twinScene = new TwinScene(_viewer, cesiumGlobal)
   try {
@@ -353,6 +368,15 @@ export function createKit(options: CreateKitOptions): ResModulesType {
   const dispose = () => {
     if (disposed) return
     disposed = true
+    // 先摘地形 → 道路的联动，避免销毁过程中地形还在发变更事件
+    if (typeof _terrainRoadOff === 'function') {
+      try {
+        _terrainRoadOff()
+      } catch (err) {
+        reportError(err, { scope: 'createKit.dispose' })
+      }
+      _terrainRoadOff = null
+    }
     moduleInstances.forEach((mod) => {
       try {
         if (mod && typeof mod.destroy === 'function') {

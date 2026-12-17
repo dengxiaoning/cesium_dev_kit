@@ -1054,6 +1054,105 @@ describe('Road M2 沿程绑定', () => {
     road.destroy()
   })
 
+  it('采样全失败时回落到控制点高程，不会把道路沉到 0 高程', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    // 模拟视距拉远 / 瓦片未就绪：provider 与 globe 都采不到
+    ;(viewer.scene.globe as any).sampleHeight = () => undefined
+    const road: any = new Road(viewer, Cesium)
+    road.setHeightProvider(() => undefined)
+    road.applyState([{
+      points: [
+        { lng: 104.06, lat: 30.67, height: 1500 },
+        { lng: 104.1, lat: 30.7, height: 1520 }
+      ],
+      surface: { width: 8 }
+    }])
+    const [state] = road.getAllRoads()
+    const positions = road._positionsFromLngLat(road._centerlineLngLat(state), state)
+    expect(positions.length).toBeGreaterThan(2)
+    for (const p of positions) {
+      expect(p.height).toBeGreaterThan(1000)
+    }
+    road.destroy()
+  })
+
+  it('采样成功后记住该高程，之后的采样失败沿用上次值', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    const road: any = new Road(viewer, Cesium)
+    let height: number | undefined = 1360
+    road.setHeightProvider(() => height)
+    road.applyState([VALID_ROAD])
+    const [state] = road.getAllRoads()
+    const first = road._positionsFromLngLat(road._centerlineLngLat(state), state)
+    expect(first.every((p: any) => Math.abs(p.height - 1360) < 1e-6)).toBe(true)
+
+    // 掉到「采不到」状态：不应退回 0，应沿用上次烘焙值
+    height = undefined
+    ;(viewer.scene.globe as any).sampleHeight = () => undefined
+    const second = road._positionsFromLngLat(road._centerlineLngLat(state), state)
+    for (const p of second) expect(Math.abs(p.height - 1360) < 1e-6).toBe(true)
+    road.destroy()
+  })
+
+  it('孤立尖刺高程会被中值收回，连续陡坡保持不变', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    const road: any = new Road(viewer, Cesium)
+    // 高程按「第几个中心线点」给，避免受渲染时机影响：provider 可能被重渲染提前消费
+    let line: any[] = []
+    const indexOf = (lng: number, lat: number) =>
+      line.findIndex((p: any) => p.lng === lng && p.lat === lat)
+
+    road.setHeightProvider((lng: number, lat: number) => {
+      if (!line.length) return 1400
+      const k = indexOf(lng, lat)
+      return k === 2 ? 400 : 1400
+    })
+    road.applyState([VALID_ROAD])
+    const [state] = road.getAllRoads()
+    line = road._centerlineLngLat(state)
+    const positions = road._positionsFromLngLat(line, state)
+    // 中间那个掉到 400 m 的点被邻点拉平
+    expect(positions[2].height).toBeGreaterThan(1000)
+
+    // 连续上升（真实陡坡）不该被削平
+    road.setHeightProvider((lng: number, lat: number) => {
+      if (!line.length) return 1000
+      const k = indexOf(lng, lat)
+      return 1000 + Math.max(0, Math.min(k, 3)) * 100
+    })
+    const ramped = road._positionsFromLngLat(line, state)
+    expect(ramped[3].height).toBeGreaterThan(ramped[0].height)
+    road.destroy()
+  })
+
+  it('长折线超过采样预算时隔点取样 + 沿程插值：采样次数封顶、高程仍跟随地形', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([VALID_ROAD])
+    const [state] = road.getAllRoads()
+    const n = 1000
+    const baseLng = 104.0
+    const step = 0.00005
+    const line = Array.from({ length: n }, (_v, i) => ({ lng: baseLng + i * step, lat: 30.67 }))
+    // 线性高程场：隔点取样 + 线性插值应当与逐点取样结果一致
+    const heightAt = (lng: number) => 1000 + ((lng - baseLng) / step) * 0.05
+    const provider = vi.fn((lng: number) => heightAt(lng))
+    road.setHeightProvider(provider)
+    provider.mockClear()
+
+    const positions = road._positionsFromLngLat(line, state)
+    expect(positions.length).toBe(n)
+    // 预算 200：1000 点只采 ~201 次（旧逻辑逐点 1000 次，长道路会同步阻塞数秒）
+    expect(provider.mock.calls.length).toBeLessThanOrEqual(210)
+    expect(provider.mock.calls.length).toBeGreaterThanOrEqual(190)
+    for (let i = 0; i < n; i += 37) {
+      expect(positions[i].height).toBeCloseTo(heightAt(line[i].lng), 4)
+    }
+    road.destroy()
+  })
+
   it('setSurfacePicker 命中时优先用于取点', () => {
     const road: any = new Road(makeViewer(), makeCesium())
     road.setSurfacePicker(() => ({ lng: 118.5, lat: 31.25, height: 12 }))
@@ -1438,5 +1537,101 @@ describe('roadGlb 导出纯函数', () => {
     expect(parseImageDataUrl('https://a.com/a.png')).toBeUndefined()
     expect(parseImageDataUrl('data:text/plain;base64,QQ==')).toBeUndefined()
     expect(parseImageDataUrl(undefined)).toBeUndefined()
+  })
+})
+
+describe('refreshSurface：地形改完重新贴地', () => {
+  it('高程来源变了之后同步重烘路面', () => {
+    const Cesium = makeCesium()
+    const road: any = new Road(makeViewer(), Cesium)
+    let height = 120
+    road.setHeightProvider(() => height)
+    road.applyState([VALID_ROAD])
+
+    const layer = layerOf(road)
+    const [state] = road.getAllRoads()
+    const before = layer.entities.getById(state.id).polygon.hierarchy
+    expect(before.length).toBeGreaterThan(3)
+    expect(before.every((p: any) => Math.abs(p.height - 120) < 1e-6)).toBe(true)
+
+    // 模拟地形被挖低：不重烘的话路面还停在 120，就是「飘在空中」
+    height = 90
+    road.refreshSurface({ immediate: true })
+    const after = layer.entities.getById(state.id).polygon.hierarchy
+    expect(after.every((p: any) => Math.abs(p.height - 90) < 1e-6)).toBe(true)
+    road.destroy()
+  })
+
+  it('没注入 heightProvider 时直接跳过，不报错也不动实体', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([VALID_ROAD])
+    const spy = vi.spyOn(road, '_renderRoad')
+    expect(() => road.refreshSurface({ immediate: true })).not.toThrow()
+    expect(spy).not.toHaveBeenCalled()
+    spy.mockRestore()
+    road.destroy()
+  })
+
+  it('只重烘与 bounds 相交的道路', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.setHeightProvider(() => 100)
+    road.applyState([
+      { points: [{ lng: 104.06, lat: 30.67 }, { lng: 104.1, lat: 30.7 }], surface: { width: 8 } },
+      { points: [{ lng: 118.5, lat: 31.2 }, { lng: 118.55, lat: 31.25 }], surface: { width: 8 } }
+    ])
+    const [, second] = road.getAllRoads()
+    const spy = vi.spyOn(road, '_renderRoad')
+
+    road.refreshSurface({
+      bounds: { minLng: 118.4, maxLng: 118.6, minLat: 31.1, maxLat: 31.3 },
+      immediate: true
+    })
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(spy.mock.calls[0][0].id).toBe(second.id)
+    spy.mockRestore()
+    road.destroy()
+  })
+
+  it('默认 120ms 合并：连续触发只重烘一次', () => {
+    vi.useFakeTimers()
+    try {
+      const road: any = new Road(makeViewer(), makeCesium())
+      road.setHeightProvider(() => 100)
+      road.applyState([VALID_ROAD])
+      const spy = vi.spyOn(road, '_renderRoad')
+
+      road.refreshSurface()
+      road.refreshSurface()
+      road.refreshSurface({
+        bounds: { minLng: 104, maxLng: 105, minLat: 30, maxLat: 31 }
+      })
+      expect(spy).not.toHaveBeenCalled()
+
+      vi.advanceTimersByTime(150)
+      expect(spy).toHaveBeenCalledTimes(1)
+      spy.mockRestore()
+      road.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('destroy 之后挂起的重烘不再执行', () => {
+    vi.useFakeTimers()
+    try {
+      const road: any = new Road(makeViewer(), makeCesium())
+      road.setHeightProvider(() => 100)
+      road.applyState([VALID_ROAD])
+      const spy = vi.spyOn(road, '_renderRoad')
+      road.refreshSurface()
+      road.destroy()
+      // destroy 自身可能重绘一次（清理流程），这里只关心「挂起的重烘不再触发」
+      const afterDestroy = spy.mock.calls.length
+      vi.advanceTimersByTime(200)
+      expect(spy.mock.calls.length).toBe(afterDestroy)
+      spy.mockRestore()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

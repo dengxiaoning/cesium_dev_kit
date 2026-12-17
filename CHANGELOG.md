@@ -6,6 +6,464 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.13.0 - 2026-12-17
+
+### 新增 / 变更（Added / Changed）
+
+- feat(terrain-edit): 多区域改造 M0 —— 固定局部原点、收敛渲染上下文、新增 `surfacechange` 事件
+  fix(road): 地形重建后道路自动重新贴地
+  
+  多区域地形编辑的前置重构（对外行为保持兼容，旧 API 一行不用改）。
+  
+  ### 新增
+  
+  - `terrainEdit.on('surfacechange', handler)` / `off()`：地表变更事件总线。
+    在 `setPolygon()` / `setArea()` / 收笔 / `apply()` / `applyTemplate()` / `undo()` /
+    `importData()` / `importHeightField()` / `clear()` 之后派发，负载含
+    `kind`、`regionIds`、`bounds`、`heightsChanged`、`version`、`at`。
+    没有监听者时只累加版本号，不构造负载 —— 老代码零开销。
+  - `TerrainEditModuleOptions.origin`：局部坐标原点的取法，默认 `'first-region'`
+    （取第一块编辑区中心并锁定），可选 `'scene'` 或 `[lng, lat]`。
+  - `terrainEdit.getOrigin()` / `setOrigin(lng, lat)`：读取 / 主动重锚原点。
+  - `terrainEdit.sampleHeight(lng, lat, { fallback: 'none' })`：范围外返回 `null`，
+    把兜底交给调用方（道路 / 贴地模型用它比 LOD 值更稳）。默认 `'rendered'`，行为不变。
+  - `road.refreshSurface({ bounds?, roadIds?, immediate? })`：按当前高程来源重新贴地，
+    重烘路面、端点手柄与沿程模型；默认 120ms 合并，`immediate: true` 同步执行。
+    `createKit()` 已自动把 `terrainEdit` 的 `surfacechange` 接到它上面，
+    `kit.dispose()` 时摘除。
+  
+  ### 变更
+  
+  - **three 局部坐标原点不再随重建移动。** 早先每次 `_rebuild()` 都把 `scene.lngLat`
+    改成当前多边形中心，换一块地重建就会把其他 three 对象（道路、模型）的局部坐标一起带偏，
+    多区域编辑也无法实现（建第二块时第一块的坐标系被换掉）。
+    现在原点只定一次：单区域首次建区与旧行为完全一致（原点就是该区域中心），
+    区别仅在**重建到另一个地点时不再挪动原点**。10km 内 float32 精度约 0.5mm，够用。
+    需要整体换矿区时显式调用 `setOrigin()`，并自行重建其他 three 对象。
+  - 地形裁剪集合、逐帧回调、瓦片进度监听统一收敛到内部 `RenderContext`，
+    为后续「一份裁剪集合聚合 N 个区域的洞」做准备；单区域下的调用次数与顺序不变。
+  
+  ### 修复
+  
+  - **重建地形区域后道路飘在空中**：路面高程在建路那一刻按当时地表采样后烘进几何
+    （`perPositionHeight` 多边形 / three ribbon），地形重建、涂抹、撤销之后没有任何机制
+    通知 Road 重烘，路面就停在旧高度上——抬高被埋、挖低悬空。
+    现在由 `surfacechange` → `road.refreshSurface()` 自动按事件范围重烘，
+    不再需要手动重调 `setHeightProvider()`。老写法仍然有效且兼容。
+  - **滚轮缩放后道路整条看不见**：重烘时如果瓦片还没就绪（缩放后必然出现），
+    `heightProvider` 与 `globe.sampleHeight()` 同时取不到值，旧实现把顶点落到 `0` 高程
+    ——整条路沉到海平面，画面上只剩黄色控制点。现在高程兜底按
+    「本次采样 → 落点高程 → 上一点高程 → 该路上次成功烘焙值」取值，绝不再掉到 `0`；
+    相邻点里的孤立尖刺（粗细 LOD 混用造成）用三点中值收回，不再拉成竖墙 / 细线。
+    另外 `refreshSurface` 批量重建逐条 `try/catch`，一条失败不会让其余道路停在
+    「已删未建」状态。
+  
+  ### 兼容性
+  
+  - `setArea()` / `setPolygon()` 仍是**替换**语义，`clear()` 仍清空全部，`undo()` 仍只撤销当前块，
+    `exportData()` 仍输出 `version: 1` 单块快照 —— 旧调用方的数据与恢复流程不受影响。
+  - 新增 9 条 `tests/terrainContext.test.ts`、8 条 `tests/road.test.ts` 用例覆盖原点锁定、
+    事件总线、重贴地链路与高程兜底（含「采样全失败不落 0 高程」与尖刺过滤）。
+- feat(terrain-edit): 多区域改造 M1 —— 区域数据层（`RegionStore` + 增删切换 API）
+  
+  多区域地形编辑的第二步。**只落地数据层**：区域表能把 N 块编辑区各自的多边形、
+  高度场、撤销栈、水面 / 等高线 / 贴图状态分开存，并支持新增、切换、删除；
+  画面同一时刻仍然只渲染活动区域（多视图 / 统一裁剪集合在 M2）。
+  
+  ### 新增
+  
+  - `regionStore`（内部）：`RegionStore` 数据表。纯数据、无渲染副作用，
+    可在 Node 里单测。`zIndex` 决定渲染顺序（重叠时上层优先，M2 用来做掩膜相减）。
+  - `terrainEdit.listRegions()`：区域摘要列表（id / 名称 / 模式 / 包围盒 / 显隐 /
+    `zIndex` / `active` / `version`），**不含高度场**，可直接喂给面板。
+  - `terrainEdit.getActiveRegion()`：当前活动区域 id（未建区为 `null`）。
+  - `terrainEdit.setActiveRegion(id)`：切换活动区域，把画面上的地表换成另一块；
+    其他区域的高度场、撤销栈、显示开关原样保留，切回来还是原样。
+  - `terrainEdit.addArea(center, options)` / `addPolygon(positions, options)`：
+    **追加**一块新区域并设为活动区域。建区失败（地形采样不到等）会回滚，
+    不会在表里留下空壳。
+  - `terrainEdit.removeRegion(id)`：删一块；删的是活动区域时自动切到最后一块，
+    全删完回到未建区状态。
+  - `terrainEdit.clearRegion(id)`：把某块推回原始地形，区域本身保留
+    （与 `clear()` 的「全清」区分开）。
+  - `terrainEdit.exportAll()`：导出全部区域，`version: 2`，可直接交给 `importData()`。
+  - `importData()` 现在同时认 v1（单块快照）与 v2（多区域快照）。
+  - `surfacechange` 事件新增 `kind: 'region-active'`（切换活动区域）。
+  
+  ### 变更
+  
+  - 所有高度变更在派发 `surfacechange` 前会先把工作态写回区域表，
+    所以导出、切区、事件负载读到的永远是同一份数据；无监听者时这笔捕获仍然发生
+    （它只是几个引用赋值，不拷贝高度场）。
+  - `surfacechange` 负载里的 `regionIds` 从固定的 `['region-1']` 改成真实的区域 id。
+  
+  ### 兼容性（老用户升级不用改一行）
+  
+  - `setArea()` / `setPolygon()` 仍是**替换**语义：连调两次表里仍然只有一条
+    `region-1`，不会堆出两块区域（有用例守着）。
+  - `exportData()` 仍然只导当前区域、仍然是 `version: 1`；老存档与恢复代码不受影响，
+    改用 `exportAll()` 才会拿到 v2。
+  - `clear()` 仍清空全部（区域表一起清），`undo()` 仍只作用于活动区域。
+  - `sampleHeight()` / `pickSurface()` / 笔刷的代码路径未改（查询与笔刷路由在 M3）。
+  - 新增 14 条 `tests/terrainRegion.test.ts` 用例：区域表增删切换、`setArea` 两次只留一块、
+    `exportAll` → `importData` 逐位复原、`exportData` 仍为 v1、`clear()` 清空全部。
+- feat(terrain-edit): 多区域改造 M2 —— 渲染与裁剪（只读视图 + 统一裁剪集合 + 显隐层级）
+  
+  多区域地形编辑的第三步：同屏能同时看到多块编辑区。**活动区域仍走原来那套完整
+  管线**（笔刷 / 等高线 / 水面 / 贴图 / 逐帧对齐一字未改），其他区域按自己的高度场
+  渲染一块**只读**网格（无笔刷、无等高线），裁剪集合全局只有一份。
+  
+  ### 新增
+  
+  - 非活动区域的只读视图：`_syncStaticViews()` 按区域版本号增量重建
+    （版本没变直接跳过，收笔 / 切区几乎零成本）。
+  - 统一裁剪集合：`_collectStaticClipRings()` 把每块区域的洞口轮廓按**各自格网**的
+    高程转成经纬度，与活动区域的环一起并进同一个 `clippingPolygons`。
+    Cesium 全局只有一个裁剪集合，每块区域各建一个会互相覆盖。
+  - `terrainEdit.setRegionVisible(id, visible)`：显示 / 隐藏某块区域（只读视图跟着出现或消失）。
+  - `terrainEdit.setRegionZIndex(id, zIndex)`：调整叠放顺序。重叠时低层在高层范围内
+    **让位归零**，避免两层不透明块面压在同一片地表上 z-fighting。
+  - 选项 `staticViewTexture`（默认 `true`）：非活动区域是否也烘影像贴图。
+    开启时走全局**串行**烘焙队列，并受「最多 4 块 / 800 万像素」预算限制，
+    超出的块自动退成顶点色；关掉则一律顶点色。
+  - 只读视图的边界侧壁（土色，`_buildStaticSkirt`）：相邻两块是独立格网、顶点不共享，
+    接缝三角面必然对不齐，这圈侧壁把 1~2px 的缝兜住。
+  
+  ### 变更
+  
+  - `_syncTerrainClip()` 合并「活动区域环 + 其他区域环」，签名把静态环也算进去；
+    没有任何环时才撤裁剪（回到原始地形）。
+  - `_applyTerrainClip()` 的环支持第三个分量（高程）：静态环自带各区域 `grid.base` 高度，
+    用错高度洞会整体平移。
+  - 与别的区域**相邻或重叠**时（`_touchesSibling`），两块掩膜的渐隐压到 1 格、
+    块边界留白归零（`_fadeCellsFor` / `_maskMarginCells`）。否则两侧各渐隐 2 格、
+    各留白 1 格，而底下地形已被统一裁剪挖掉，屏幕上就是一条沿区域边界的黑缝。
+  - `clear()` 连同只读视图、烘焙队列、共享材质一起释放；`removeRegion()` 释放对应视图。
+  
+  ### 兼容性（老用户升级不用改一行）
+  
+  - 单区域时行为与 M1 完全一致：没有兄弟区域 → `_maskMarginCells` 仍返回原来的留白格数、
+    `_fadeCellsFor` 仍返回 2 格，掩膜 / 洞口 / 裁剪环逐位不变（有用例守着）。
+  - `setArea()` / `setPolygon()` 仍是替换语义；`exportData()` 仍是 v1 单块快照。
+  - `skirtDepth` / `settle` / `followTerrain` 等既有选项语义未改。
+  - 新增 11 条 `tests/terrainRender.test.ts` 用例：合并裁剪、静态环自带高程、
+    只有静态环也挖洞、环消失撤裁剪、签名去重、相邻判定与渐隐格数、显隐 / 层级开关、
+    `clear()` 清空视图。
+  
+  ### 已知限制（M3 处理）
+  
+  - 陡壁 UV 没有做 `slopeDrapeOffset` 那套按坡度展开，坑壁几十米仍会被影像拉成竖条；
+    活动区域有这层补偿（静态视图目前直接按经纬度取 UV）。
+  - 相邻接缝靠侧壁兜底，从极低角度看仍可能看到一条暗线；根治要两块共享边界顶点。
+  - 每块只读视图是一次独立重建，区域数量多时切换会有几十毫秒的构建开销。
+- feat(terrain-edit): 多区域改造 M3 —— 交互与查询路由（按区域笔刷 / 采样 / 拾取 / 贴地）
+  
+  多区域地形编辑的第四步：多块区域不再只是「同屏看」，落笔、取高、拾取、贴地
+  都能按落点**路由到对应的区域**。默认行为与单区域版本逐位一致（只认活动区域），
+  只有传了新参数 / 调了新方法才会走多区域路由。
+  
+  ### 新增
+  
+  - `terrainEdit.regionsAt(lng, lat, { visibleOnly? })`：取包含该点的区域摘要，
+    按 `zIndex` 升序（最后一个即上层）。包围盒粗筛 + `pointInPolygon` 精判。
+  - `terrainEdit.setStrokeRoute('active' | 'top' | 'all')`：笔刷（鼠标涂抹与不带
+    options 的 `strokeAt()`）写入哪些区域。默认 `'active'` 只写活动区域。
+  - `strokeAt(lng, lat, { mode })` / `beginStroke({ mode })`：单笔指定路由。
+    - `'active'`：只写活动区域（旧行为）；
+    - `'top'`：写落点命中的可见区域里 `zIndex` 最高的那一块（重叠区刷到上层）；
+    - `'all'`：写落点命中的所有可见区域。
+    每一块各有独立的撤销基准与锁定标高（`_strokeStates`），跨区刷不会拿 A 的坑底
+    标高把 B 整片削平。非活动区域第一次被这一笔碰到时把快照压进它自己的历史栈。
+  - `sampleHeight(lng, lat, { regionId? })`：可指定从某块区域取高；不传则按落点
+    命中可见区域里 `zIndex` 最高的那块，全不命中才走 `fallback`（默认仍 `'rendered'`）。
+  - `placeOnSurface()` 的绑定记录 `regionId`（按落点路由到 `zIndex` 最高的可见区域，
+    可用 `options.regionId` 覆盖）；区域高度变化时只刷新落在该区域内的绑定。
+  
+  ### 变更
+  
+  - `_sampleSurfaceOnce` / `_sampleActiveGrid` / `_sampleStaticGrid` / `_followVisibleBlend`：
+    取高按区域拆分。活动区域仍是老的 settle / stitch / 透明插值语义；非活动区域按只读视图
+    的格网高度（+ 其顶点 alpha 掩膜插值）。
+  - `_pickEditedSurface` 拆成多候选（活动网格 + 所有只读视图）求交取**最近**命中；
+    只读视图在透明处（alpha < 0.02）或被更高 `zIndex` 区域盖住的地方不算命中。
+  - `endStroke()` 落定本笔写到的非活动区域：清薄脊、推进记录版本、发 `surfacechange`
+    （`regionIds` 含所有受影响区域，`bounds` 取并集）、重建它们的只读视图。
+    拖动途中非活动区域只改高度场，不逐帧重建视图。
+  - 只读视图影像烘焙结果按区域缓存（`_viewBakes`，键为经纬度范围）：笔刷改过非活动区域后
+    重建视图直接复用旧贴图，不再每收一笔就重新拉一遍瓦片。
+  
+  ### 兼容性（单区域老调用不用改一行）
+  
+  - `strokeAt(lng, lat)` 不传参数 = `'active'`；鼠标左键涂抹默认同样只写活动区域。
+  - `sampleHeight(lng, lat)` 不带 options：命中多边形 → 与旧版本同一套取值；
+    多边形外但在格网外扩容差带内仍返回格网高度；格网外走 `fallback`（默认 `'rendered'`）。
+  - `pickSurface()` 单区域时候选只有活动网格，与原逻辑一致。
+  - `placeOnSurface()` / `_refreshSurfaceBindings()` 不传区域集合时仍是全量刷新。
+  - 新增 13 条 `tests/terrainRoute.test.ts` 用例：`regionsAt` 命中 / 未命中 / 隐藏过滤、
+    默认只写活动区域、`top` 写上层、`all` 各锁各的标高、持久路由、收笔落定与事件、
+    采样重叠取上层 / 指定区域 / `fallback: 'none'` / 格外差带旧行为、绑定记录区域。
+  
+  ### 已知限制（留待 M4）
+  
+  - 只读视图的陡壁仍缺程序化岩土（`cutSurface`）与 UV 弧长展开，活动区域开着
+    `cutSurface` / `textureDrape` 时两块观感不一致（默认配置下两者都是关的，不受影响）。
+  - 相邻区域接缝仍靠侧壁兜底，尚未做边界共享顶点。
+  - 拖动途中非活动区域不实时刷新显示（松手才更新），逐帧增量刷新留待 M4。
+  - `getMergedHeightField()`、增量历史 / `undoLast()`、`groupId` 合并渲染仍属 M4。
+- ### 道路 + 多区域地形：重建区域保留已刷地形、多区域面板置顶、道路网格抗缩放消失加固
+  
+  #### 示例页 `src/views/example/tools/road-terrain/index.vue`
+  
+  - 标题改为「道路 + 多区域地形」；「编辑区域（N）· 多区域」分组从面板底部**上移到模式行下面**，
+    任何模式下首屏可见；区域行显示跨度（如 `z1 · 2688 m`）。
+  - 「重建区域」改为**保留式重建**，不再清空任何已刷地形：
+    - 视野中心落在已有区域内 → 直接切到该区域当活动区域（数据原样不动），提示写明；
+    - 视野在区域外 → 按视野 `addArea` 追加一块新区域（`appendRegionInView`），
+      老区域连同其中编辑全部保留；要丢某块用区域行上的「删除」。
+    - 视野是天空 / 拾不到地表时只提示，不再 `clear()` + 拉回默认场地。
+  - 「＋ 按视野添加区域」：视野整块已被某区域盖住时去重 —— 只切换到那块，不叠重复区域
+    （`regionCoversView`，按包围盒两边与视野跨度比较）；需要重叠叠层时先把镜头挪开。
+  - 新增 `regionSpan / regionAtViewCenter / regionCoversView / appendRegionInView`，
+    `addRegionInView` 与 `rebuildArea` 共用追加逻辑。
+  
+  #### 道路网格加固（`libs/Road.ts` + `libs/road/roadThree.ts`）
+  
+  - `Road._threePoints`：高程改为「逐个收值 → 前向回填 → 后向回填 → 控制点落点种子 → 0」，
+    不再出现「首个顶点采样失败直接落 0」把整条路从海平面拉出斜墙。
+  - `RoadThreeLayer.setRoad`：建几何前清洗顶点 —— 单个边线 / 中心线顶点非有限时先退到中心线同高点，
+    再用相邻有效顶点对前向 / 后向回填；`computeBoundingSphere()` 结果非有限时直接 `removeRoad`
+    返回 `false`，不把坏几何挂进场景（一个 NaN 顶点会让包围球 NaN → three 视锥剔除整条带）。
+  - 路面带 mesh 设 `frustumCulled = false`（一条路一个网格，省这次剔除没收益，
+    却能在重建 / 视距切换瞬间整条被裁掉时兜住）；顺手把材质注释里的抬升数值改成实际 `0.3 m`。
+  - 新增 `tests/roadThree.test.ts` 3 条：NaN 边线清洗、首顶点无效回填、重复 `setRoad`（调宽度）换新网格。
+  
+  #### 兼容性与验证
+  
+  - 库侧公开 API（`TerrainEdit` / `Road` / `kit`）签名与语义未改；`setArea` 仍是「替换活动区域」。
+  - `npm run typecheck` 通过；`npx vitest run` 32 文件 508 条通过。
+  - 主世界实测（`#/tools/roadTerrain`）：土堆模板使中心由 1089.04 → 1127.80 m；
+    视野在区域内点「重建区域」→ 区域仍 1 块、高程 1127.80 不变；镜头移到 117.13/36.27 后再点
+    → 新增区域 2（活动，z2），区域 1 高程仍 1127.80；被覆盖时点「添加区域」只激活不叠加；
+    多区域下真实 UI 画路 + 改路宽 21 m + 滚轮缩小 10 档，路面带全程可见（238 顶点、0 NaN）。
+- ### 地形编辑多区域：示例页补上「编辑区域」面板，重建后道路重贴加固
+  
+  **背景**：M0–M3 只落了多区域 API（`addArea / setActiveRegion / setRegionVisible /
+  setRegionZIndex / setStrokeRoute / regionsAt`），「道路+地形」示例页里没有任何区域列表 UI，
+  只能 `window.__terrainEdit` 控制台调；而且「重建区域」走的是老 `clear() + setArea` 全清流程。
+  本次把多区域真正接到示例页，并加固重建后的道路重贴。
+  
+  #### 示例页 `src/views/example/tools/road-terrain/index.vue`
+  
+  - 面板新增「编辑区域（N）」区块：
+    - `＋ 按视野添加区域`：复用 `pickViewArea()` 的取景逻辑 → `addArea(center, {size, segments,
+      feather, texture, cutSurface, followVisible})`，**追加**一块新区域并切为活动区域（不清旧区）；
+    - 区域列表（`listRegions()`）：显示用户名、`zIndex`、显隐状态、活动标记；
+      点行切换活动区域（`setActiveRegion` + `setBrush` + `enableBrush`）；
+    - 行内按钮：显/隐（`setRegionVisible`）、上移/下移一层（与相邻区域交换 `zIndex`）、删除
+      （`removeRegion`，删的是活动区域时自动切到剩下最后一块，全删完回到空态并给出提示）；
+    - 笔刷路由三选一：`仅当前区 / 只刷最上层 / 所有命中区`（`setStrokeRoute('active' | 'top' | 'all')`），
+      默认 `active`，与旧版单区域行为完全一致。
+  - 「重建区域」：**单区域时仍是原来的 `clear() + setArea` 全清语义**（老用户不变）；
+    多区域时只 `setArea` 替换当前活动区域，其他区域保留（提示文案会写明）。
+  - 高程提供器改为 `terrainEdit.sampleHeight(lng, lat, { fallback: 'none' })`：
+    去掉对 `(te as any)._grid` 私有字段与「只在活动格网 bounds 内才算 inside」的依赖，
+    多区域下按落点路由到命中区域里 `zIndex` 最高的那块；区域外才退回 `roadHeightCache`。
+  - 重建 / 追加 / 删除区域后，除同步 `refreshRoadHeights()` 外再 `followRoadsSoon(400)`、
+    `followRoadsSoon(1200)` 两次延时重贴：重建当下 Cesium 瓦片是新视野的粗 LOD，
+    等它精化后再把路面按最终地形烘一次，避免路面停在过渡期高度被地面盖住
+    （「重建区域后道路线看不见」的成因之一）。
+  - `setMode('terrain')` 在区域被删空时不再抛错，退回未涂抹态并提示先建区。
+  
+  #### 兼容性
+  
+  - 未改 `setArea / setPolygon / clear` 任何签名与语义；未传多区域选项的老调用行为不变。
+  - `TerrainEdit` / `Road` / `kit` 库侧本轮无改动，505 条用例、`typecheck` 照常通过。
+
+### 修复（Fixed）
+
+- ### 多区域地形编辑：编辑区变黑（裁剪洞透出天空）加固
+  
+  **现象**：多区域下刷完区域 2 后滚轮缩小，整块编辑区变成纯黑带白点。
+  逐帧核对确认黑块 = Cesium 裁剪洞裸露出 skyBox 星空 —— **洞还在、three 编辑网格没画出来**；
+  且之后放大 / 切模式均不再恢复（状态被永久破坏）。
+  
+  **根因定位（代码审计 + 主世界状态探针）**：本轮在自动化浏览器里按录屏流程多次重放
+  （JS 笔刷 / 真实鼠标拖刷 / 滚轮缩放 / 加道路 + `refreshRoadHeights`），**未能稳定复现黑屏本身**；
+  但顺着「永久黑 = 洞在而网格不画」逐条排查，确认了 4 条确定性缺陷（其中 2 条已在主世界实测复现）：
+  
+  1. **贴图未就绪就藏网格**：`_requestTexture` 成功前 / `_rebuild` 时 `_texturePending` 为真即
+     `_surface.visible = false`，而裁剪洞是按掩膜先挖的 —— 洞底既无 Cesium 地形也无 three 块面 → 透空黑斑。
+     实测添加区域 2 后主世界确实出现过 `tex=9`（256 占位级）+ 网格被藏期间用户就能落笔挖洞的窗口。
+  2. **`_requestTexture` token 失配提前 return 不复位**：`token !== _textureToken` 直接返回，若之后
+     没有新请求完成，`_texturePending` 永久为真、网格永久不显示。
+  3. **`_upgradeTexture` 并发直接丢弃**：`if (this._upgrading) return` 会把切区 / 补烘发起的升级悄悄跳过；
+     token 失配 return 后 `finally` 把 `_upgrading` 复位，**没有人再补起升级**。
+     主世界实测复现：添加区域 2 后贴图永久停在 level 9（256 占位级），面板刷出「离散圆点」不升级。
+  4. **`_clearMeshes()` 不清理 `this._surface`**：旧网格已被 dispose 并移出场景，`_surface` 仍指向它；
+     一旦 `_rebuild()` 中途异常 / 提前返回，后续 `_refreshEditRegion` 在死网格上置 `visible=true`
+     看着一切正常，场景里却没有任何可画网格 → 永久黑斑。
+  
+  **修复**：
+  
+  1. **网格可见性只交给 `uEditMask`**：删除 `_requestTexture` / `_rebuild` 里所有「贴图未就绪就隐藏网格」的赋值；
+     `_refreshEditRegion` 有编辑即 `visible = true`。没刷过的格子 alpha 本来就是 0，不需要靠藏整块网格避免显出矩形。
+     贴图没到顶多先用顶点色 / 旧贴图顶几秒，绝不透空。
+  2. **贴图请求生命周期**：新增 `_pendingToken`，只有当前生效那路能复位 `_texturePending`；
+     失配丢弃时若自己仍是 pending 持有者（新一路没接手 / 切区清过），一并复位。
+     切区（`_applyRegionRecord`）、`_resetWorkingState`、`setPolygon`、`clear`、`import`、关贴图时同步清零 pending 与升级请求。
+  3. **升级请求排队不丢**：`_upgradeTexture` 改为 `_upgradeReq` 挂起 + 单路 `while` 循环消费（后到覆盖先到），
+     每步前校验 token；`_upgrading` 期间再来的请求不再被吞。主世界复测：添加区域 2 后 12 → 17 自动升完。
+  4. **`_clearMeshes` 把 `_surface` / `_root` 一并置 null**；`_rebuild` 拆为兜底层 + `_rebuildCore`，
+     失败或 `indices` 为空时撤掉裁剪洞（`_clearTerrainClip`），不再留下「洞在网格无」的状态。
+  5. **不变量护栏**：`_syncTerrainClip` 中活动网格不在（`_surface`/`_root` 空）时，活动区域的环不参与裁剪
+     （宁可不挖洞，也不留透空的洞）；编辑网格 `frustumCulled = false`（高度场 / 掩膜持续变化，避免解析包围球
+     失准把网格整块剔掉）。静态视图环不受影响。
+  6. 单测 `tests/terrainRender.test.ts` 增 1 条：活动网格不在时不为活动区域单独挖洞；测试夹具补 `_surface` / `_root` 桩。新增前共 509 条，现 **510 条全过**，`vue-tsc --noEmit` 通过。
+- ### 多区域地形编辑：第三轮回测（道路缩放消失 / 切区发绿 / 只读区裙边）
+  
+  
+  **本轮改动**：
+  
+  1. **道路缩放后消失（`roadThree.setRoad`）**
+     - 根因：缩放停稳 → `camera.moveEnd` → 演示页 `scheduleRoadResample` 600ms 后 `applyTerrainBindings → setHeightProvider → _renderRoad → setRoad`，
+       每次都会「新建网格 → 删旧网格 → dispose 旧材质」。three 释放 program 后再请求同一 program key（同规格 MeshBasicMaterial），
+       在融合渲染器里偶发拿到已释放的程序：网格在场景里、包围球/材质参数都对，但一个像素都不画；
+       换材质（不同 program）就能显示，再缩放回到原规格又消失 —— 与用户描述完全吻合。
+     - 修复：同一 id 再次 `setRoad` 时**原地替换几何属性**（position / uv / index / boundingSphere），网格对象保留；
+       材质只有当颜色 / 透明度 / 贴图 / repeat / uv 规格变化时才重建，否则原样复用；不再每轮重采样 dispose 材质。
+       新几何无效时保留旧几何继续画（不清空道路）。
+     - 测试：`tests/roadThree.test.ts` 第 3 条改为断言「同网格、同材质、几何换成新宽度」，保留顶点清洗两条。
+  2. **切换活动区域发绿发糊（`_requestTexture`）**
+     - `fastPreset` 由 `256 / 1 张 / 20m/px` 改为 `512 / 4 张 / 8m/px`（旧档放大后就是一片发绿的糊块）。
+     - 若当前区域在 `_viewBakes` 里已有同 bounds 的烘焙结果（刚从只读切回活跃 / 重复激活），直接套用它，不再从占位档重来，高清升级仍在后台继续。
+  3. **只读区域裙边（`_buildStaticView`）**
+     - 只读视图不再挂灰褐色土墙裙边（`skirt = null`），`_buildStaticSkirt` 实现保留待需要时启用。活动区域裙边逻辑不变。
+- ### 多区域地形编辑：第四轮（多区域贴图糊/发灰 + 道路远景消失）
+  
+  
+  **根因（与用户猜测对照）**：不是把多个区域烘成一张贴图。每个区域有独立格网、独立 canvas 与独立 `CanvasTexture`
+  （只读视图 `_applyStaticViewTexture` 每块一张；活动区域 `_requestTexture` 只烘当前活动格网）。
+  真正共享的是**全局预算与名额**：
+  1. `STATIC_VIEW_PIXEL_BUDGET = 8M` 像素（只够 2 张 2048²）：第 3、4 块只读视图进来时 `remain < 256²` 直接 `return`，**不再烘焙** → 退回顶点色 = 纯灰块；旧视图在切区重建时同样抢不到预算 → 连前两块也发灰。
+  2. `STATIC_VIEW_TEXTURE_BUDGET = 4` 名额 + 切区后旧活动区域的贴图不在 `_viewBakes`（只缓存只读烘焙），每次切区都要重烘 → 更容易撞限流/预算。
+  3. `_requestTexture` 占位档只试一次，新区域并发烘图时撞限流就永久停在顶点色。
+  
+  **修复**：
+  - `STATIC_VIEW_TEXTURE_BUDGET 4 → 8`；`STATIC_VIEW_PIXEL_BUDGET 8M → 64M`（约 16 张 2048²）。
+  - `_bakeStaticViewTexture`：预算见底也至少降到 `512` 兜底档烘，**绝不跳过**（去掉 `remain < 256*256 return`）。
+  - `_requestTexture` 占位档失败重试 1 次（间隔 800ms，仍校验 token）；此前已加的「命中 `_viewBakes` 同 bounds 直接复用、后台继续升清」保留。
+  - **道路远景消失**（`roadThree.ts`）：12 m 宽的路在十多公里外只剩 0.3~0.8 px，光栅化直接丢片元 → 手柄在、路口带没。
+    `setRoad` 为每个顶点增加 `aCenter`（中心线点），`MeshBasicMaterial.onBeforeCompile` 在顶点着色器里按深度把
+    「中心→顶点」的横向偏移撑到至少 `uMinHalfPx = 1.2` 像素（总线宽 ≥ ~2.4px），近处不变；`onBeforeRender` 每帧写入当前 drawingBufferHeight。
+    几何更新改为原地更新（上一轮）保持不变。
+- fix(terrain-edit, road-terrain): 第 5 轮多区域回归——灰块 / 区域消失 / 道路飘三修复
+  
+  - 变灰（加 3~4 个区域后旧区域变灰/无贴图）：`_pumpStaticBakes` 串行队列被单区域三档渐进烘焙（每档 180s×2 重试）堵死，后续区域永远排不上快档；且队列超预算直接放弃排队（永久灰块）。改为：队列只等快档（512/4 瓦、10s 超时）；中/高清移出队列走独立后台串行升级链 `_staticUpgradeChain`（`_upgradeStaticViewTexture`，1024/24 瓦 + cap 320 瓦）；取消 `STATIC_VIEW_TEXTURE_BUDGET` 放弃门槛（显存仍由 `STATIC_VIEW_PIXEL_BUDGET` 降档兜底）；高清 maxTiles 900→320；升档复用旧纹理对象（`tex.image=canvas`，不换材质减 program churn）并加坏图兜底 onBeforeCompile（map_fragment 后 `diffuseColor.a<0.02` 退回土色 `vec3(0.42,0.39,0.34)`，防黑洞/透星空复发）。
+  - 加第二个区域后第一个区域"不见了"：`_collectStaticClipRings` 准入误要求"已带 material.map 才挖洞"，贴图排队窗口内挖不了洞，用户刷的坑被恢复的 Cesium 原地形盖住。改为"网格在场（mesh.parent）且 visible 即挖洞"，顶点色块+掩膜 alpha 兜住洞口；tests/terrainRender.test.ts 不变量同步改写（没贴图也参与挖洞，网格摘除才不参与）。
+  - 道路飘（不贴编辑后地表/缓存不作废）：① `_emitSurfaceChange` 单区域分支 bounds 原固定取活动区域 `this._grid.bounds`，路由刷改非活动区域时事件 bounds 错误 → demo 按 bounds 作废缓存/refreshSurface 均漏掉目标路（实测 882 顶点 0 变化）。改为取实际被改区域 `this._regions.get(regionIds[0]).grid.bounds`（实测 749/882 顶点跟随下挖）。② demo LEFT_UP 处理器先注册先触发，抢在 TerrainEdit 收笔（`_finishStroke`→surfacechange）之前用旧缓存重贴：`refreshRoadHeights` 延后 `setTimeout 0`；surfacechange 处理器作废缓存后调 `kit.road.refreshSurface({bounds})`（120ms 合并）。③ heightProvider 返回值加 `surfaceLift=0.35m`（缓存存裸值），防近景路面被地形深度互咬成虚线。
+- # 多区域地形编辑第六轮：黑斑贴图与道路 0 像素根因修复
+  
+  ## fix(terrain): 编辑区「黑斑」根因 —— 降级黑瓦片漏检 + 无贴图质检 + 失败不重试
+  
+  - `terrainTexture.ts` `isBlankTile`：阈值从「16 像素 RGB 总和 < 24」收紧为「平均每像素 RGB 和 < 24」。
+    旧阈值连 (2,2,0) 级别的限流降级瓦片都拦不住，它们被当真图拼进画布，编辑区整块发黑
+    （实测黑图平均亮度 18~38，真影像瓦片 100+）。画不出 / 读不回像素（跨域污染）的瓦片
+    由「当作真图」改为「当作黑图跳过」，避免一张瓦污染整张贴图。
+  - `TerrainEdit._bakeCanvasUsable`（新增）：烘焙画布平均亮度质检（< 48/像素按失败处理），
+    快档与升档的 `usable()` 双双接入。黑图拼图一律拒收，宁可退回顶点色 / 旧档也绝不落地。
+  - 快档烘焙失败自动退避重排（4s 起步、上限 30s、至多 4 次，成功即清零）：
+    旧实现失败后不重试，区域永远停在顶点色 —— 用户看到的「灰块」。
+  - 静态视图贴图材质 `customProgramCacheKey` 唯一化：onBeforeCompile 默认按 toString 参与
+    program key，多区域材质共用一个 program，任一 dispose 会 `releaseStatesOfProgram`
+    连坐删掉别的区域 VAO（融合模式下表现为编辑块间歇性不渲 / 黑斑）。
+  
+  实测（重载后 3 区流程：画路 + 刷区域 1 + 加区 2/3 各刷）：两块静态视图贴图 2048² 落地，
+  平均亮度 191 / 241（修复前同场景 18~38），无黑斑、无灰块。
+  
+  ## fix(road): 路面整条 0 像素 / 缩放消失根因 —— VAO/EBO 绑定错配
+  
+  - 道路与绘制预览带几何**非索引化**（`expandByIndices` 展开三角流，走 drawArrays）：
+    `glDrawElements: Must have element array buffer bound` 是 drawElements 依赖 VAO 内
+    element array buffer 绑定、而融合渲染器与 Cesium 共用 GL 上下文导致绑定错位的
+    间歇性故障（历史「面渲 0 像素 / 线框可见 / 换素材质又显示」同源）。drawArrays 无此依赖。
+  - 道路钩子材质 `customProgramCacheKey` 唯一化，隔离 program / VAO 生命周期。
+  - 保持上轮修复：clip-space NDC 最小屏幕宽度（斜视不缩成虚线）、logdepth 深度偏置
+    `uDepthBias`（对数深度下 polygonOffset 无效，凹谷弦高吞带）、非对称 clampEdge
+    （上坡边不压进山体）。
+  
+  实测（全视口 mesh.visible 显/隐差分，阈值 12）：顶视 3km = 1029px、斜视 8km = 144px
+  （修复前 46px 断续虚线）、远视 26km = 61px 全程可见；页面日志**无 EBO 错误**。
+  
+  ## tests
+  
+  - `roadThree.test.ts`：断言适配非索引顶点流（每段 6 顶点；路宽取 v0/v2 间距）。
+    `npx vue-tsc --noEmit` 0 错，`npx vitest run` 32 文件 511 条全绿。
+- ### 多区域地形编辑：贴图黑/绿/灰板、画路取点漂移的根因修复（含多区域与导入导出实测）
+  
+  **修复**
+  
+  1. **裁剪洞透出天空（纯黑星点多边形）+ Console 刷屏 `GL_INVALID_OPERATION: glDrawElements: Must have element array buffer bound`**
+     - `ThreeScene._restoreCesiumState()` 每帧末未解绑 three 的 VAO，Cesium 后续 `bindBuffer(ELEMENT_ARRAY_BUFFER)` 写坏 three VAO 的 EBO；已在开头加 `gl.bindVertexArray(null)`。
+  2. **贴图发灰 / 发绿 / 发糊 / 整块只有灰绿底（`terrainTexture.ts`、`TerrainEdit.ts`）**
+     - 瓦片下载超时与整体预算：单张超时 5s → 10s，整体预算可配（快档 16s、高清 60s），共享 cursor（此前误放 worker 内部导致 8 倍请求打成 429），补漏 3 轮；整层放弃阈值 `ok==0 && bad>=2` → `>=6`，避免限流时首批超时就把整层杀掉、整张作废、区域永久停在顶点色。
+     - 注记层（天地图 `cia_w`）大部分瓦片全透明：`tileKind()` 区分 `ok/empty/black`；全透明按合法瓦片，底图层一张都取不到整张作废，注记层取不到则整层跳过。
+     - 黑瓦片阈值 RGB 均值和 30 → 12（暗色林地 (22,30,7) 不再被误杀）；5 点探针多数黑才降级；整层黑瓦片占比 >12% 自动降一级重烘。
+     - 增加空白底色 `#6b6f5f` 占比检测（>50% 判失败重试），杜绝页面初始化只抓到注记层时把灰板贴到地形上；快档失败退避重试最多 8 次。
+  3. **各档位对齐屏幕清晰度**：活动区快档 2048 / ≤220 张 / 0.45mpp；高清 4096 / 0.26mpp；缺瓦 >8~15% 不贴，保留上一档。
+  4. **贴图原地替换**：`_applySurfaceTexture` 只换 `material.map`/UV，不销毁重建 program（避免融合渲染下重建后网格不渲染）。
+  5. **画路取点漂移**：`pickSurface()` 命中编辑块时高度直接用射线交点高度，不再二次投影后退回 `globe.pick` 命中被裁掉的原地形；`terrainPick.ts` 扫描步数 96 → 384；demo `pickSurfaceAt` 直接采用命中点。
+  
+  **浏览器实测（`#/tools/roadTerrain`，本地 dev）**
+  
+  - 同一页面连续追加 3 个区域（区域1 基坑 2400m、区域2 土堆 3011m、区域3 平台 3011m）：
+    - 三个区域快档均在约 6~30s 内贴图成功：`tiles/missing` 分别为 286/2、338/0、364/0；随后高清升档：区域1 level17 1048/10、区域2 level17 1300/0，贴图内容与周围 Bing 影像同色同源；全程无 `GL_INVALID_OPERATION/glDrawElements` 告警（warn/error 仅剩 Canvas2D willReadFrequently 性能提示）。
+  - 导入导出实测：`terrainEdit.exportAll()` 输出 `version:2`、activeId `region-3`、3 个区域，含 grid.base/current 高度场（JSON 约 831KB）；删除 region-2/3 后用 `terrainEdit.importData(json字符串)` 导入：3 个区域全部恢复，id/name/zIndex/polygon/visible 一致，base 与 current 高度场哈希逐区完全一致，活动区恢复为 region-3，导入后三区贴图重新烘焙成功（364/0、1048/10、1300/0）。
+  - 画路取点：在区域3 当前视角均布 25 个屏幕点调用 `pickSurfaceAt`，落点投回屏幕误差最大值 0px，600ms 后重复拾取最大漂移 0m，无空命中。
+- ### 多区域地形编辑：回测 4 图反馈修复（贴图糊 / 道路缩放消失 / 只读区黑洞）
+  
+  **修复清单**：
+  
+  1. **只读区裁剪准入（不变量：洞底下必须是贴了图、挂在场景里的网格）**
+     - `_collectStaticClipRings`：要求 `mesh.parent && mesh.visible && mesh.material.map` 才输出裁剪环；
+       未贴图 / 已摘除的只读区保留原地形，不再挖洞。
+     - `_applyStaticViewTexture` 末尾调用 `_syncTerrainClip()`，贴图落地后立即补挖该区洞；
+       新增 `material.needsUpdate = true`（共享无贴图材质切到独立带贴图材质需要重编译）。
+     - `_buildStaticView`：只读网格 `frustumCulled = false`；`_syncStaticViews`：`root.visible = true` 自愈。
+  2. **贴图清晰度（限流下也能升到全清）**
+     - `_upgradeTexture`：每个预设最多 3 次尝试（退避 0.8 s / 1.6 s），单次 180 s 超时；
+       缺瓦片比 > 8% 结果视为失败重试；同层级但缺口更少的结果也允许替换。
+     - `_requestTexture`：高清预设 `maxSize 3072 → 4096`、`maxTiles 900 → 1400`。
+     - `_bakeStaticViewTexture`：由「512 → cap」两档改为 **512 → 1024 → cap 三档渐进**，
+       每档失败重试 1 次、`usable` 门槛（缺瓦片 ≤ 20% 才应用，避免把画布灰绿底色拼成暗斑）；
+       高清 `maxTiles 120 → 900`（2400 m 区域可到 level 17 / 784 张），并校验 view 身份（防套到已重建的新视图）。
+  3. **路面绘制顺序**：`roadThree.setRoad` 的 `mesh.renderOrder: 2 → 300`。
+- ### 道路绘制后卡死（改路宽整页冻结）：长折线隔点采样 + 示例高程缓存生效 + 滑块合并
+  
+  **修复**：
+  
+  1. `libs/Road.ts`：新增 `ROAD_HEIGHT_SAMPLE_BUDGET = 200`。`_positionsFromLngLat` 在顶点数超过预算时
+     改为**隔点取样 + 中间顶点沿程线性插值**（`stride = ceil(n / 200)`；stride = 1 时与旧版逐点取样
+     完全一致，短道路行为不变）。几何顶点密度不变，高程采样次数封顶。
+  2. `示例页 index.vue`：
+     - heightProvider 改为**缓存优先**：命中直接返回；未命中先 `sampleHeight(..., { fallback: 'none' })`，
+       区域外才 `nativeHeight()`，取到即写缓存；缓存超 12 万条整体清空（护栏）。
+     - 订阅 `terrainEdit.on('surfacechange')`：按 `bounds`（外扩 0.002°）精确作废受影响区域的缓存，
+       无 bounds 事件（清空 / 导入）整表清空；`beforeUnmount` 取消订阅。
+     - 路宽 / 抬高滑块改为**停手 120 ms 合并一次**（`scheduleRoadParamApply`），拖动过程中不再逐格重渲染。
+  3. 新增测试：`tests/road.test.ts` 增加「超过采样预算的长折线走插值：采样次数封顶、高程仍跟随地形」。
+  
+  **实测（主世界 `#/tools/roadTerrain`，4 点 5813 m 路）**：
+  
+  | 项目 | 修复前 | 修复后 |
+  | --- | --- | --- |
+  | 首次创建 `_renderRoad` | 3488 ms | 1311 ms |
+  | `setWidth` 单次 | 2044–3543 ms | 623–777 ms |
+  | 连续 15 档改宽 | 29081 ms | 7198 ms |
+  | 25 步滑块拖拽（30 ms/步，rAF 心跳） | — | 整段仅 1 帧 > 100 ms（最大 536 ms），最终宽度正确应用 |
+  
+  - 采样精度核对（同路由 1021 个逐点真值）：stride=3（16 m）p90 0.82 m / p99 2.22 m；
+    stride=6（33 m，预算 200）p50 0.53 m / p90 2.22 m / p99 5.5 m —— 与地形网格自身 15~30 m 分辨率同量级。
+
 ## 1.12.0 - 2026-12-15
 
 ### 新增 / 变更（Added / Changed）
@@ -120,7 +578,7 @@
 - 地形编辑：`setArea()` 新增 `followVisible` 选项（默认关闭），开启后 `sampleHeight()`、`pickSurface()` 与块面位置都改为跟随「屏幕上看到的那层地形」。
   
   - `sampleHeight()` 在掩膜透明（没刷过）的格子上返回当前渲染地形高度，半透明过渡带按掩膜比例插值；`pickSurface()` 命中透明块面时不当作命中，落回真实地形 —— 修「区域重建到别处后画出来的道路一直飘在空中」「鼠标和落点严重偏移」。
-  - 新增 `_fitVisibleSurface()`：相机停稳后按当前 LOD 把整块贴合到可见地形，修「基准采得偏粗、整块悬在空中」。修正量只由 `base` 推算，用户挖填的增量原样保留在可见地形之上；整体偏差小于 3 m 时不修正，避免正常视角下整块随 LOD 抖动。
+  - 新增 `_fitVisibleSurface()`：相机停稳后按当前 LOD 把整块贴合到可见地形，修「基准采得偏粗、整块悬在空中」。修正量只由 `base` 推算，挖填的增量原样保留在可见地形之上；整体偏差小于 3 m 时不修正，避免正常视角下整块随 LOD 抖动。
   
   默认关闭，纯地形编辑场景（要绝对高程、挖多深就是多深）行为不变。
 
@@ -1109,21 +1567,6 @@
   
   ---
   
-  ## 追加修复：只显示真正编辑过的区域，未编辑处保持真实地球
-  
-  用户反馈截图里编辑块和左侧地球之间有**明显的颜色差和高度台阶**（右侧编辑区偏色、偏高）。
-  上一版把整块 2.4km 见方都换成 three 网格：网格用的是建区时烘好的静态影像贴图
-  （固定分辨率 / 色调），而周围是 Cesium 实时渲染的影像和 LOD 地形。两者在块边界对不上，
-  就成了「一块贴在地球上的、颜色和高度都不一样的方块」——裙边只是把它放大了一圈。
-  
-  **根因**
-  
-  - 编辑区是**整块独立网格**：即使一笔都没刷，这块 2.4km 也会盖住真实地球；
-  - 静态贴图的分辨率 / 影像层级与屏幕上的实时影像不一致（缩放后更明显）；
-  - 网格高度来自 `sampleTerrainMostDetailed`（真值），地球渲染的是随视角变化的 LOD，
-    块边界天然存在几米级高差；
-  - 所有顶点都乘了坡度明暗，未编辑区域整体偏暗。
-  
   **修复（最终方案）：编辑区域掩膜 + 按编辑范围动态裁剪**
   
   - **未编辑区域完全透明**：新增顶点属性 `aEdit`，按格网与原始高度的差值生成掩膜。
@@ -1139,7 +1582,7 @@
   - **默认关闭裙边**：`skirtDepth` 默认 `0`，不再生成土色侧壁。
   - **去掉整体下沉**：`settle` 默认 `0`。
   - **明暗只作用于编辑过的顶点**：未编辑顶点保持 `shade = 1`，只有刷动过的坡面才压暗提亮。
-  - 多边形（手绘）模式保持原行为：用户圈定的范围本身就是要显示/编辑的区域；
+  - 多边形（手绘）模式保持原行为：圈定的范围本身就是要显示/编辑的区域；
     该模式仍用 `followTerrain` 沿边界对齐当前渲染地形。
   
   **可见的行为变化**

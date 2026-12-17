@@ -238,8 +238,19 @@ await kit.terrainEdit.setArea({ lng, lat }, { size: 2400, segments: 160 })
 - surface heights are **re-sampled per point**: the centerline is densified to 8 m and every point
   (plus both edge lines) queries the ground, so steep and cross-sloped terrain gets a draped ribbon
   instead of a straight ramp between two control points;
-- after the terrain changes again, call `setHeightProvider(sameFn)` once to rebuild the surface
-  against the new ground (the demo page does it on pointer-up).
+- when the terrain changes again, the surface rebuilds **automatically**: `createKit()` wires
+  `terrainEdit.on('surfacechange')` to `road.refreshSurface()`, so deform / area rebuild / undo /
+  import all re-bake once (coalesced within 120 ms) and only touch roads intersecting the
+  reported bounds. When you own the instances yourself, wire it in one line:
+
+  ```ts
+  terrainEdit.on('surfacechange', (e) => {
+    if (e.heightsChanged) road.refreshSurface({ bounds: e.bounds })
+  })
+  ```
+
+  The old `setHeightProvider(sameFn)` call still works (equivalent to a full re-bake) but is no
+  longer required.
 
 ## Troubleshooting
 

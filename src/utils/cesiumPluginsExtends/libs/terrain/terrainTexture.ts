@@ -25,6 +25,8 @@ export interface TerrainTextureOptions {
   metersPerPixel?: number
   /** 最多取多少张瓦片（超了自动降级），默认 64 */
   maxTiles?: number
+  /** 整张烘焙的时间预算（毫秒），到点后不再等剩余瓦片，带着已有结果返回，默认 60000 */
+  timeoutMs?: number
 }
 
 export interface TerrainTextureResult {
@@ -102,27 +104,56 @@ const BASE_RESOLUTION = 156543.03392804097
  *
  * Ion / 部分 WMTS 在超出自身可用层级时会**正常返回一张全黑瓦片**（HTTP 200），
  * 调用方按「成功」计数，于是画布上就多了一块纯黑。这里缩到 4×4 看整体亮度。
+ * 复用同一块 4×4 画布：复用 Cesium 影像缓存时一次烘焙要过几百张瓦片，逐张 new canvas
+ * 既慢又制造几百个 DOM 垃圾对象。
  */
-function isBlankTile(image: any): boolean {
-  if (!image) return true
+let blankTileCanvas: HTMLCanvasElement | null = null
+/**
+ * 瓦片内容分类：
+ * - `'ok'`：正常影像
+ * - `'empty'`：全透明 / 几乎全透明（注记层 cia 这类叠加层在没有文字的区域就是这样，
+ *   是合法瓦片，不是失败）
+ * - `'black'`：不透明但全黑（越级 / 限流降级返回的黑瓦片，必须当失败跳过）
+ */
+function tileKind(image: any): 'ok' | 'empty' | 'black' {
+  if (!image) return 'black'
   try {
     const w = image.width || image.naturalWidth
     const h = image.height || image.naturalHeight
-    if (!w || !h) return true
-    const cv = document.createElement('canvas')
-    cv.width = 4
-    cv.height = 4
-    const c = cv.getContext('2d')
-    if (!c) return false
-    c.drawImage(image, 0, 0, w, h, 0, 0, 4, 4)
-    const d = c.getImageData(0, 0, 4, 4).data
-    let sum = 0
-    for (let i = 0; i < d.length; i += 4) sum += d[i] + d[i + 1] + d[i + 2]
-    // 16 个像素的 RGB 之和 < 24 即视为全黑（真实地表不可能全黑）
-    return sum < 24
+    if (!w || !h) return 'black'
+    if (!blankTileCanvas) {
+      blankTileCanvas = document.createElement('canvas')
+      blankTileCanvas.width = 8
+      blankTileCanvas.height = 8
+    }
+    const c = blankTileCanvas.getContext('2d', { willReadFrequently: true })
+    if (!c) return 'ok'
+    c.clearRect(0, 0, 8, 8)
+    c.drawImage(image, 0, 0, w, h, 0, 0, 8, 8)
+    const d = c.getImageData(0, 0, 8, 8).data
+    let rgb = 0
+    let alpha = 0
+    for (let i = 0; i < d.length; i += 4) {
+      rgb += d[i] + d[i + 1] + d[i + 2]
+      alpha += d[i + 3]
+    }
+    const px = 64
+    // 整张全透明（叠加注记层的空白瓦片）：按正常瓦片处理但不绘制
+    if (alpha === 0) return 'empty'
+    // 平均 alpha < 10 但并非全 0：稀疏的注记文字（天地图 cia），照常叠画
+    if (alpha / px < 10) return rgb > 0 ? 'ok' : 'empty'
+    // 平均每像素 RGB 之和 < 12（约 4/通道）且不透明 → 无数据黑图（实测越级瓦片 ≈ (1,3,0)）；
+    // 阈值不能高：山区里的暗色林地实测 (22,30,7) 之和 59，按 30 判会把好瓦片全扔了。
+    return rgb / px < 12 ? 'black' : 'ok'
   } catch (e) {
-    return false
+    // 画不出来 / 读不回像素（跨域污染）都无法验证内容：拼进大画布会把整张贴图
+    // 污染成上传即抛 SecurityError 的全黑图，当作黑图跳过更安全。
+    return 'black'
   }
+}
+/** 兼容旧判断：只要不是坏黑图（正常或透明空瓦片）都算可用 */
+function isBlankTile(image: any): boolean {
+  return tileKind(image) === 'black'
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -155,6 +186,9 @@ export async function buildImageryTexture(
     .filter(Boolean)
     .map((l: any) => ({
       provider: l.imageryProvider || l.provider || l,
+      // 保留 ImageryLayer 引用：它内部的 `_imageryCache` 里存着屏幕已经加载好的瓦片，
+      // 烘焙时直接复用，不用再向影像服务把同样的瓦片重新下一遍（见 drawLayer）
+      layer: l && l.imageryProvider ? l : null,
       alpha: typeof l.alpha === 'number' ? l.alpha : 1
     }))
     .filter((entry: any) => {
@@ -188,10 +222,18 @@ export async function buildImageryTexture(
   if (!(dLng > 0) || !(dLat > 0)) return null
 
   const maxSize = clamp(Math.round(options.maxSize ?? 2048), 256, 4096)
-  // 上限放到 1024：2400m 的范围要 level 17（22×22=484 张瓦片）才够 1m/像素，
-  // 之前的 256 会把层级压到 16，洞内贴图放大 2 倍多，凑近必糊。
-  const maxTiles = clamp(Math.round(options.maxTiles ?? 64), 1, 1024)
+  // 上限放到 2048：3360m 范围在 17 级是 27×27=729 张瓦片，1024 的上限会把它压到 16 级
+  // （整片发糊，而且 16/17 级在有些地区是另一套更绿的旧影像）。
+  const maxTiles = clamp(Math.round(options.maxTiles ?? 64), 1, 2048)
   const targetMpp = Math.max(0.05, options.metersPerPixel ?? 1.2)
+  // 单张瓦片的等待上限：某些瓦片请求会一直挂起（既不对也不报错，实测天地图限流 /
+  // 境外节点都会这样），不设上限的话 8 个 worker 里只要有一个卡住，Promise.all
+  // 就永远不返回，整个编辑区一辈子停在顶点色。
+  // 限流/海外节点下实测单张瓦片经常 6~8s 才回来：超时设 5s 会在并发拉满时
+  // 一批全超时、触发「整层放弃」（ok=0 → 整张贴图作废，区域切回来一直没贴图）。
+  const TILE_TIMEOUT = 10000
+  const budgetMs = Math.max(1500, options.timeoutMs ?? 60000)
+  const deadline = Date.now() + budgetMs
   const centerLat = (bounds.minLat + bounds.maxLat) / 2
   const widthMeters = dLng * 111319.49 * Math.cos((centerLat * Math.PI) / 180)
   const heightMeters = dLat * 111319.49
@@ -247,6 +289,8 @@ export async function buildImageryTexture(
   ctx.fillStyle = '#6b6f5f'
   ctx.fillRect(0, 0, canvas.width, canvas.height)
 
+  const debugLayers: any[] = []
+  ;(globalThis as any).__terrainTexDebug = { start: Date.now(), layers: debugLayers }
   const toDeg = (rad: number) => (rad * 180) / Math.PI
   // 并发必须限流：一次把几百张瓦片同时甩给天地图，服务端直接回 429，
   // 失败的瓦片会留下画布底色（灰绿），拼出来就是一块发白发糊的补丁 ——
@@ -260,34 +304,93 @@ export async function buildImageryTexture(
   // 宁可留一两张缺口（由低一级瓦片补），也要让贴图在十几秒内出现。
   const concurrency = 8
 
-  /** 把某一层的瓦片叠到画布上；返回成功 / 失败张数与实际层级 */
-  const drawLayer = async (provider: any, alpha: number) => {
+  const cachedImage = (cache: any, x: number, y: number, lv: number) => {
+    if (!cache) return null
+    const im = cache[JSON.stringify([x, y, lv])]
+    const img = im && im.image
+    const iw = img && (img.width || img.naturalWidth)
+    const ih = img && (img.height || img.naturalHeight)
+    return iw && ih ? img : null
+  }
+  const tileCount = (r: { x0: number; x1: number; y0: number; y1: number } | null) =>
+    r ? (r.x1 - r.x0 + 1) * (r.y1 - r.y0 + 1) : 0
+
+  /**
+   * 把某一层的瓦片叠到画布上；返回成功 / 失败张数与实际层级。
+   *
+   * 说明：Cesium 1.10x~1.12x 的 `ImageryLayer._imageryCache` 里，瓦片一旦上传成
+   * WebGL 纹理（state=READY）就会把 CPU 侧的 `image` 清空（实测 105 个缓存条目
+   * readyImgs=0），拿不到可 `drawImage` 的图源，所以这里仍以 `requestImage` 为主，
+   * 只有恰好处于 RECEIVED 状态（image 还在）的条目才顺手复用。
+   */
+  const drawLayer = async (
+    entry: { provider: any; layer: any; alpha: number },
+    isBase: boolean,
+    levelCap?: number
+  ) => {
+    const provider = entry.provider
+    const alpha = Math.min(1, Math.max(0, entry.alpha))
     const scheme = provider.tilingScheme
-    let level = pickLevel(provider)
-    let range = rangeOf(provider, level)
     const minLv = provider.minimumLevel != null ? provider.minimumLevel : 0
+    const cache: any = entry.layer && entry.layer._imageryCache ? entry.layer._imageryCache : null
+    const dbg: any = { url: String((provider._resource && provider._resource.url) || '').slice(0, 48), level: 0, tasks: 0, ok: 0, bad: 0 }
+    debugLayers.push(dbg)
+    let level = pickLevel(provider)
+    if (levelCap != null && level > levelCap) level = levelCap
+    let range = rangeOf(provider, level)
+    const useCache = false
     // 层级探针：pickLevel 只看「分辨率够不够」，不知道这个图层到那一级还有没有图。
     // 天地图 18 级之后、Ion 在这片区域 19 级之后都只回一张全黑瓦片，
     // 不先探一下就整层铺黑 —— 表现为「编辑区一块黑斑」或「贴图发闷」。
-    for (let probe = 0; probe < 2 && range; probe++) {
+    // 多点探针（中心 + 四角）：单张中心瓦片可能恰好落在暗色林地/阴影上被误判成黑图，
+    // 之前据此降级会把整层莫名降成粗一级（2m/px 发糊）。只有 5 个点里多数是黑图
+    // 才认定该层级超出影像可用范围并降一级。
+    let probeTimeouts = 0
+    for (let probe = 0; !useCache && probe < 3 && range; probe++) {
       const cx = Math.floor((range.x0 + range.x1) / 2)
       const cy = Math.floor((range.y0 + range.y1) / 2)
-      const img = await Promise.race([
-        Promise.resolve()
-          .then(() => provider.requestImage(cx, cy, level))
-          .catch(() => null),
-        new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 1500))
-      ])
-      // 超时说明服务端在排队（限流），别再无谓降级，直接按当前层级走，
-      // 失败会由下面的「整层放弃」兜住
-      if (img === 'TIMEOUT') break
-      if (img && !isBlankTile(img as any)) break
-      if (level <= minLv) break
-      level--
-      range = rangeOf(provider, level)
+      const cachedCenter = cachedImage(cache, cx, cy, level)
+      if (cachedCenter && !isBlankTile(cachedCenter)) break
+      const dx = Math.floor((range.x1 - range.x0) * 0.35)
+      const dy = Math.floor((range.y1 - range.y0) * 0.35)
+      const pts = [
+        [cx, cy],
+        [Math.max(range.x0, cx - dx), Math.max(range.y0, cy - dy)],
+        [Math.min(range.x1, cx + dx), Math.max(range.y0, cy - dy)],
+        [Math.max(range.x0, cx - dx), Math.min(range.y1, cy + dy)],
+        [Math.min(range.x1, cx + dx), Math.min(range.y1, cy + dy)]
+      ]
+      const results: any[] = await Promise.all(
+        pts.map((pt) =>
+          Promise.race([
+            Promise.resolve()
+              .then(() => provider.requestImage(pt[0], pt[1], level))
+              .catch(() => null),
+            new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 1500))
+          ])
+        )
+      )
+      const timeouts = results.filter((r) => r === 'TIMEOUT').length
+      const blacks = results.filter((r) => r !== 'TIMEOUT' && isBlankTile(r)).length
+      if (timeouts >= 3) {
+        // 探针都在超时（服务端排队/初始化慢）。底图按当前层级直接开烘，失败交给
+        // 单张超时与整层放弃兜底；上层注记层两次都超时就整层跳过，别耗光预算。
+        if (isBase) break
+        probeTimeouts++
+        if (probeTimeouts >= 2) return { ok: 0, bad: 0, level, skipped: true }
+        continue
+      }
+      if (blacks >= 3) {
+        if (level <= minLv) break
+        level--
+        range = rangeOf(provider, level)
+        continue
+      }
+      // 多数点正常影像（或透明注记空瓦片）：就是这个层级
+      break
     }
     // 张数超预算就往下退一级（张数按 4 倍递减）
-    while (range && (range.x1 - range.x0 + 1) * (range.y1 - range.y0 + 1) > maxTiles && level > minLv) {
+    while (!useCache && range && tileCount(range) > maxTiles && level > minLv) {
       level--
       range = rangeOf(provider, level)
     }
@@ -313,60 +416,147 @@ export async function buildImageryTexture(
     }
     let ok = 0
     let bad = 0
-    let cursor = 0
-    // 整层放弃标志：某图层一张都取不到（被 429 / 418 封了）时，
-    // 剩下的几十张不必再挨个重试 —— 之前天地图被封时，这一层白白拖了十几秒。
+    const reasons: Record<string, number> = { timeout: 0, error: 0, black: 0, empty: 0 }
+    // 第一遍成功后重试仍失败的瓦片（留给第二遍小并发补漏）
+    const pending: Array<(typeof tasks)[number]> = []
     let dead = false
-    const drawTile = async (task: (typeof tasks)[number]) => {
-      for (let attempt = 0; attempt < 2; attempt++) {
+    const paint = (image: any, task: { px: number; py: number; pw: number; ph: number }) => {
+      const iw = image && (image.width || image.naturalWidth)
+      const ih = image && (image.height || image.naturalHeight)
+      if (!iw || !ih) return false
+      const kind = tileKind(image)
+      if (kind === 'black') return false
+      // 透明空瓦片（注记层没有文字的区域）：算取到了，只是不用画
+      if (kind === 'empty') return true
+      ctx.save()
+      ctx.globalAlpha = alpha
+      ctx.drawImage(image, 0, 0, iw, ih, task.px, task.py, task.pw, task.ph)
+      ctx.restore()
+      return true
+    }
+    /** 取一张瓦片并画上画布；attempts=1 用于补漏阶段，2 用于第一遍 */
+    const drawTile = async (task: (typeof tasks)[number], attempts: number) => {
+      // 缓存里恰好还留着 CPU 图源（RECEIVED 状态）就直接用，省一次请求
+      const hit = cachedImage(cache, task.x, task.y, level)
+      if (hit && paint(hit, task)) {
+        ok++
+        return
+      }
+      let lastReason = 'timeout'
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        if (Date.now() >= deadline) {
+          lastReason = 'timeout'
+          break
+        }
         try {
-          const image: any = await Promise.resolve().then(() =>
-            provider.requestImage(task.x, task.y, level)
-          )
-          const iw = image && (image.width || image.naturalWidth)
-          const ih = image && (image.height || image.naturalHeight)
-          if (iw && ih && !isBlankTile(image)) {
-            ctx.save()
-            ctx.globalAlpha = alpha
-            ctx.drawImage(image, 0, 0, iw, ih, task.px, task.py, task.pw, task.ph)
-            ctx.restore()
-            ok++
-            return
+          const image: any = await Promise.race([
+            Promise.resolve().then(() => provider.requestImage(task.x, task.y, level)),
+            new Promise((resolve) => setTimeout(() => resolve('TILE_TIMEOUT'), TILE_TIMEOUT))
+          ])
+          if (image === 'TILE_TIMEOUT') {
+            reasons.timeout++
+            lastReason = 'timeout'
+          } else {
+            const kind = tileKind(image)
+            if (kind === 'black') {
+              reasons.black++
+              lastReason = 'black'
+            } else if (paint(image, task)) {
+              if (kind === 'empty') reasons.empty++
+              ok++
+              return
+            }
           }
         } catch (e) {
-          /* 单张失败重试 */
+          reasons.error++
+          lastReason = 'error'
         }
-        // 整层已经确定取不到：不再重试，直接记失败
-        if (ok === 0 && bad >= 1) break
+        // 整层已经确定取不到：不再重试，直接记失败。
+        // 8 个 worker 同时起步，服务端限流时第一批可能全超时（ok=0 bad≥2），
+        // 早先在 2 张失败时就杀掉整层，导致整张作废、区域切回来永远没贴图。
+        if (ok === 0 && bad >= 6) break
         // 退避：429 / 网络抖动都能靠这一下缓过来
         await new Promise((r) => setTimeout(r, 120 * (attempt + 1)))
       }
+      void lastReason
       bad++
-      if (ok === 0 && bad >= 2) dead = true
+      pending.push(task)
+      if (ok === 0 && bad >= 6) dead = true
     }
-    const worker = async () => {
-      while (cursor < tasks.length && !dead) {
+    // cursor 必须由所有 worker 共享：放在 worker 内部会让 8 个 worker 各自
+    // 遍历完整张任务表，一次烘焙发出 8 倍的瓦片请求（实测 144 张变成 1152 个请求，
+    // 直接把天地图打成 429，整块贴图全是缺口）。
+    let cursor = 0
+    const worker = async (attempts: number) => {
+      while (cursor < tasks.length && !dead && Date.now() < deadline) {
         const task = tasks[cursor++]
-        await drawTile(task)
+        await drawTile(task, attempts)
       }
     }
+    dbg.level = level
+    dbg.tasks = tasks.length
+    // 第一遍：8 并发，快速把绝大多数瓦片拿下来
     await Promise.all(
-      Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker())
+      Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker(2))
     )
-    return { ok, bad, level }
+    // 到点还没轮到的瓦片也算失败（缺口），不阻塞返回
+    bad += tasks.length - cursor
+    // 第二遍「补漏」：第一遍剩下的缺口逐张错峰重试（并发 2 + 间隔 80ms）。
+    // 40 多张 429 缺口的补取耗时几秒，但能把画布底色（#6b6f5f 灰绿块）彻底补掉；
+    // 旧逻辑对缺口只重试一次就带着灰绿补丁交付，屏幕上就是一块块发绿的补丁。
+    for (let pass = 0; pass < 3 && pending.length && Date.now() < deadline && !(ok === 0 && bad >= 6); pass++) {
+      const retry = pending.splice(0, pending.length)
+      bad = Math.max(0, bad - retry.length)
+      dead = false
+      let processed = 0
+      for (let i = 0; i < retry.length && !dead && Date.now() < deadline; i += 2) {
+        const slice = retry.slice(i, i + 2)
+        processed += slice.length
+        await Promise.all(slice.map((task) => drawTile(task, 1)))
+        if (i + 2 < retry.length && !dead) await new Promise((r) => setTimeout(r, 80))
+      }
+      // 预算用完 / 整层被限流时没来得及补的，仍算缺口
+      bad += retry.length - processed
+      if (processed < retry.length) break
+    }
+    dbg.ok = ok
+    dbg.bad = bad
+    dbg.reasons = reasons
+    // blackRatio：这一层「黑瓦片」占任务总数的比例。整层黑瓦片占比很高说明
+    // 这个层级已超出影像本身可用的最大级别（例如 Bing 在这片区域 z18 直接回黑图），
+    // 调用方据此降一级重烘，而不是留着几十张黑块缺口 / 灰底补丁。
+    return { ok, bad, level, blackRatio: tasks.length ? reasons.black / tasks.length : 0 }
   }
 
   let tiles = 0
   let failed = 0
   let level = 0
   // 自下而上叠：跟 Cesium 的合成顺序一致，最上层最后画，透明度也照搬
+  let layerIndex = 0
   for (const entry of list) {
-    const res = await drawLayer(entry.provider, Math.min(1, Math.max(0, entry.alpha)))
+    const isBase = layerIndex === 0
+    layerIndex++
+    let res: any = await drawLayer(entry, isBase)
+    // 黑瓦片占比过高（>12%）说明该层级超出影像可用最大级别：降一级重烘，
+    // 最多降 2 级。典型场景：Bing 在 2400m 区域 z18 大片回黑（200/529），
+    // 降回 z17 就全是正常影像，缺口与灰底补丁随之消失。
+    // 阈值实测：0.05 会把区域1 从 level17（黑瓦片 9.5%）一路降到 level15，整体发糊；
+// 0.12 能保住 level16/17 的清晰度，缺口约 1%~2% 可接受。
+    for (let down = 0; down < 2 && res.ok > 0 && res.blackRatio > 0.12; down++) {
+      if (res.level <= 10) break
+      debugLayers.pop()
+      res = await drawLayer(entry, isBase, res.level - 1)
+    }
+    // 底图（最下面一层）没取到瓦片就整张作废：只剩上层注记（透明文字）时画布
+    // 几乎就是底色 #6b6f5f，贴上去是一块灰板，不如保留上一版贴图/顶点色等重试。
+    if (isBase && res.ok <= 0) return null
+    // 一整层一张都没取到（例如上面那层天地图注记被限流 / 超时）就整层跳过：
+    // 注记层本来就是叠加的透明图，缺了它底图仍然完整。
+    if (res.ok <= 0) continue
+    // 分辨率层级取最底层（底图）的层级：上层注记的瓦片矩阵起点不同，层级号会大一号
+    if (tiles === 0) level = res.level
     tiles += res.ok
     failed += res.bad
-    // 只记「真取到瓦片」的那一层：被限流整层失败的上层（天地图）会把
-    // level 写成它自己的探测结果，排查时看着像取错了层级。
-    if (res.ok > 0) level = res.level
   }
   if (!tiles) return null
 
@@ -383,6 +573,65 @@ export async function buildImageryTexture(
     (lng - bounds.minLng) / dLng,
     (lat - bounds.minLat) / dLat
   ]
+
+  // 空白结果检测：如果画布超过一半的采样点还是底色 #6b6f5f（RGB 107,111,95），
+// 说明这一轮几乎没有可用的底图瓦片（典型场景：页面初始化时底图图层尚未就绪，
+// 只烘到了透明注记层）。这种「灰板」绝不能贴到地形上，直接判失败让调用方重试。
+try {
+    const sw = canvas.width
+    const sh = canvas.height
+    let blank = 0
+    const samples = 64
+    for (let i = 0; i < samples; i++) {
+      const sx = Math.floor(((i % 8) + 0.5) * sw / 8)
+      const sy = Math.floor((Math.floor(i / 8) + 0.5) * sh / 8)
+      const px = ctx.getImageData(sx, sy, 1, 1).data
+      if (Math.abs(px[0] - 107) <= 5 && Math.abs(px[1] - 111) <= 5 && Math.abs(px[2] - 95) <= 5) {
+        blank++
+      }
+    }
+    if (blank / samples > 0.5) {
+      if ((globalThis as any).__terrainTexDebug) {
+        ;(globalThis as any).__terrainTexDebug.rejected = 'blank-fill'
+      }
+      return null
+    }
+  } catch (e) {
+    return null
+  }
+
+  try {
+    const g: any = globalThis as any
+    const px = ctx.getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data
+    const info = {
+      at: Date.now(),
+      level,
+      tiles,
+      missing: failed,
+      size: [canvas.width, canvas.height],
+      center: [px[0], px[1], px[2], px[3]],
+      layers: debugLayers.map((l: any) => ({
+        url: l.url,
+        level: l.level,
+        tasks: l.tasks,
+        ok: l.ok,
+        bad: l.bad,
+        reasons: l.reasons
+      }))
+    }
+    ;(g.__lastBuilds = g.__lastBuilds || []).push(info)
+    if (g.__lastBuilds.length > 20) g.__lastBuilds.shift()
+    if (g.__terrainTexDebug) {
+      g.__terrainTexDebug.end = Date.now()
+      g.__terrainTexDebug.level = level
+      g.__terrainTexDebug.tiles = tiles
+      g.__terrainTexDebug.missing = failed
+      g.__terrainTexDebug.size = [canvas.width, canvas.height]
+      g.__terrainTexDebug.center = [px[0], px[1], px[2], px[3]]
+    }
+  } catch (e) {
+    /* debug only */
+  }
 
   return { canvas, width: canvas.width, height: canvas.height, level, tiles, missing: failed, uv }
 }

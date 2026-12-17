@@ -85,12 +85,50 @@ export {
 
 /** 预览实体固定标识，避免与道路 id 冲突 */
 const PREVIEW_ENTITY_ID = '__road-preview'
+/** 地表变更后重烘路面的合并窗口（毫秒）：地形连续涂抹时只做一次 */
+const SURFACE_REFRESH_DEBOUNCE_MS = 120
+/** 尖刺过滤：左右邻点本身的高差上限（米），超过说明地形真在陡变，不参与中值回正 */
+const ROAD_SPIKE_NEIGHBOR_TOLERANCE = 60
+/** 尖刺过滤：单点偏离左右邻点均值多少米就判定为孤立尖刺（米） */
+const ROAD_SPIKE_TOLERANCE = 25
+/**
+ * 单条折线一次重渲染时的**地表采样预算**（点位数）。
+ *
+ * 长道路按 8 m 加密后有上千个顶点，而地形自身网格只有 15~30 m 级：
+ * 逐顶点同步取高（区域外每点要走一次 `globe.getHeight`，约 1.4 ms）在 5.8 km 道路上
+ * 一次 `_renderRoad` 要 3~4 s，拖一次路宽滑块连续触发几十次，主线程就被钉死、整页卡死。
+ * 因此顶点数超过预算时改为**隔点取样 + 中间顶点沿程线性插值**：几何顶点密度不变，
+ * 高程贴合精度与地形网格自身分辨率同量级，而采样次数封顶在预算附近。
+ * 短道路（点数 ≤ 预算）stride = 1，行为与旧版逐点取样完全一致。
+ */
+const ROAD_HEIGHT_SAMPLE_BUDGET = 200
 
 /** 相机跟随配置：true / false，或带朝向、俯仰、距离的对象 */
 export type VehicleFollowConfig = boolean | { heading?: number; pitch?: number; range?: number }
 
 /** 外部地表高程提供者：返回米制高程，取不到返回 undefined 走 Cesium 原生采样 */
 export type RoadHeightProvider = (lng: number, lat: number) => number | undefined | null
+
+/** 经纬度范围（与地形编辑 `surfacechange.bounds` 同构） */
+export interface RoadLngLatBounds {
+  minLng: number
+  maxLng: number
+  minLat: number
+  maxLat: number
+}
+
+/** `refreshSurface()` 的选项 */
+export interface RoadRefreshSurfaceOptions {
+  /**
+   * 只重烘与这个范围相交的道路；传 `null` / 省略表示全部。
+   * 直接拿 `terrainEdit` 的 `surfacechange.bounds` 就行。
+   */
+  bounds?: RoadLngLatBounds | null
+  /** 只重烘这些道路 */
+  roadIds?: string[]
+  /** `true` 同步重烘；默认合并到 120ms 后统一做一次 */
+  immediate?: boolean
+}
 
 /** 外部地表拾取结果 */
 export interface RoadSurfacePick {
@@ -223,6 +261,23 @@ export interface RoadInstance {
    */
   setHeightProvider(provider: RoadHeightProvider | null): void
   /**
+   * 按当前 `heightProvider` 重新贴地（重烘路面、端点手柄、沿程模型）。
+   *
+   * 地形的形变 / 重建 / 撤销是外部动作，道路自己不感知——高程在建路那一刻就
+   * 采样并烘进几何了。接上 `terrainEdit.on('surfacechange', ...)` 后由这里重烘，
+   * 才不会出现「重建区域后路面悬在半空」。
+   *
+   * 没注入 `heightProvider`、也没接 three 渲染时直接跳过（此时路面交给 Cesium
+   * 原生贴地，地形怎么变都由 Cesium 自己处理）。
+   *
+   * @param options - 范围 / 指定道路 / 是否同步执行
+   * @example
+   * terrainEdit.on('surfacechange', (e) => {
+   *   if (e.heightsChanged) road.refreshSurface({ bounds: e.bounds })
+   * })
+   */
+  refreshSurface(options?: RoadRefreshSurfaceOptions): void
+  /**
    * 注入外部地表拾取（如 `terrainEdit.pickSurface(windowPosition)`）。
    * 设置后绘制 / 插点优先用它取落点，能命中 three.js 编辑后的地形网格。
    */
@@ -290,6 +345,14 @@ export function createRoadModule(): RoadConstructor {
     // 外部地表对接（three.js 地形编辑器场景）
     private _heightProvider: RoadHeightProvider | null = null
     private _surfacePicker: RoadSurfacePicker | null = null
+    // 地表变更后的重烘合并：地形一笔笔改时，别每次事件都全体重建
+    private _surfaceRefreshTimer: any = null
+    private _surfaceRefreshAll = false
+    private _surfaceRefreshBounds: RoadLngLatBounds | null = null
+    private _surfaceRefreshIds = new Set<string>()
+    // 每条道路上一次成功采到的地表高程（裸高程，不含 heightOffset）。
+    // 瓦片没就绪 / 视距拉远导致采样失败时用它兜底，绝不让顶点落到 0 高程。
+    private _bakedHeight = new Map<string, number>()
 
     // three.js 渲染后端
     private _three: RoadThreeLayer | null = null
@@ -1218,6 +1281,113 @@ export function createRoadModule(): RoadConstructor {
     }
 
     /**
+     * 按当前高程来源重新贴地（重烘路面、端点手柄、沿程模型）。
+     *
+     * 同一帧内的多次调用（比如一笔笔涂抹连续发事件）会合并成 120ms 后的一次，
+     * 需要立刻生效就传 `{ immediate: true }`。
+     */
+    refreshSurface(options: RoadRefreshSurfaceOptions = {}): void {
+      this._assertAlive()
+      // 没有外部高程来源、也没接 three：路面由 Cesium 原生贴地，
+      // 地形怎么变都由 Cesium 自己处理，这里不用做任何事。
+      if (!this._heightProvider && !this._three) return
+      const roadIds = options && Array.isArray(options.roadIds) ? options.roadIds : null
+      if (roadIds) {
+        for (const id of roadIds) if (id) this._surfaceRefreshIds.add(id)
+      } else if (options && options.bounds) {
+        this._surfaceRefreshBounds = this._mergeSurfaceBounds(
+          this._surfaceRefreshBounds,
+          options.bounds
+        )
+      } else {
+        this._surfaceRefreshAll = true
+      }
+
+      if (options && options.immediate) {
+        this._flushSurfaceRefresh()
+        return
+      }
+      if (this._surfaceRefreshTimer) return
+      this._surfaceRefreshTimer = setTimeout(() => {
+        this._surfaceRefreshTimer = null
+        this._flushSurfaceRefresh()
+      }, SURFACE_REFRESH_DEBOUNCE_MS)
+    }
+
+    /** 把攒下来的重烘请求一次性执行掉 @private */
+    private _flushSurfaceRefresh(): void {
+      if (this._disposed) return
+      const all = this._surfaceRefreshAll
+      const bounds = this._surfaceRefreshBounds
+      const ids = this._surfaceRefreshIds
+      this._surfaceRefreshAll = false
+      this._surfaceRefreshBounds = null
+      this._surfaceRefreshIds = new Set()
+      if (!all && !bounds && !ids.size) return
+
+      for (const road of this._roads.values()) {
+        const hit = all
+          ? true
+          : ids.has(road.id) || (bounds ? this._roadTouchesBounds(road, bounds) : false)
+        if (!hit) continue
+        // 单条道路重建失败不能拖垮整批：`_renderRoad` 一进来就先删实体，
+        // 抛错中断会让这条和后面的道路都停在「已删未建」状态（表现为道路消失）。
+        try {
+          this._renderRoad(road)
+        } catch (err) {
+          reportError(err, { scope: 'Road.flushSurfaceRefresh' })
+        }
+      }
+      if (this._selectedId) this._refreshHandles()
+      for (const binding of this._vehicles.values()) this._syncVehicleTransform(binding)
+    }
+
+    /** 道路控制点的包围盒是否落在这个范围内（按半路宽 + 20m 放宽） @private */
+    private _roadTouchesBounds(road: RoadState, bounds: RoadLngLatBounds): boolean {
+      const points = road && road.points
+      if (!points || !points.length) return false
+      let minLng = Infinity
+      let maxLng = -Infinity
+      let minLat = Infinity
+      let maxLat = -Infinity
+      for (const point of points) {
+        if (!point) continue
+        if (point.lng < minLng) minLng = point.lng
+        if (point.lng > maxLng) maxLng = point.lng
+        if (point.lat < minLat) minLat = point.lat
+        if (point.lat > maxLat) maxLat = point.lat
+      }
+      if (!Number.isFinite(minLng) || !Number.isFinite(minLat)) return false
+      // 路面有宽度，平滑后的曲线也会溢出控制点包围盒一点，放宽半宽 + 20m
+      const width = Number(road.surface && road.surface.width)
+      const padMeters = (Number.isFinite(width) ? Math.max(0, width) : 8) / 2 + 20
+      const padLat = padMeters / 111319.49079327358
+      const midLat = (minLat + maxLat) / 2
+      const padLng =
+        padMeters / Math.max(1, 111319.49079327358 * Math.cos((midLat * Math.PI) / 180))
+      return !(
+        maxLng + padLng < bounds.minLng ||
+        minLng - padLng > bounds.maxLng ||
+        maxLat + padLat < bounds.minLat ||
+        minLat - padLat > bounds.maxLat
+      )
+    }
+
+    /** 合并两次的范围请求（取并集） @private */
+    private _mergeSurfaceBounds(
+      a: RoadLngLatBounds | null,
+      b: RoadLngLatBounds
+    ): RoadLngLatBounds {
+      if (!a) return { ...b }
+      return {
+        minLng: Math.min(a.minLng, b.minLng),
+        maxLng: Math.max(a.maxLng, b.maxLng),
+        minLat: Math.min(a.minLat, b.minLat),
+        maxLat: Math.max(a.maxLat, b.maxLat)
+      }
+    }
+
+    /**
      * 切入 three.js 渲染后端。
      *
      * 关键点：路面 / 手柄 / 沿程模型全部交给 `RoadThreeLayer`，与地形编辑器
@@ -1332,29 +1502,45 @@ export function createRoadModule(): RoadConstructor {
       const clamp = road.surface.clamp ?? 'terrain'
       const offset = road.surface.heightOffset ?? 0
       const cartesians = this._positionsFromLngLat(points, road)
-      const out: RoadThreePoint[] = []
-      points.forEach((p, i) => {
-        let height = 0
+      // 先逐个收原始高度（无效记 NaN），再前向 / 后向回填。
+      // 老实现取不到高程时沿用「前一个点」，但第一个点没有前一个点，直接落到 0——
+      // 首个顶点一旦采样失败，整条路会从海平面拉出一堵斜墙，包围球和视锥全都失真，
+      // 远处看就是「手柄点还在、路面带没了」。
+      const heights: number[] = points.map((p, i) => {
+        // `_positionsFromLngLat` 已叠加 heightOffset；absolute 模式直接用给定高程
+        if (clamp === 'absolute') return (p.height ?? 0) + offset
         const cartesian = cartesians[i]
         if (cartesian && Cesium?.Cartographic?.fromCartesian) {
           try {
             const carto = Cesium.Cartographic.fromCartesian(cartesian)
-            if (carto && Number.isFinite(carto.height)) height = carto.height
+            if (carto && Number.isFinite(carto.height)) return carto.height
           } catch {
-            height = this._sampleHeight(Cesium.Cartographic.fromDegrees(p.lng, p.lat), p.lng, p.lat) ?? 0
+            /* 落到下面的兜底采样 */
           }
         }
-        // `_positionsFromLngLat` 已叠加 heightOffset；absolute 模式直接用给定高程
-        if (clamp === 'absolute') height = (p.height ?? 0) + offset
-        out.push({
-          lng: p.lng,
-          lat: p.lat,
-          height,
-          tangent: p.tangent ?? undefined,
-          curve: typeof p.curve === 'number' ? p.curve : undefined
-        })
+        const fallback = this._sampleHeight(Cesium.Cartographic.fromDegrees(p.lng, p.lat), p.lng, p.lat)
+        return typeof fallback === 'number' && Number.isFinite(fallback) ? fallback + offset : NaN
       })
-      return out
+      let prevValid: number | undefined
+      for (let i = 0; i < heights.length; i++) {
+        if (Number.isFinite(heights[i])) prevValid = heights[i]
+        else if (prevValid !== undefined) heights[i] = prevValid
+      }
+      let nextValid: number | undefined
+      for (let i = heights.length - 1; i >= 0; i--) {
+        if (Number.isFinite(heights[i])) nextValid = heights[i]
+        else if (nextValid !== undefined) heights[i] = nextValid
+      }
+      // 整条都采不到：退到控制点落点高程种子，实在没有才 0
+      const seed = this._controlHeightSeed(road)
+      const base = seed !== undefined ? seed + offset : 0
+      return points.map((p, i) => ({
+        lng: p.lng,
+        lat: p.lat,
+        height: Number.isFinite(heights[i]) ? heights[i] : base,
+        tangent: p.tangent ?? undefined,
+        curve: typeof p.curve === 'number' ? p.curve : undefined
+      }))
     }
 
     /** 把一条已绑定模型重新交给 three（切后端时用） */
@@ -1595,6 +1781,7 @@ export function createRoadModule(): RoadConstructor {
       // 删除道路时一并解除其全部沿程绑定
       this._removeRoadVehicles(id, false)
       const existed = this._roads.delete(id)
+      this._bakedHeight.delete(id)
       this._three?.removeRoad(id)
       if (this._selectedId === id) this._selectedId = null
       this._removeEntity(id)
@@ -1614,6 +1801,7 @@ export function createRoadModule(): RoadConstructor {
       this._three?.clearHandles()
       this._roads.clear()
       this._entities.clear()
+      this._bakedHeight.clear()
       this._selectedId = null
       this._activeIndex = null
       this._pendingSurface = undefined
@@ -1695,13 +1883,15 @@ export function createRoadModule(): RoadConstructor {
         const half = width / 2
         const points = this._threePoints(centerline, state)
         // 边线各点单独采样地表：横坡上只按中心线高度铺面，会一边悬空一边插进山体。
-        // 但断面高差要封顶：36 m 宽的路横穿峭壁 / 挖方立面时，两边各取真实地面高，
-        // 路面会被拉成一堵竖墙。限制在中心线 ±maxTilt 内，靠近真实地面又不至于立起来。
+        // 下坠侧（悬空）封顶 maxTilt；上抬侧（埋入山体）允许更大跟随量 maxRise：
+        // 旧实现对称封顶，横坡超过 maxTilt 时上坡边被压进坡里，斜视下路面带被地形
+        // 啃成断续虚线。峭壁 / 挖方立面仍会封顶，避免路面被拉成一堵竖墙。
         const maxTilt = Math.min(4, Math.max(1, width * 0.25))
+        const maxRise = Math.min(10, Math.max(maxTilt * 2, width * 0.5))
         const clampEdge = (edge: RoadThreePoint[], center: RoadThreePoint[]): RoadThreePoint[] =>
           edge.map((p, i) => {
             const base = center[i]?.height ?? p.height
-            const h = Math.min(base + maxTilt, Math.max(base - maxTilt, p.height))
+            const h = Math.min(base + maxRise, Math.max(base - maxTilt, p.height))
             return h === p.height ? p : { ...p, height: h }
           })
         const left = clampEdge(this._threePoints(laneOffsetPoints(centerline, half), state), points)
@@ -1796,23 +1986,32 @@ export function createRoadModule(): RoadConstructor {
       const Cesium = this._Cesium!
       const clamp = state.surface.clamp ?? 'terrain'
       const offset = state.surface.heightOffset ?? 0
-      // 地形采样失败时沿用上一个有效高程，避免落到 0 高程穿地
+      // 兜底优先级：上次成功烘焙的高程 → 最近控制点的落点高程。
+      // 两者都没有才允许落到 0，否则起点那几十个顶点会沉到海平面，
+      // 把整条路拉成一堵斜墙——视距一拉远瓦片没就绪时，看上去就是「道路凭空消失」。
       let lastHeight: number | undefined
-      return points.map((p) => {
+      const baked = this._bakedHeight.get(state.id)
+      if (typeof baked === 'number') lastHeight = baked + offset
+      else {
+        const seed = this._controlHeightSeed(state)
+        if (seed !== undefined) lastHeight = seed + offset
+      }
+      const count = points.length
+      // terrain / ground：terrain 模式下逐点取地表高程（控制点上的 height 是落点拾取时插值来的，
+      // 直接信任会让路面在两控制点间变成直坡、悬空 / 穿山）。`absolute` 模式直接用给定高程。
+      const sampleOne = (p: RoadLngLat): number | undefined => {
         if (clamp === 'absolute') {
           const height = p.height ?? offset
           lastHeight = height
-          return Cesium.Cartesian3.fromDegrees(p.lng, p.lat, height)
+          return height
         }
-        // terrain / ground：**每个采样点都重新取地表高程**。
-        // 控制点上带的 height 来自落点拾取，而 smoothPoints 会沿样条做线性插值，
-        // 直接信任它会让路面在两个控制点之间变成一条直坡——起伏地形上就是
-        // 「悬空 / 穿山」，怎么调 `heightOffset` 都贴不上。
         const carto = Cesium.Cartographic.fromDegrees(p.lng, p.lat)
         const sampled = this._sampleHeight(carto, p.lng, p.lat)
         let height: number | undefined
         if (typeof sampled === 'number' && Number.isFinite(sampled)) {
           height = sampled + offset
+          // 只在真采到地表时更新缓存（裸高程），别把兜底值存成「上次正确值」
+          this._bakedHeight.set(state.id, sampled)
         } else if (typeof p.height === 'number' && Number.isFinite(p.height)) {
           // 采样不到（区域外 / 瓦片缺失）才退回落点高程
           height = p.height + offset
@@ -1820,8 +2019,64 @@ export function createRoadModule(): RoadConstructor {
           height = lastHeight
         }
         if (height !== undefined) lastHeight = height
-        return Cesium.Cartesian3.fromDegrees(p.lng, p.lat, height ?? 0)
+        return height
+      }
+
+      // 顶点超过采样预算的长折线：隔 stride 个顶点取一次样，中间顶点沿程线性插值
+      // （`stride = 1` 时逐个取样，与旧版完全一致）。
+      const stride = count > ROAD_HEIGHT_SAMPLE_BUDGET ? Math.ceil(count / ROAD_HEIGHT_SAMPLE_BUDGET) : 1
+      const heights: Array<number | undefined> = new Array(count)
+      if (stride <= 1) {
+        for (let i = 0; i < count; i++) heights[i] = sampleOne(points[i])
+      } else {
+        const stations: number[] = []
+        for (let i = 0; i < count - 1; i += stride) stations.push(i)
+        stations.push(count - 1)
+        const stationValues = stations.map((idx) => sampleOne(points[idx]))
+        for (let k = 0; k < stations.length; k++) {
+          const a = stations[k]
+          const va = stationValues[k]
+          heights[a] = va
+          if (k === stations.length - 1) break
+          const b = stations[k + 1]
+          const vb = stationValues[k + 1]
+          for (let j = a + 1; j < b; j++) {
+            const t = (j - a) / (b - a)
+            if (va !== undefined && vb !== undefined) heights[j] = va + (vb - va) * t
+            else heights[j] = va !== undefined ? va : vb
+          }
+        }
+      }
+      // 前段整段没采到时用首个有效值回填，避免道路起点被拽到远处
+      const firstKnown = heights.find((h) => typeof h === 'number' && Number.isFinite(h))
+      const resolved: number[] = points.map((_p, i) => {
+        const h = heights[i]
+        return typeof h === 'number' && Number.isFinite(h) ? h : (firstKnown ?? 0)
       })
+      // 孤立尖刺：相邻两点高程相近、中间一点偏出几十米，多半是某个点采到了
+      // 别的 LOD 层级（粗细瓦片混用）或掉回兜底值。这种点会把路面拉成一堵竖墙，
+      // 侧着看就是一条几乎看不见的细线——所以用三点中值把它收回来。
+      // 只处理「孤立」点：整体上坡 / 下坡（含挖方立面那种连续陡坎）中值等于自身，不会被削平。
+      if (clamp !== 'absolute' && resolved.length >= 3) {
+        const snapshot = resolved.slice()
+        for (let i = 1; i < resolved.length - 1; i++) {
+          const prev = snapshot[i - 1]
+          const next = snapshot[i + 1]
+          const neighbors = Math.abs(prev - next)
+          if (neighbors > ROAD_SPIKE_NEIGHBOR_TOLERANCE) continue
+          const mid = (prev + next) / 2
+          if (Math.abs(snapshot[i] - mid) > ROAD_SPIKE_TOLERANCE) resolved[i] = mid
+        }
+      }
+      return points.map((p, i) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, resolved[i]))
+    }
+
+    /** 控制点里第一个有效落点高程（裸高程，不含 heightOffset） */
+    private _controlHeightSeed(state: RoadState): number | undefined {
+      for (const p of state.points ?? []) {
+        if (typeof p.height === 'number' && Number.isFinite(p.height)) return p.height
+      }
+      return undefined
     }
 
     /** 同步采样地表高程；外部提供者优先，无地形 / 失败返回 undefined */
@@ -2619,6 +2874,14 @@ export function createRoadModule(): RoadConstructor {
     /** 释放监听与图层，幂等；外部传入的 viewer 不销毁 */
     destroy(): void {
       if (this._disposed) return
+      if (this._surfaceRefreshTimer) {
+        clearTimeout(this._surfaceRefreshTimer)
+        this._surfaceRefreshTimer = null
+      }
+      this._surfaceRefreshAll = false
+      this._surfaceRefreshBounds = null
+      this._surfaceRefreshIds.clear()
+      this._bakedHeight.clear()
       this._destroyHandler()
       this._destroyHandleHandler()
       this._destroyInsertHandler()

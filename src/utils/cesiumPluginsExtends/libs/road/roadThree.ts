@@ -159,6 +159,28 @@ export class RoadThreeLayer {
   /** 根节点（绕过 ThreeScene.add 的 ENU 分组，直接用 ECEF−原点 坐标） */
   private root: any
   private roads = new Map<string, any>()
+  /** 每帧渲染前把当前绘制缓冲高度写进路面着色器（算最小屏幕宽度用） */
+  private _syncRoadUniforms = (
+    renderer: any,
+    _scene?: any,
+    _camera?: any,
+    _geometry?: any,
+    material?: any
+  ): void => {
+    try {
+      const gl = renderer && typeof renderer.getContext === 'function' ? renderer.getContext() : null
+      const w = gl ? gl.drawingBufferWidth : 0
+      const h = gl ? gl.drawingBufferHeight : 0
+      const uniforms =
+        material && material.userData ? material.userData.roadUniforms : null
+      if (uniforms && uniforms.uViewHW && w > 0 && h > 0) {
+        uniforms.uViewHW.value.x = w
+        uniforms.uViewHW.value.y = h
+      }
+    } catch (e) {
+      /* 只为最小宽度兜底，读不到就保持默认值 */
+    }
+  }
   private handles: any
   private preview: any
   private vehicles = new Map<string, VehicleRuntime>()
@@ -263,6 +285,9 @@ export class RoadThreeLayer {
 
     const positions: number[] = []
     const uvs: number[] = []
+    // 每个顶点对应的中心线点（局部坐标）：顶点着色器据此算「横向偏移」，
+    // 在远景把整条带撑到至少 2~3 个屏幕像素宽（见 buildMaterial 的 onBeforeCompile）
+    const centers: number[] = []
     const indices: number[] = []
     let run = 0
     const tile = surface.repeat?.x ?? DEFAULT_TILE_METERS
@@ -274,17 +299,53 @@ export class RoadThreeLayer {
         : typeof fallback === 'number' && Number.isFinite(fallback)
           ? fallback
           : 0
+    const finiteVec = (v: any): boolean =>
+      !!v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z)
 
-    samples.forEach((s, i) => {
+    // 第一遍只算左右顶点。只要出现一个非有限顶点，computeBoundingSphere 就会得到 NaN，
+    // three 的视锥剔除会把整条带判成不可见——屏幕上就是「控制点手柄还在、路面带整条消失」。
+    // 所以先清洗再建几何：单个顶点坏了退到中心线同高点，再不行用相邻有效顶点对回填。
+    const pairs: number[][] = samples.map((s, i) => {
       const l = left[i] ?? s
       const r = right[i] ?? s
       const h = resolveHeight(s, 0)
       const lv = this.toVec(l.lng, l.lat, resolveHeight(l, h) + ROAD_SURFACE_LIFT)
       const rv = this.toVec(r.lng, r.lat, resolveHeight(r, h) + ROAD_SURFACE_LIFT)
-      positions.push(lv.x, lv.y, lv.z, rv.x, rv.y, rv.z)
+      const okL = finiteVec(lv)
+      const okR = finiteVec(rv)
+      if (okL && okR) return [lv.x, lv.y, lv.z, rv.x, rv.y, rv.z]
+      const cv = this.toVec(s.lng, s.lat, h + ROAD_SURFACE_LIFT)
+      if (finiteVec(cv)) {
+        return [
+          okL ? lv.x : cv.x, okL ? lv.y : cv.y, okL ? lv.z : cv.z,
+          okR ? rv.x : cv.x, okR ? rv.y : cv.y, okR ? rv.z : cv.z
+        ]
+      }
+      return [NaN, NaN, NaN, NaN, NaN, NaN]
+    })
+    const pairValid = (p: number[]) => p.every((v) => Number.isFinite(v))
+    let prev: number[] | null = null
+    for (let i = 0; i < pairs.length; i++) {
+      if (pairValid(pairs[i])) prev = pairs[i]
+      else if (prev) pairs[i] = prev.slice()
+    }
+    let next: number[] | null = null
+    for (let i = pairs.length - 1; i >= 0; i--) {
+      if (pairValid(pairs[i])) next = pairs[i]
+      else if (next) pairs[i] = next.slice()
+      else pairs[i] = [0, 0, 0, 0, 0, 0]
+    }
+
+    samples.forEach((s, i) => {
+      const pair = pairs[i]
+      positions.push(pair[0], pair[1], pair[2], pair[3], pair[4], pair[5])
+      const cx = (pair[0] + pair[3]) / 2
+      const cy = (pair[1] + pair[4]) / 2
+      const cz = (pair[2] + pair[5]) / 2
+      centers.push(cx, cy, cz, cx, cy, cz)
       if (i > 0) {
-        const prev = samples[i - 1]
-        run += distanceMeters(prev.lng, prev.lat, s.lng, s.lat)
+        const prevSample = samples[i - 1]
+        run += distanceMeters(prevSample.lng, prevSample.lat, s.lng, s.lat)
       }
       const u = run / tile
       // 贴图方向修正：横放的贴图（swap）会让黄线顺着道路走；再按需镜像 / 旋转
@@ -297,45 +358,173 @@ export class RoadThreeLayer {
       }
     })
 
-    const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
-    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
-    geometry.setIndex(indices)
-    geometry.computeBoundingSphere()
+    // 非索引化：路面走 drawArrays，彻底绕开 VAO/EBO 绑定错位（见 expandByIndices 注释）
+    const positionsFlat = expandByIndices(positions, 3, indices)
+    const centersFlat = expandByIndices(centers, 3, indices)
+    const uvsFlat = expandByIndices(uvs, 2, indices)
 
-    const materialOptions: Record<string, unknown> = {
-      color: new THREE.Color(surface.color ?? '#3f444c'),
-      transparent: true,
+    // ── 同一 id 再次 setRoad（缩放后重贴 / 拖路宽 / 改材质都走这里）──────────
+    //
+    // 不再「建新网格 → 删旧网格 → dispose 旧材质」：zoom 后的 `camera.moveEnd`
+    // 重采样会每隔几秒把同一规格的材质 dispose 再新建一次。three 释放 program 后再
+    // 请求同一 program key，融合渲染器偶发拿到已释放的程序 —— 路面网格在场景里、
+    // 材质参数也对，但一个像素都不出（用户看到的「缩放后路面带消失、改材质下拉又显示」）。
+    // 规格没变就只原地替换几何属性、网格和材质原样留着；规格变了才换材质。
+    const signature = JSON.stringify({
+      color: surface.color ?? '#3f444c',
       opacity: surface.opacity ?? 0.95,
-      side: THREE.DoubleSide,
-      // 同地形地表：透明 + 双面不拆「背面 + 正面」两遍绘制。
-      // 拆开会按 program.id 各建一个 VAO、每帧多一次 draw call，融合模式下还会放大
-      // 「three 以为的 VAO 与 GL 实际绑定的 VAO 不一致」这类状态错配的面。
-      forceSinglePass: true,
-      depthWrite: true,
-      // 双保险：几何已抬 15 cm，再加一点深度偏移，陡坡 / 远距离也不会和地形互相裁切
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -4
-    }
-    if (surface.image) {
-      const tex = this.textureFor(surface.image)
-      if (tex) {
-        materialOptions.map = tex
-        materialOptions.color = new THREE.Color('#ffffff')
+      image: surface.image || '',
+      repeat: surface.repeat || null,
+      uv: surface.uv || null
+    })
+    const buildMaterial = () => {
+      const materialOptions: Record<string, unknown> = {
+        color: new THREE.Color(surface.color ?? '#3f444c'),
+        transparent: true,
+        opacity: surface.opacity ?? 0.95,
+        side: THREE.DoubleSide,
+        // 同地形地表：透明 + 双面不拆「背面 + 正面」两遍绘制。
+        // 拆开会按 program.id 各建一个 VAO、每帧多一次 draw call，融合模式下还会放大
+        // 「three 以为的 VAO 与 GL 实际绑定的 VAO 不一致」这类状态错配的面。
+        forceSinglePass: true,
+        depthWrite: true,
+        // 双保险：几何已抬 ROAD_SURFACE_LIFT（0.3 m），再加一点深度偏移，陡坡 / 远距离也不会和地形互相裁切
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -4
       }
+      if (surface.image) {
+        const tex = this.textureFor(surface.image)
+        if (tex) {
+          materialOptions.map = tex
+          materialOptions.color = new THREE.Color('#ffffff')
+        }
+      }
+      const material = new THREE.MeshBasicMaterial(materialOptions)
+      // 最小屏幕宽度：12m 宽的路，镜头拉到十几公里外只剩 0.3~0.8 个像素，
+      // 光栅化直接丢片元 —— 屏幕上就是「手柄黄点都在、路面带没了」。改材质并不改变
+      // 宽度，却偶尔能看到：那只是当时镜头深浅刚好过了像素阈值。
+      // 这里把「中心线→顶点」的横向偏移换算到屏幕像素，不足 uMinHalfPx 像素半宽就
+      // 在 NDC 里沿屏幕横向撑开到保底宽度：近处完全不动，任意视角（含斜视）下
+      // 路面始终 ≥ ~4px 可见。旧实现按视空间距离近似，斜视时实际宽度不足一半，
+      // 山脊处还会被地形网格啃成断续虚线。
+      const roadUniforms = {
+        uViewHW: { value: { x: 800, y: 600 } },
+        uMinHalfPx: { value: 2.0 },
+        // 对数深度下 polygonOffset 无效，凹谷处地形网格的弦高会把 +0.35m 的路面埋掉
+        // （斜视断续虚线的第二根源）。在 logdepthbuf 里把路面片元深度往相机方向压
+        // uDepthBias 个视空间米：200m 处仅 ~4m 深度优势（几何上看不见），8km 处足够
+        // 盖过地形弦高，路面不被啃断。
+        uDepthBias: { value: 4.0 }
+      }
+      material.onBeforeCompile = (shader: any) => {
+        shader.uniforms.uViewHW = roadUniforms.uViewHW
+        shader.uniforms.uMinHalfPx = roadUniforms.uMinHalfPx
+        shader.uniforms.uDepthBias = roadUniforms.uDepthBias
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            '#include <common>',
+            '#include <common>\nattribute vec3 aCenter;\nuniform vec2 uViewHW;\nuniform float uMinHalfPx;\nuniform float uDepthBias;'
+          )
+          .replace(
+            '#include <logdepthbuf_vertex>',
+            '#include <logdepthbuf_vertex>\n#ifdef USE_LOGDEPTHBUF\n\tvFragDepth = max( vFragDepth - uDepthBias, 1e-6 );\n#endif'
+          )
+          .replace(
+            '#include <project_vertex>',
+            [
+              'vec4 mvPosition = vec4( transformed, 1.0 );',
+              '#ifdef USE_INSTANCING',
+              '  mvPosition = instanceMatrix * mvPosition;',
+              '#endif',
+              'mvPosition = modelViewMatrix * mvPosition;',
+              'vec4 roadCenterMV = modelViewMatrix * vec4( aCenter, 1.0 );',
+              'vec4 roadClip = projectionMatrix * mvPosition;',
+              'vec4 roadCenterClip = projectionMatrix * roadCenterMV;',
+              'float roadW = max( roadClip.w, 1e-6 );',
+              'float roadCenterW = max( roadCenterClip.w, 1e-6 );',
+              'vec2 roadNdc = roadClip.xy / roadW;',
+              'vec2 roadCenterNdc = roadCenterClip.xy / roadCenterW;',
+              'vec2 roadOffPx = ( roadNdc - roadCenterNdc ) * uViewHW * 0.5;',
+              'float roadOffLenPx = length( roadOffPx );',
+              'if ( roadOffLenPx > 1e-4 && roadOffLenPx < uMinHalfPx ) {',
+              '  roadNdc = roadCenterNdc + roadOffPx / roadOffLenPx * ( uMinHalfPx * 2.0 / uViewHW );',
+              '  roadClip.xy = roadNdc * roadW;',
+              '}',
+              'gl_Position = roadClip;'
+            ].join('\n')
+          )
+      }
+      material.userData.roadUniforms = roadUniforms
+      // 程序缓存键唯一化：onBeforeCompile 默认按 toString 参与 program key，所有道路
+      // 材质会共用一个 program —— 其中任何一个材质 dispose 都会 releaseStatesOfProgram
+      // 把其他网格的 VAO 一起删掉（融合模式下路面间歇性 0 像素的帮凶）。独立 key 隔离。
+      const programKey = 'road-hook-' + ++roadMaterialSeq
+      material.customProgramCacheKey = () => programKey
+      return material
     }
-    const material = new THREE.MeshBasicMaterial(materialOptions)
-    const mesh = new THREE.Mesh(geometry, material)
-    mesh.name = '__road-three-' + id
-    mesh.renderOrder = 2
 
     const existed = this.roads.get(id)
+    if (existed && existed.mesh && existed.mesh.geometry) {
+      const mesh = existed.mesh
+      const geometry = mesh.geometry
+      // 非索引化：setIndex(null) 清掉旧版几何可能残留的索引，顶点流已展开
+      geometry.setIndex(null)
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute(positionsFlat, 3))
+      geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvsFlat, 2))
+      geometry.setAttribute('aCenter', new THREE.Float32BufferAttribute(centersFlat, 3))
+      geometry.computeBoundingSphere()
+      if (!geometry.boundingSphere || !Number.isFinite(geometry.boundingSphere.radius)) {
+        // 新几何无效：保留旧几何继续画（宁可画面略旧，也不把路面清没）
+        return false
+      }
+      if (existed.signature !== signature || !mesh.material) {
+        const material = buildMaterial()
+        const old = mesh.material
+        mesh.material = material
+        if (old && old !== material) old.dispose()
+        existed.signature = signature
+      }
+      // 旧网格是别的函数加进来的（例如切后端残留），确保挂在当前 root 下
+      if (mesh.parent !== this.root) {
+        if (mesh.parent) mesh.parent.remove(mesh)
+        this.root.add(mesh)
+      }
+      mesh.renderOrder = 300
+      mesh.frustumCulled = false
+      mesh.onBeforeRender = this._syncRoadUniforms
+      return true
+    }
+
+    const geometry = new THREE.BufferGeometry()
+    // 非索引化：drawArrays 不需要 element array buffer，免疫 VAO/EBO 绑定错位
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positionsFlat, 3))
+    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvsFlat, 2))
+    geometry.setAttribute('aCenter', new THREE.Float32BufferAttribute(centersFlat, 3))
+    geometry.computeBoundingSphere()
+    if (!geometry.boundingSphere || !Number.isFinite(geometry.boundingSphere.radius)) {
+      // 首次建路就无效：不往场景里塞坏网格（旧网格若存在已在上面原位更新分支保住）
+      geometry.dispose()
+      return false
+    }
+    const material = buildMaterial()
+    const mesh = new THREE.Mesh(geometry, material)
+    mesh.name = '__road-three-' + id
+    // 路面是贴在编辑地表上的叠加层：透明队列按 renderOrder 升序绘制，
+    // 只读区域视图是 100 + zIndex、裙边同号。排在它们之前时，静态视图的
+    // polygonOffset（-1）会在远景深度精度变粗后把 0.3m 抬升的路面吃掉 ——
+    // 表现为「缩放后路面带整条消失、手柄还在」。这里排到最后（描边环 900 之前）。
+    mesh.renderOrder = 300
+    // 一条路只有一个网格，不做视锥剔除：包围球在视距切换 / 宽度变更重建时偶发失真，
+    // 一旦被剔除就是整条路面带消失（手柄是另外的网格，所以点还在）。省这个剔除没收益。
+    mesh.frustumCulled = false
+    mesh.onBeforeRender = this._syncRoadUniforms
+
     if (existed) {
       this.root.remove(existed.mesh)
       disposeObject(this.THREE, existed.mesh)
     }
-    this.roads.set(id, { mesh })
+    this.roads.set(id, { mesh, signature })
     this.root.add(mesh)
     return true
   }
@@ -405,8 +594,11 @@ export class RoadThreeLayer {
         }
       })
       const geometry = new THREE.BufferGeometry()
-      geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
-      geometry.setIndex(indices)
+      // 预览带同路面：非索引化，drawArrays 免疫 VAO/EBO 绑定错位
+      geometry.setAttribute(
+        'position',
+        new THREE.Float32BufferAttribute(expandByIndices(positions, 3, indices), 3)
+      )
       geometry.computeBoundingSphere()
       const mesh = new THREE.Mesh(
         geometry,
@@ -1144,6 +1336,27 @@ function sampleAt (
     height: (prev.height ?? 0) + ((next.height ?? 0) - (prev.height ?? 0)) * t
   }
 }
+
+/**
+ * 把索引化条带几何展开成非索引顶点流（走 drawArrays）。
+ *
+ * drawElements 依赖 VAO 里绑定的 element array buffer；融合渲染器与 Cesium 共用
+ * 同一个 GL 上下文，两帧之间 Cesium 会换绑自己的 VAO，一旦 three 的绑定状态缓存
+ * 与 GL 实际绑定错位，drawElements 就报 "Must have element array buffer bound"，
+ * 路面整条渲 0 像素（手柄还在、面没了）。展开成 drawArrays 后不再需要 EBO，
+ * 这一类状态错配从根上免疫；路面每段只多 6 个顶点，代价可忽略。
+ */
+function expandByIndices (src: number[], itemSize: number, indices: number[]): number[] {
+  const out: number[] = []
+  for (let k = 0; k < indices.length; k++) {
+    const base = indices[k] * itemSize
+    for (let j = 0; j < itemSize; j++) out.push(src[base + j])
+  }
+  return out
+}
+
+/** 材质程序缓存键序号：每个材质一个独立 program，互不牵连 VAO 生命周期 */
+let roadMaterialSeq = 0
 
 function clearGroup (root: any, group: any): void {
   if (!group) return

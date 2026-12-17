@@ -20,7 +20,9 @@ import {
   metersPerDegLng,
   niceContourInterval,
   polygonArea,
+  polygonBounds,
   polygonCenter,
+  pointInPolygon,
   relaxThinRidges,
   resolveWaterLevel,
   sampleGridHeight,
@@ -37,6 +39,8 @@ import type { TerrainTemplateOptions } from './terrain/terrainTemplates'
 import { normalizeTerrainPlan } from './terrain/terrainPlan'
 import type { TerrainPlan, TerrainPlanStep } from './terrain/terrainPlan'
 import type { HeightField } from './terrain/terrainInterchange'
+import { RegionStore, summarizeRegion } from './terrain/regionStore'
+import type { TerrainRegion, TerrainRegionSummary } from './terrain/regionStore'
 import type {
   TerrainBounds,
   TerrainBrushMode,
@@ -59,6 +63,10 @@ export type { HeightField }
 export type { TerrainTemplateType, TerrainTemplateOptions } from './terrain/terrainTemplates'
 /** 地形计划（`runPlan()` 的参数类型），外部可只依赖这几个类型拼命令单 */
 export type { TerrainPlan, TerrainPlanStep, TerrainPlanOp, TerrainPlanPosition } from './terrain/terrainPlan'
+/** 一块地形编辑区（`listRegions()` 的完整记录，含高度场） */
+export type { TerrainRegion } from './terrain/regionStore'
+/** 区域摘要（`listRegions()` 返回值，不含高度场，可直接给 UI） */
+export type { TerrainRegionSummary } from './terrain/regionStore'
 
 /**
  * 按住左键时的持续施加速度（毫秒一次）。
@@ -716,6 +724,31 @@ export interface TerrainEditSnapshot {
   materials?: TerrainMaterialSnapshot | null
 }
 
+/**
+ * 多区域快照（`exportAll()` 的返回类型，`version: 2`）。
+ *
+ * 与单块 `TerrainEditSnapshot`（`version: 1`）并存：老数据仍然按 v1 读，
+ * 新数据能装下 N 块区域。`importData()` 两种都能吃。
+ */
+export interface TerrainEditMultiSnapshot {
+  kind: 'cesium-dev-kit:terrain-edit'
+  /** 固定 2 */
+  version: 2
+  createdAt: string
+  /** 载入后要激活哪一块 */
+  activeId: string | null
+  regions: Array<
+    TerrainEditSnapshot & {
+      id: string
+      name: string
+      zIndex: number
+      visible: boolean
+      locked: boolean
+      groupId?: string
+    }
+  >
+}
+
 /** 区域材质的状态快照（只有 URL 来源能随快照一起存） */
 export interface TerrainMaterialStateSnapshot {
   /** 贴图来源；非 URL 来源为 null，载入时会被跳过 */
@@ -770,6 +803,24 @@ export interface TerrainHeightField {
  */
 export type TerrainSurfaceSampleMode = 'bilinear' | 'max'
 
+/**
+ * 多区域下「这一笔写哪几块」的路由方式（`strokeAt` / `beginStroke` 的 `options.mode`）。
+ *
+ * - `'active'`（默认）：只写活动区域。老代码不传 options 时走的就是这条路，与单区域版本完全一致；
+ * - `'top'`：按落点命中的可见区域里取 `zIndex` 最高的那一块来写（重叠区刷到上层）；
+ * - `'all'`：落点命中的所有可见区域都写（外加活动区域如果落点在它的可刷区内）。
+ *
+ * 无论哪种方式，每一块都有自己独立的撤销基准（`strokeBase`）与锁定标高（`target`），
+ * 不会拿 A 块的坑底标高去整平 B 块。
+ */
+export type TerrainStrokeRouteMode = 'active' | 'top' | 'all'
+
+/** 落笔 / 开笔的路由参数 */
+export interface TerrainStrokeOptions {
+  /** 路由方式，默认 `'active'`（只写活动区域） */
+  mode?: TerrainStrokeRouteMode
+}
+
 /** 地表取高参数 */
 export interface TerrainSampleHeightOptions {
   /** 取高方式，默认 `bilinear`（与网格顶点插值结果一致） */
@@ -782,6 +833,22 @@ export interface TerrainSampleHeightOptions {
    * 给一个接近模型底座半径的值就能压住大半的穿模。
    */
   footprint?: number
+  /**
+   * 落在编辑范围之外时怎么办，默认 `'rendered'`（沿用旧行为）。
+   *
+   * - `'rendered'`：返回 Cesium 当前渲染地形的高度。它读的是当前 LOD，
+   *   同一经纬度缩放后会变，适合「随手取个大概」；
+   * - `'none'`：返回 `null`，把兜底交给调用方。道路 / 贴地模型要用这个：
+   *   自己的控制点高度是稳定的，比每次缩放都跳一下的 LOD 值更可靠。
+   */
+  fallback?: 'rendered' | 'none'
+  /**
+   * 指定从哪块区域取高（多区域用）；不传则按落点路由：
+   * 命中多块可见区域时取 `zIndex` 最高的那块，全不命中再走 `fallback`。
+   *
+   * 单区域用法下不用传：只有 `region-1` 一块时与旧版本完全一致。
+   */
+  regionId?: string
 }
 
 /**
@@ -804,6 +871,8 @@ export interface TerrainSurfaceBinding {
   footprint: number
   /** 最近一次采样到的地表高程（米）；瓦片还没建好时为 null */
   height: number | null
+  /** 绑定到的区域 id（多区域）：放置时按落点路由到的可见区域；没有编辑区域时为 null */
+  regionId?: string | null
 }
 
 /**
@@ -899,6 +968,52 @@ export interface TerrainSurfacePatch {
 }
 
 
+/**
+ * 地表变更事件的类型。
+ *
+ * - `region-create` / `region-update` / `region-remove`：区域被新增 / 重建 / 删除；
+ * - `region-active`：活动区域切换（画面上看到的地表换成了另一块）；
+ * - `stroke`：笔刷收笔（不是每一笔途中）；
+ * - `deform` / `template`：`apply()` / `applyTemplate()` 形变完成；
+ * - `undo`：撤销一步；
+ * - `clear`：范围被清空；
+ * - `import`：`importData()` / `importHeightField()` 载入。
+ */
+export type TerrainSurfaceChangeKind =
+  | 'region-create'
+  | 'region-update'
+  | 'region-active'
+  | 'region-remove'
+  | 'stroke'
+  | 'deform'
+  | 'template'
+  | 'undo'
+  | 'clear'
+  | 'import'
+
+/**
+ * `surfacechange` 事件负载。
+ *
+ * 道路这类「按地表高程烘死几何」的模块靠它判断要不要重新贴地：
+ * 只在 `heightsChanged === true` 时重烘，`bounds` 用来跳过不相交的对象。
+ */
+export interface TerrainSurfaceChangeEvent {
+  /** 变更来源 */
+  kind: TerrainSurfaceChangeKind
+  /** 受影响的区域 id；多区域落地前固定是 `['region-1']` */
+  regionIds: string[]
+  /** 受影响的地理范围；`null` 表示全局（清空 / 整块载入） */
+  bounds: TerrainBounds | null
+  /** 高度场是否真的变了（只改显隐 / 等高线 / 水面时为 false） */
+  heightsChanged: boolean
+  /** 单调递增的版本号，调用方可据此丢弃过期回调 */
+  version: number
+  /** 发出事件的时间戳（毫秒） */
+  at: number
+}
+
+export type TerrainSurfaceChangeHandler = (event: TerrainSurfaceChangeEvent) => void
+
 /** 创建地形编辑模块的参数 */
 export interface TerrainEditModuleOptions {
   /** 复用 kit 的 ThreeJs 实例（必填，且需先调用 initThree） */
@@ -917,6 +1032,14 @@ export interface TerrainEditModuleOptions {
    * 只有特殊场景（例如外部地形服务不可用、拿不到当前渲染高度）才建议显式传正数。
    */
   skirtDepth?: number
+  /**
+   * 非活动区域是否也烘影像贴图，默认 `true`。
+   *
+   * 关掉会退成顶点色岩土色板：同屏出现「有影像的块」和「纯色板」一眼就能看出
+   * 哪块是副的，所以默认打开。仍受「最多 4 块 / 800 万像素」预算限制，
+   * 超出的块自动保持顶点色。
+   */
+  staticViewTexture?: boolean
   /**
    * 编辑块整体下沉的距离（米），默认 `0`。
    *
@@ -987,6 +1110,21 @@ export interface TerrainEditModuleOptions {
    * 与自然山脊不受影响。想要保留原始笔触可以关掉。
    */
   ridgeCleanup?: boolean
+  /**
+   * three 局部坐标原点（`scene.lngLat`）的取法，默认 `'first-region'`。
+   *
+   * - `'first-region'`：取**第一块**编辑区的中心，此后固定不变；
+   * - `'scene'`：沿用 `initThree` 传入的 center，第一次建区时记下并固定；
+   * - `[lng, lat]`：显式指定，适合「整个矿区一个原点」的场景。
+   *
+   * 早先每次 `_rebuild()` 都把原点挪到当前多边形中心：换一块地重建，其他 three
+   * 对象（道路、模型）的局部坐标就一起被带偏，这也是多区域编辑无法落地的原因之一。
+   * 固定之后，10km 内的 float32 精度约 0.5mm，几十公里内都够用。
+   *
+   * 单区域场景下行为不变：第一次建区的原点本来就是这个区域的中心；
+   * 只有「重建到另一个地方」时不再跟着挪（见 `setOrigin()` 主动重锚）。
+   */
+  origin?: TerrainLngLat | [number, number] | 'first-region' | 'scene'
 }
 
 /**
@@ -1130,6 +1268,109 @@ export interface TerrainEditInstance {
    * @returns 统计结果；未设置范围时返回 null
    */
   getStats(): TerrainEditStatsResult | null
+
+  /**
+   * 订阅地表变更事件（目前只有 `'surfacechange'`）。
+   *
+   * 用来把「地形改完了」这件事告诉其他模块：道路路面、贴地模型的高程都是在建
+   * 那一刻采样后烘进几何的，地形重建 / 涂抹 / 撤销之后不重烘就会悬在空中。
+   * 没有监听者时没有任何开销，也不影响渲染结果。
+   *
+   * @param type - 事件类型，当前仅 `'surfacechange'`
+   * @param handler - 回调，收到 `TerrainSurfaceChangeEvent`
+   * @returns 取消订阅的函数
+   * @example
+   * const off = terrainEdit.on('surfacechange', (e) => {
+   *   if (e.heightsChanged) road.refreshSurface({ bounds: e.bounds })
+   * })
+   */
+  on(type: 'surfacechange', handler: TerrainSurfaceChangeHandler): () => void
+
+  /** 取消订阅，参数与 `on()` 一致 */
+  off(type: 'surfacechange', handler: TerrainSurfaceChangeHandler): TerrainEditInstance
+
+  /**
+   * 取当前 three 局部坐标原点（`scene.lngLat` 锁定的经纬度）。
+   *
+   * 首次建区之前返回 `null`。
+   */
+  getOrigin(): TerrainLngLat | null
+
+  /**
+   * 重新锚定局部坐标原点并重建当前编辑块。
+   *
+   * 只给「整个场景换到另一个矿区」这类操作使用：换原点后所有 three 对象已有的
+   * 局部坐标都会失效，因此调用方必须把其他对象一起重建（或只在地形还没画之前调用）。
+   * 日常重建区域**不需要**调它 —— 原点默认固定，正是为了不让其他对象被带偏。
+   */
+  setOrigin(lng: number, lat: number): TerrainEditInstance
+
+  /* ===== 多区域（增量 API，旧接口一字不改） ===== */
+
+  /**
+   * 列出全部区域摘要（不含高度场，可直接给 UI 列表用）。
+   *
+   * 顺序即渲染顺序（`zIndex` 升序）。只用旧 API 建一块区时，这里只有一条 `region-1`。
+   */
+  listRegions(): TerrainRegionSummary[]
+
+  /** 当前活动区域 id；未建区时为 null */
+  getActiveRegion(): string | null
+
+  /**
+   * 切换活动区域（把画面上的地表换成另一块）。
+   *
+   * 区域表里的其他块原样保留：高度场、撤销栈、水面、显示开关都不受影响，
+   * 切回来还是原样。
+   */
+  setActiveRegion(id: string): TerrainEditInstance
+
+  /**
+   * 新增一块矩形编辑区（追加，不是替换）。
+   *
+   * 和 `setArea()` 的区别：`setArea()` 沿用旧语义**替换**当前区域；
+   * 要同时留多个区域时用这个，它会把新区域设为活动区域。
+   */
+  addArea(center: TerrainEditPosition, options?: TerrainEditAreaOptions): Promise<TerrainEditInstance>
+
+  /** 新增一块多边形编辑区（追加，不是替换） */
+  addPolygon(
+    positions: TerrainEditPosition[],
+    options?: { segments?: number; slopeWidth?: number; fillHoles?: boolean }
+  ): Promise<TerrainEditInstance>
+
+  /** 删除一块区域；删掉的是当前区域时自动切到最后一块，全删完回到未建区状态 */
+  removeRegion(id: string): TerrainEditInstance
+
+  /** 把某块区域的高度场恢复到原始地形（区域本身保留） */
+  clearRegion(id: string): TerrainEditInstance
+
+  /** 显示 / 隐藏某块区域（非活动区域的只读视图跟着出现或消失） */
+  setRegionVisible(id: string, visible: boolean): TerrainEditInstance
+
+  /** 调整区域的叠放顺序（越大越靠上）；重叠时低层在高层范围内让位 */
+  setRegionZIndex(id: string, zIndex: number): TerrainEditInstance
+
+  /**
+   * 取「哪些区域包含这个点」，按 `zIndex` 升序（与渲染顺序一致，**最后一个是上层**）。
+   *
+   * 多边形是精判（`pointInPolygon`），包围盒先做粗筛；`grid` 为空的区域不算命中。
+   * 旧单区域用法下，落在编辑区内返回 `[region-1]`，区外返回 `[]`。
+   *
+   * @param options.visibleOnly - true 时跳过隐藏区域（默认 false，只按几何判断）
+   */
+  regionsAt(
+    lng: number,
+    lat: number,
+    options?: { visibleOnly?: boolean }
+  ): TerrainRegionSummary[]
+
+  /**
+   * 导出全部区域（`version: 2`，可直接交给 `importData()`）。
+   *
+   * `exportData()` 仍然只导当前区域、仍是 `version: 1`，老存档与恢复代码不受影响。
+   */
+  exportAll(): TerrainEditMultiSnapshot | null
 
   /**
    * 获取当前多边形（度）。
@@ -1416,13 +1657,31 @@ export interface TerrainEditInstance {
    * 手动落笔：在一次涂抹中连续调用即可画出连续轨迹（等价于按住拖动）。
    *
    * 只在 `beginStroke()` 与 `endStroke()` 之间调用才会被合并成一步撤销。
+   * 多区域下 `options.mode` 决定写哪几块（默认 `'active'` 只写活动区域，与旧版本一致）：
+   * `'top'` 写落点上 `zIndex` 最高的可见区域，`'all'` 写全部命中区域。
    * @param lng - 经度
    * @param lat - 纬度
+   * @param options - 多区域路由参数（`{ mode }`）
    */
-  strokeAt(lng: number, lat: number): TerrainEditInstance
+  strokeAt(lng: number, lat: number, options?: TerrainStrokeOptions): TerrainEditInstance
 
-  /** 开始一次涂抹（记录撤销快照） */
-  beginStroke(): TerrainEditInstance
+  /**
+   * 设置笔刷（鼠标涂抹 + 不带 options 的 `strokeAt()`）写入哪些区域。
+   *
+   * - `'active'`（默认）：只写活动区域，与旧版本一致；
+   * - `'top'`：写落点命中的可见区域中 `zIndex` 最高的那一块（重叠区刷到上层）；
+   * - `'all'`：写落点命中的所有可见区域。
+   * 非活动区域在拖动途中只改高度场，松手（`endStroke`）时统一刷新显示。
+   */
+  setStrokeRoute(mode: TerrainStrokeRouteMode): TerrainEditInstance
+
+  /**
+   * 开始一次涂抹（记录撤销快照）。
+   *
+   * `options.mode` 可指定这一笔的路由方式（缺省用 `setStrokeRoute()` 的设置，初始 `'active'`），
+   * `strokeAt` 不传 options 时沿用。
+   */
+  beginStroke(options?: TerrainStrokeOptions): TerrainEditInstance
 
   /** 结束一次涂抹（落定等高线与统计） */
   endStroke(): TerrainEditInstance
@@ -1591,6 +1850,14 @@ export function createTerrainEditModule() {
    * 低视角就是一条黑边 —— 这正是之前 `pad=30 / inset=5` 那版「大洞口」的问题。
    */
   const EDIT_MASK_CLIP_INSET = 1
+  /**
+   * 只读视图贴图的像素预算（长宽相乘之和），超了就降档烘（512 兜底），不跳过。
+   *
+   * 早先只有 8M（= 两张 2048²）：第 3 个区域加入后，新变只读的区域直接烘不上贴图
+   * 退回顶点色（灰块）；再切一次区域、旧视图一重建，连前两块的贴图预算也被挤掉。
+   * 单张 2048² 带 mipmap 约 22MB，16 张 ≈ 350MB，桌面端可接受。
+   */
+  const STATIC_VIEW_PIXEL_BUDGET = 64 * 1024 * 1024
   /** 非区域模式下，对齐量向内扩散的圈数 */
   const STITCH_SPREAD_PASSES = 10
   /** 每向内扩散一圈的衰减 */
@@ -1600,6 +1867,31 @@ export function createTerrainEditModule() {
     typeof performance !== 'undefined' && performance.now
       ? performance.now()
       : Date.now()
+
+  /**
+   * 渲染上下文（多区域落地后由 N 个区域共享的那部分状态）。
+   *
+   * M0 阶段实例里还只有一块地形，这里先把「必须唯一」的东西收拢起来：
+   * 局部坐标原点、地形裁剪集合的所有权、逐帧 / 瓦片监听、事件总线。
+   * 后续加区域时，区域只持有自己的格网与网格资源，不再各存一套。
+   * @private
+   */
+  const createRenderContext = () => ({
+    /** 锁定的局部坐标原点；null 表示还没定 */
+    origin: null as { lng: number; lat: number } | null,
+    /** 当前地形裁剪集合 `{ globe, collection }` */
+    clip: null as any,
+    /** three 逐帧回调的卸载函数（全局只挂一个） */
+    frameUninstall: null as (() => void) | null,
+    /** 地形瓦片进度监听的卸载函数（全局只挂一个） */
+    tileProgressRemove: (null as (() => void) | null),
+    /** 地表版本号：每次高度场变更 +1，事件负载里带出去 */
+    surfaceVersion: 0,
+    /** `surfacechange` 的监听者 */
+    listeners: new Map<string, Set<TerrainSurfaceChangeHandler>>()
+  })
+
+  const DEFAULT_REGION_ID = 'region-1'
 
   const TerrainEdit = function (
     this: TerrainEditInstance & Record<string, any>,
@@ -1620,9 +1912,36 @@ export function createTerrainEditModule() {
     this._viewer = viewer
     this._threeJs = threeJs || (options && options.threeJs) || null
     this._options = options || {}
+    // 共享上下文：局部原点、裁剪所有权、逐帧监听、事件总线（见 createRenderContext）
+    this._ctx = createRenderContext()
+    // setArea() 内部会走一遍 setPolygon()，那一次的「范围被替换」事件由 setArea 统一发，
+    // 避免一次操作发两条事件（外部重烘会被触发两次）
+    this._suppressSurfaceEvent = false
     this._polygon = []
     this._polygonHeight = []
     this._grid = null
+    // 多区域数据层（M1）：区域表 + 活动区域指针。
+    // 旧 API（setArea / setPolygon / apply / undo ...）只写**活动区域**，
+    // 所以老用户只建一块区时，表里始终只有一条 `region-1`，行为与单区域版本一致。
+    this._regions = new RegionStore()
+    this._regionId = null
+    // 非活动区域的只读视图（M2）：id → { mesh, version, clipRings, grid, material }
+    this._views = new Map()
+    this._staticViewRoot = null
+    this._staticMat = null
+    // 只读视图边界侧壁的共享材质（见 `_staticSkirtMaterial`）
+    this._skirtMat = null
+    // 只读视图的影像烘焙队列（全局串行，见 `_pumpStaticBakes`）：
+    // 串行是怕多块并发把影像服务一起打到限流，最后全部超时退化成顶点色。
+    this._bakeQueue = []
+    this._bakeRunning = false
+    // 已贴图视图占掉的像素总数（长 × 宽求和），用来卡 `STATIC_VIEW_PIXEL_BUDGET`
+    this._texturedPixels = 0
+    // 只读视图的影像烘焙结果缓存（id → { key, result }）：非活动区域被笔刷改过之后
+    // 只重烘几何、不重取瓦片，否则每收一笔都要再拉几十张影像瓦片。
+    this._viewBakes = new Map()
+    // 非活动区域是否烘影像贴图（默认开，见 `staticViewTexture` 选项的说明）
+    this._staticViewTexture = this._options.staticViewTexture !== false
     this._history = []
     this._root = null
     this._waterLevel = null
@@ -1657,8 +1976,15 @@ export function createTerrainEditModule() {
     // 按下时的屏幕位置：用来判断「这一笔到底有没有拖过」（见 MOVE_DRAG_PX）
     this._downPos = null
     this._strokeDist = 0
-    // 本笔起始高度快照，仅用于「一笔 = 一步撤销」
+    // 本笔起始高度快照，仅用于「一笔 = 一步撤销」（= 活动区域那一条的 base）
     this._strokeBase = null
+    // 多区域一笔（M3）：regionId → { grid, base, target, dirty, rect, autoTarget }
+    // 每一块各记一份，跨区刷（mode:'all' / 'top'）时不会拿 A 的标高去压 B
+    this._strokeStates = new Map()
+    // 这一笔（不传 options 时）的路由方式，默认只写活动区域
+    this._strokeMode = 'active'
+    // 持久的路由设置（`setStrokeRoute()`）：鼠标笔刷与不带 options 的 `strokeAt()` 都按它走
+    this._strokeRoute = 'active'
     // 本次笔画锁定的目标标高：拖动的所有落笔共用它，才会刷出平底平台
     this._strokeTarget = null
     // 定时器按拍施加时置位，用来把「按住不动」和「拖动」区分开
@@ -1684,10 +2010,16 @@ export function createTerrainEditModule() {
     this._textureBounds = null
     this._textureRefitTimer = null
     this._textureRefitKey = null
-    // 影像还在取瓦片：这期间网格只有顶点色，显示出来就是一块异色矩形。
+    // 影像还在取瓦片：只作为状态标记（决定 `_rebuild` 时能不能用顶点色 / 旧贴图），
+    // **不再用它去隐藏网格**——裁剪洞是按掩膜挖的，网格一旦被藏起来，
+    // 洞底下没有 Cesium 地形也没有 three 块面，屏幕上就是一块透出天空的纯黑斑。
     this._texturePending = false
-    // 高清贴图后台升级中（低清占位已可用时启动），同一时刻只允许一路。
+    // 正在生效的那一路贴图请求的 token：只有它能清掉 `_texturePending`
+    this._pendingToken = 0
+    // 高清贴图后台升级中（低清占位已可用时启动），同一时刻只允许一路；
+    // 期间再来的升级请求记在 `_upgradeReq` 里，等当前这路收尾后立刻接着跑（后到的覆盖先到的）
     this._upgrading = false
+    this._upgradeReq = null
     // 地表影像的 three 纹理缓存（见 `_ensureMapTexture`）：
     // 同一张画布只上传一次，重建地形时复用，避免显存被反复分配耗尽后地表变黑。
     this._mapTexture = null
@@ -1768,8 +2100,7 @@ export function createTerrainEditModule() {
     // 陡壁 UV 弧长展开强度：默认 0，UV 与经纬度严格一一对应（见 textureDrape 选项）
     this._drapeStrength = Math.max(0, Math.min(1, Number(this._options.textureDrape) || 0))
     this._hideWhenUnderground = this._options.hideWhenUnderground !== false
-    this._followUninstall = null
-    this._tileProgressRemove = null
+    // 逐帧回调与瓦片监听的卸载函数统一放在 _ctx 里（见 createRenderContext）
     this._seamLastAt = 0
     this._seamDeadline = 0
     this._seamDirty = true
@@ -1787,7 +2118,7 @@ export function createTerrainEditModule() {
     // 挖掉编辑区底下的 Cesium 原地形（globe.clippingPolygons）
     this._cutTerrain = this._options.cutTerrain !== false
     this._cutInset = this._options.cutInset == null ? null : Math.max(0, Number(this._options.cutInset) || 0)
-    this._clip = null
+    // 裁剪集合本身归 _ctx 管（多区域后由它聚合所有区域的洞），下面两个只是告警标记
     this._clipWarned = false
     this._depthHinted = false
     // 贴地绑定：Object3D -> { lng, lat, offset, mode, footprint, height }
@@ -1853,6 +2184,666 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 取 / 锁定 three 局部坐标原点。
+     *
+     * 默认 `'first-region'`：第一块编辑区的中心，锁定后不再变化（与旧行为"第一次建区"
+     * 完全一致，区别只是之后重建不再挪）。想固定成整个矿区的中心就显式传
+     * `options.origin = [lng, lat]`，或调用 `setOrigin()`。
+     * @private
+     */
+    _ensureOrigin(
+      this: TerrainEditInstance & Record<string, any>,
+      center?: { lng: number; lat: number } | null
+    ) {
+      const ctx: any = this._ctx
+      if (ctx.origin) return ctx.origin
+      const opt: any = this._options ? this._options.origin : undefined
+      let origin: { lng: number; lat: number } | null = null
+      if (Array.isArray(opt) && opt.length >= 2) {
+        const lng = Number(opt[0])
+        const lat = Number(opt[1])
+        if (Number.isFinite(lng) && Number.isFinite(lat)) origin = { lng, lat }
+      } else if (opt && typeof opt === 'object' && !Array.isArray(opt)) {
+        const lng = Number((opt as any).lng)
+        const lat = Number((opt as any).lat)
+        if (Number.isFinite(lng) && Number.isFinite(lat)) origin = { lng, lat }
+      } else if (opt === 'scene') {
+        // 明确要求沿用 initThree 的 center：取当前值锁死，之后不再被重建带偏
+        const scene: any = this._getScene()
+        const pair: any = (scene && scene.lngLat) || []
+        const lng = Number(pair[0])
+        const lat = Number(pair[1])
+        if (Number.isFinite(lng) && Number.isFinite(lat)) origin = { lng, lat }
+      }
+      if (!origin) {
+        const fallback =
+          center || (this._polygon && this._polygon.length ? polygonCenter(this._polygon) : null)
+        if (!fallback) return null
+        origin = { lng: fallback.lng, lat: fallback.lat }
+      }
+      ctx.origin = origin
+      return origin
+    },
+
+    /** 取当前局部坐标原点（首次建区前为 null） */
+    getOrigin(this: TerrainEditInstance & Record<string, any>) {
+      const origin = this._ctx.origin
+      return origin ? { lng: origin.lng, lat: origin.lat } : null
+    },
+
+    /**
+     * 重新锚定局部坐标原点并重建当前编辑块。
+     *
+     * 换原点会让其他 three 对象已有的局部坐标失效，调用方必须一起重建；
+     * 日常重建区域不需要调它。
+     */
+    setOrigin(this: TerrainEditInstance & Record<string, any>, lng: number, lat: number) {
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', `setOrigin() 经纬度非法：${lng}, ${lat}`)
+      }
+      this._ctx.origin = { lng, lat }
+      if (this._grid) this._rebuild()
+      return this
+    },
+
+    /* ===== 多区域（M1：数据层） ===== */
+
+    /**
+     * 取区域摘要列表（不含高度场，可直接丢给 UI）。
+     *
+     * 顺序即渲染顺序（`zIndex` 升序）。旧的单区域用法下，这里永远只有一条
+     * `active: true` 的 `region-1`。
+     */
+    listRegions(this: TerrainEditInstance & Record<string, any>): TerrainRegionSummary[] {
+      return this._regions.listSummaries()
+    },
+
+    /** 当前活动区域 id；未建区时为 null */
+    getActiveRegion(this: TerrainEditInstance & Record<string, any>): string | null {
+      return this._regionId
+    },
+
+    /**
+     * 切换活动区域：把画面上那块地表换成另一块。
+     *
+     * 切换只影响「正在编辑 / 展示」的是哪一块，区域表里的其他块原样保留
+     * （含高度场、撤销栈、水面、显示开关）。
+     */
+    setActiveRegion(
+      this: TerrainEditInstance & Record<string, any>,
+      id: string
+    ): TerrainEditInstance {
+      const record = this._regions.get(id)
+      if (!record) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', `setActiveRegion() 找不到区域：${id}`)
+      }
+      if (this._regionId === id) return this
+      this._captureRegion(false)
+      this._applyRegionRecord(record)
+      this._emitSurfaceChange('region-active')
+      return this
+    },
+
+    /**
+     * 新增一块矩形编辑区（多区域入口）。
+     *
+     * 与 `setArea()` 的区别：`setArea()` 是**替换**当前区域（旧语义，保持不变），
+     * 这里是**追加**一块新区域并把活动指针挪过去。
+     */
+    async addArea(
+      this: TerrainEditInstance & Record<string, any>,
+      center: TerrainEditPosition,
+      options?: TerrainEditAreaOptions
+    ): Promise<TerrainEditInstance> {
+      return this._addRegion('area', () => this.setArea(center, options))
+    },
+
+    /**
+     * 新增一块多边形编辑区（多区域入口）。
+     *
+     * 与 `setPolygon()` 的区别同上：`setPolygon()` 替换当前区域，这里追加新区域。
+     */
+    async addPolygon(
+      this: TerrainEditInstance & Record<string, any>,
+      positions: TerrainEditPosition[],
+      options?: { segments?: number; slopeWidth?: number; fillHoles?: boolean }
+    ): Promise<TerrainEditInstance> {
+      return this._addRegion('polygon', () => this.setPolygon(positions, options))
+    },
+
+    /** 新增区域的公共流程：先存旧块 → 建新记录 → 在空态上建区 → 失败回滚 @private */
+    async _addRegion(
+      this: TerrainEditInstance & Record<string, any>,
+      mode: 'area' | 'polygon',
+      build: () => Promise<any>
+    ): Promise<TerrainEditInstance> {
+      if (this._disposed) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', 'TerrainEdit 已销毁')
+      }
+      const prevId: string | null = this._regionId
+      this._captureRegion(false)
+      const record = this._regions.create({ mode })
+      this._regions.setActive(record.id)
+      this._regionId = record.id
+      this._resetWorkingState()
+      try {
+        await build()
+      } catch (err) {
+        // 建区失败（地形采样不到等）：把这条记录丢掉，恢复到上一块，别留下空壳
+        this._regions.remove(record.id)
+        this._regionId = prevId
+        const prev = this._regions.get(prevId)
+        if (prev) this._applyRegionRecord(prev)
+        throw err
+      }
+      this._captureRegion(true)
+      return this
+    },
+
+    /** 删除一块区域；删的是当前区域时自动切到最后一块，全删完则回到空态 */
+    removeRegion(this: TerrainEditInstance & Record<string, any>, id: string): TerrainEditInstance {
+      if (this._disposed) return this
+      const record = this._regions.get(id)
+      if (!record) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', `removeRegion() 找不到区域：${id}`)
+      }
+      const wasActive = this._regionId === id
+      this._regions.remove(id)
+      if (wasActive) {
+        const next = this._regions.active()
+        if (next) {
+          this._applyRegionRecord(next)
+        } else {
+          this._regionId = null
+          this.clear()
+          return this
+        }
+      }
+      this._emitSurfaceChange('region-remove', { bounds: record.grid && record.grid.bounds ? { ...record.grid.bounds } : null })
+      // 删掉的那块如果是只读视图，这里顺手释放；剩下的区域重新对一次裁剪环
+      this._disposeStaticView(id)
+      if (this._viewBakes) this._viewBakes.delete(id)
+      this._syncStaticViews()
+      return this
+    },
+
+    /**
+     * 把某块区域的高度场恢复到原始地形（保留区域本身）。
+     *
+     * 与 `clear()` 的区别：`clear()` 清空所有区域、退出编辑态；
+     * 这里只把这一块"推平"成建区时的原始地形。
+     */
+    clearRegion(this: TerrainEditInstance & Record<string, any>, id: string): TerrainEditInstance {
+      const record = this._regions.get(id)
+      if (!record || !record.grid) return this
+      const grid = record.grid
+      if (grid.base && grid.current) grid.current.set(grid.base)
+      else if (grid.current) grid.current.fill(0)
+      record.history = []
+      record.version += 1
+      record.updatedAt = Date.now()
+      if (this._regionId === id) {
+        this._history = record.history
+        this._updateSurface()
+        this._refreshEditRegion(this._surface && this._surface.geometry)
+        this._emitSurfaceChange('clear', {
+          bounds: grid.bounds ? { ...grid.bounds } : null
+        })
+      }
+      return this
+    },
+
+    /** 显示 / 隐藏某块区域（只读视图跟着出现或消失） */
+    setRegionVisible(
+      this: TerrainEditInstance & Record<string, any>,
+      id: string,
+      visible: boolean
+    ): TerrainEditInstance {
+      if (!this._regions.has(id)) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', `setRegionVisible() 找不到区域：${id}`)
+      }
+      this._regions.setVisible(id, visible !== false)
+      // 活动区域走自己的 mesh；其他区域由只读视图同步
+      if (id === this._regionId && this._surface) this._surface.visible = visible !== false
+      this._syncStaticViews()
+      return this
+    },
+
+    /** 调整叠放顺序（越大越靠上）：重叠时下层要在上层范围内让位 */
+    setRegionZIndex(
+      this: TerrainEditInstance & Record<string, any>,
+      id: string,
+      zIndex: number
+    ): TerrainEditInstance {
+      if (!Number.isFinite(zIndex)) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', `setRegionZIndex() 序号非法：${zIndex}`)
+      }
+      if (!this._regions.setZIndex(id, zIndex)) {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', `setRegionZIndex() 找不到区域：${id}`)
+      }
+      // zIndex 变了会让「谁给谁让位」整体翻转，所有只读视图都要重算
+      for (const key of Array.from(this._views.keys())) this._disposeStaticView(key)
+      this._syncStaticViews()
+      return this
+    },
+
+    /**
+     * 取包含该点的区域摘要列表（`zIndex` 升序，最后一个即上层）。
+     * @private
+     */
+    regionsAt(
+      this: TerrainEditInstance & Record<string, any>,
+      lng: number,
+      lat: number,
+      options?: { visibleOnly?: boolean }
+    ): TerrainRegionSummary[] {
+      const visibleOnly = !!(options && options.visibleOnly)
+      const records: TerrainRegion[] = this._recordsAt(lng, lat, visibleOnly)
+      const activeId: string | null = this._regionId
+      return records.map((r: TerrainRegion) => summarizeRegion(r, activeId))
+    },
+
+    /**
+     * `regionsAt` 的内核：返回完整的区域记录（带高度场），按 `zIndex` 升序。
+     *
+     * 先做多边形包围盒粗筛、再 `pointInPolygon` 精判。没有格网的记录跳过 ——
+     * 它既不能刷也不能采样，算「命中」只会让上层调用拿到一块空壳。
+     * @private
+     */
+    _recordsAt(
+      this: TerrainEditInstance & Record<string, any>,
+      lng: number,
+      lat: number,
+      visibleOnly = false
+    ): TerrainRegion[] {
+      const out: TerrainRegion[] = []
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) return out
+      const list: TerrainRegion[] = this._regions.list()
+      for (const record of list) {
+        if (!record || !record.grid) continue
+        if (visibleOnly && record.visible === false) continue
+        const poly = record.polygon
+        if (!Array.isArray(poly) || poly.length < 3) continue
+        const b = polygonBounds(poly)
+        if (lng < b.minLng || lng > b.maxLng || lat < b.minLat || lat > b.maxLat) continue
+        if (!pointInPolygon(lng, lat, poly)) continue
+        out.push(record)
+      }
+      return out
+    },
+
+    /** 把当前工作状态写回区域表；`heightsChanged` 为假时不动版本号 @private */
+    _captureRegion(
+      this: TerrainEditInstance & Record<string, any>,
+      heightsChanged = true
+    ): TerrainRegion | null {
+      const grid: TerrainGrid | null = this._grid
+      if (!grid) return null
+      const id: string = this._regionId || DEFAULT_REGION_ID
+      const prev = this._regions.get(id)
+      const record = this._regions.upsert({
+        id,
+        name: prev ? prev.name : undefined,
+        mode: this._areaMode ? 'area' : 'polygon',
+        polygon: (this._polygon || []).map((p: any) => ({ lng: p.lng, lat: p.lat })),
+        areaInfo: this._areaInfo,
+        grid,
+        fillHoles: this._fillHoles,
+        waterLevel: this._waterLevel,
+        stepHeight: this._stepHeight,
+        visible: prev ? prev.visible : true,
+        locked: prev ? prev.locked : false,
+        zIndex: prev ? prev.zIndex : undefined,
+        groupId: prev ? prev.groupId : undefined,
+        view: {
+          texture: this._useTexture,
+          cutSurface: this._cutSurface,
+          contour: this._showGrid,
+          contourInterval: this._stepHeight
+        },
+        history: this._history,
+        version: prev ? prev.version + (heightsChanged ? 1 : 0) : heightsChanged ? 1 : 0,
+        updatedAt: Date.now()
+      })
+      this._regionId = id
+      if (this._regions.activeId !== id) this._regions.setActive(id)
+      return record
+    },
+
+    /** 把一条区域记录装进工作态并重绘（切区 / 删区后回退用） @private */
+    _applyRegionRecord(
+      this: TerrainEditInstance & Record<string, any>,
+      record: TerrainRegion | null
+    ) {
+      if (!record) return this
+      if (this._stroking) this._finishStroke()
+      this._regionId = record.id
+      this._regions.setActive(record.id)
+      const poly = Array.isArray(record.polygon) ? record.polygon : []
+      this._polygon = poly.map((p) => ({ lng: p.lng, lat: p.lat }))
+      this._polygonHeight = poly.map(() => 0)
+      this._grid = record.grid
+      this._fillHoles = record.fillHoles !== false
+      this._areaMode = record.mode === 'area'
+      this._areaInfo = record.areaInfo
+        ? { ...record.areaInfo, center: { ...record.areaInfo.center } }
+        : null
+      this._history = Array.isArray(record.history) ? record.history : []
+      this._waterLevel = record.waterLevel
+      this._stepHeight = Number(record.stepHeight) || 0
+      this._showGrid = record.view.contour === true
+      this._contourInterval = Number(record.view.contourInterval) || this._stepHeight
+      this._useTexture = record.view.texture !== false
+      this._cutSurface = record.view.cutSurface === true
+      // 贴图按新范围重取：上一条记录烘的图对不上这块的经纬度范围
+      this._texture = null
+      this._textureBounds = null
+      this._textureRefitKey = null
+      if (this._textureRefitTimer) {
+        if (typeof window !== 'undefined') window.clearTimeout(this._textureRefitTimer)
+        this._textureRefitTimer = null
+      }
+      this._disposeSurfaceTextures()
+      this._textureToken++
+      // 切区作废了上一块区域所有在途的贴图 / 升级请求：把“还没就绪”标记一起清掉，
+      // 否则旧请求不会再来复位它，新区域会一直背着「贴图未就绪」的状态
+      this._texturePending = false
+      this._pendingToken = 0
+      this._upgradeReq = null
+      this._texRetryCount = 0
+      this._strokeBase = null
+      this._strokeTarget = null
+      this._strokeStates = new Map()
+      this._targetAuto = false
+      if (!this._grid) return this
+      this._rebuild()
+      this._renderBoundary()
+      if (this._areaMode) this._refreshEditRegion(this._surface && this._surface.geometry)
+      else this._clearTerrainClip()
+      if (this._useTexture) this._requestTexture()
+      // 切过来的这块现在是活动区域，原来那块要降级成只读视图留在画面上
+      this._syncStaticViews()
+      return this
+    },
+
+    /** 清空工作态（新建区域前用，别让它继承上一块的格网 / 历史） @private */
+    _resetWorkingState(this: TerrainEditInstance & Record<string, any>) {
+      this._polygon = []
+      this._polygonHeight = []
+      this._grid = null
+      this._history = []
+      this._waterLevel = null
+      this._stepHeight = 0
+      this._areaInfo = null
+      this._areaMode = false
+      this._texture = null
+      this._textureBounds = null
+      this._textureRefitKey = null
+      if (this._textureRefitTimer) {
+        if (typeof window !== 'undefined') window.clearTimeout(this._textureRefitTimer)
+        this._textureRefitTimer = null
+      }
+      this._disposeSurfaceTextures()
+      this._textureToken++
+      this._texturePending = false
+      this._pendingToken = 0
+      this._upgradeReq = null
+      this._texRetryCount = 0
+      this._strokeBase = null
+      this._strokeTarget = null
+      this._strokeStates = new Map()
+      this._targetAuto = false
+      return this
+    },
+
+    /** 单条区域记录 → 可序列化快照（`exportAll()` 用） @private */
+    _regionSnapshot(this: TerrainEditInstance & Record<string, any>, record: TerrainRegion) {
+      const grid = record.grid
+      const info = record.areaInfo
+      return {
+        id: record.id,
+        name: record.name,
+        version: record.version,
+        mode: record.mode,
+        zIndex: record.zIndex,
+        visible: record.visible,
+        locked: record.locked,
+        groupId: record.groupId,
+        area: info
+          ? {
+              center: { lng: info.center.lng, lat: info.center.lat },
+              size: info.size,
+              segments: info.segments,
+              feather: info.feather
+            }
+          : null,
+        polygon: (record.polygon || []).map((p) => [p.lng, p.lat]),
+        grid: grid ? packHeights(grid, { fillHoles: record.fillHoles !== false }) : null,
+        view: {
+          waterLevel: record.waterLevel,
+          contour: record.view.contour === true,
+          contourInterval: Number(record.view.contourInterval) || 0,
+          texture: record.view.texture !== false,
+          cutSurface: record.view.cutSurface === true
+        }
+      }
+    },
+
+    /**
+     * 导出**全部**区域（`version: 2`）。
+     *
+     * 与 `exportData()` 的关系：那个只导当前区域、仍然是 `version: 1` 单块快照，
+     * 老用户的存档 / 恢复代码不用改；要连其他区域一起存，用这个。
+     * 返回值可以直接交给 `importData()`。
+     */
+    exportAll(this: TerrainEditInstance & Record<string, any>): TerrainEditMultiSnapshot | null {
+      this._captureRegion(false)
+      const list = this._regions.list()
+      if (!list.length) return null
+      return {
+        kind: TERRAIN_SNAPSHOT_KIND,
+        version: 2,
+        createdAt: new Date().toISOString(),
+        activeId: this._regionId,
+        regions: list.map((r: TerrainRegion) => this._regionSnapshot(r))
+      } as TerrainEditMultiSnapshot
+    },
+
+    /** 载入多区域快照（`exportAll()` 的产物） @private */
+    _importAll(this: TerrainEditInstance & Record<string, any>, data: any) {
+      const invalid = (message: string) => new CesiumDevKitError('INVALID_ARGUMENT', message)
+      const entries = Array.isArray(data.regions) ? data.regions : []
+      if (!entries.length) throw invalid('多区域数据里没有任何区域')
+      this._regions.clear()
+      this._regionId = null
+      this._resetWorkingState()
+      let first: TerrainRegion | null = null
+      let active: TerrainRegion | null = null
+      for (const entry of entries) {
+        if (!entry || !entry.grid) throw invalid('区域数据缺少高度场')
+        const list: TerrainLngLatHeight[] = this._normalizePositions(entry.polygon || [])
+        if (list.length < 3) throw invalid('区域数据里的 polygon 少于 3 个顶点')
+        let grid: TerrainGrid
+        try {
+          grid = unpackHeights(list, entry.grid)
+        } catch (err: any) {
+          throw invalid('区域数据无法还原：' + (err && err.message ? err.message : String(err)))
+        }
+        const area = entry.area && entry.area.center ? entry.area : null
+        const view = entry.view || {}
+        const record = this._regions.upsert({
+          id: entry.id || undefined,
+          name: entry.name,
+          mode: entry.mode === 'polygon' ? 'polygon' : 'area',
+          polygon: list.map((p) => ({ lng: p.lng, lat: p.lat })),
+          areaInfo: area
+            ? {
+                center: { lng: Number(area.center.lng), lat: Number(area.center.lat) },
+                size: Number(area.size) || 0,
+                segments: Number(area.segments) || grid.segments,
+                feather: Number(area.feather) || grid.slopeWidth
+              }
+            : null,
+          grid,
+          fillHoles: entry.grid.fillHoles !== false,
+          waterLevel: typeof view.waterLevel === 'number' ? view.waterLevel : null,
+          stepHeight: Number(view.contourInterval) || 0,
+          visible: entry.visible !== false,
+          locked: entry.locked === true,
+          zIndex: Number(entry.zIndex) || undefined,
+          groupId: entry.groupId,
+          view: {
+            texture: view.texture !== false,
+            cutSurface: view.cutSurface === true,
+            contour: view.contour === true,
+            contourInterval: Number(view.contourInterval) || 0
+          },
+          history: [],
+          version: Number(entry.version) || 0
+        })
+        if (!first) first = record
+        if (entry.id && entry.id === data.activeId) active = record
+      }
+      const target = active || first
+      if (!target) throw invalid('多区域数据还原失败')
+      this._applyRegionRecord(target)
+      this._emitSurfaceChange('import', { bounds: null })
+      return this
+    },
+
+    /**
+     * 订阅事件（目前只有 `'surfacechange'`）
+     * @param type - 事件类型
+     * @param handler - 回调
+     * @returns 取消订阅的函数
+     */
+    on(
+      this: TerrainEditInstance & Record<string, any>,
+      type: string,
+      handler: TerrainSurfaceChangeHandler
+    ) {
+      if (typeof handler !== 'function') {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', 'on() 需要传入回调函数')
+      }
+      const listeners = this._ctx.listeners
+      let set = listeners.get(type)
+      if (!set) {
+        set = new Set()
+        listeners.set(type, set)
+      }
+      set.add(handler)
+      return () => {
+        // 直接删，绕开 `this.off()` 的窄类型（这里 type 是 string，对外是字面量）
+        const current: Set<TerrainSurfaceChangeHandler> | undefined = listeners.get(type)
+        if (!current) return
+        current.delete(handler)
+        if (!current.size) listeners.delete(type)
+      }
+    },
+
+    /** 取消订阅 */
+    off(
+      this: TerrainEditInstance & Record<string, any>,
+      type: string,
+      handler: TerrainSurfaceChangeHandler
+    ) {
+      const set = this._ctx.listeners.get(type)
+      if (set) {
+        set.delete(handler)
+        if (!set.size) this._ctx.listeners.delete(type)
+      }
+      return this
+    },
+
+    /**
+     * 发出地表变更事件。
+     *
+     * 只在"高度场真的变了"之后调用（收笔、形变、撤销、载入、建区 / 删区）。
+     * 没有监听者时只累加版本号，不构造负载、不派发 —— 老代码零开销。
+     * @private
+     */
+    _emitSurfaceChange(
+      this: TerrainEditInstance & Record<string, any>,
+      kind: TerrainSurfaceChangeKind,
+      options?: {
+        bounds?: TerrainBounds | null
+        heightsChanged?: boolean
+        /** 这次变更涉及哪些区域；缺省为活动区域（多区域一笔跨区时由 `endStroke` 传入） */
+        regionIds?: string[]
+      }
+    ) {
+      const ctx: any = this._ctx
+      if (this._suppressSurfaceEvent) return
+      // 先把这一拍的工作态写回区域表：导出、切区、事件负载读的都是表里的数据。
+      // 所有高度变更最终都会走到这里，所以不需要在每个方法里各插一遍。
+      if (kind !== 'clear' && kind !== 'region-remove') {
+        this._captureRegion((options && options.heightsChanged) !== false)
+      }
+      // 其他区域的高度场也变了：只读视图要跟着重烘（版本号没变时这步是空转）
+      if (kind !== 'region-active' && kind !== 'region-remove' && kind !== 'clear') {
+        this._syncStaticViews()
+      }
+      ctx.surfaceVersion += 1
+      const set = ctx.listeners.get('surfacechange') as
+        | Set<TerrainSurfaceChangeHandler>
+        | undefined
+      if (!set || !set.size) return
+      const grid: TerrainGrid | null = this._grid
+      const opts = options || {}
+      const regionIds: string[] =
+        opts.regionIds && opts.regionIds.length
+          ? opts.regionIds.slice()
+          : grid
+            ? [this._regionId || DEFAULT_REGION_ID]
+            : []
+      let bounds: TerrainBounds | null
+      if (Object.prototype.hasOwnProperty.call(opts, 'bounds')) {
+        bounds = opts.bounds === undefined ? null : (opts.bounds as TerrainBounds | null)
+      } else if (regionIds.length > 1) {
+        // 跨区一笔：负载里的 bounds 取所有受影响区域的并集
+        bounds = null
+        for (const id of regionIds) {
+          const record: TerrainRegion | null = this._regions.get(id)
+          const b = record && record.grid && record.grid.bounds ? record.grid.bounds : null
+          if (!b) continue
+          bounds = bounds
+            ? {
+                minLng: Math.min((bounds as TerrainBounds).minLng, b.minLng),
+                minLat: Math.min((bounds as TerrainBounds).minLat, b.minLat),
+                maxLng: Math.max((bounds as TerrainBounds).maxLng, b.maxLng),
+                maxLat: Math.max((bounds as TerrainBounds).maxLat, b.maxLat)
+              }
+            : { minLng: b.minLng, minLat: b.minLat, maxLng: b.maxLng, maxLat: b.maxLat }
+        }
+      } else {
+        // 单区：bounds 用「实际被改的那块」的格网盒。路由刷（只刷最上层 / 所有命中区）
+        // 改的可能是非活动区域——早先这里固定取活动区域的 `this._grid.bounds`，
+        // 事件里报的盒就是错的那块，道路按 bounds 重贴时永远漏掉真正变化的路
+        // （用户反馈「绘制道路还是会飘」一直不收敛的根因之一）。
+        const rec: TerrainRegion | null = regionIds.length
+          ? this._regions.get(regionIds[0])
+          : null
+        const rg = (rec && rec.grid) || grid
+        bounds = rg ? { ...rg.bounds } : null
+      }
+      const event: TerrainSurfaceChangeEvent = {
+        kind,
+        regionIds,
+        bounds,
+        heightsChanged: opts.heightsChanged !== false,
+        version: ctx.surfaceVersion,
+        at: Date.now()
+      }
+      for (const handler of Array.from(set)) {
+        try {
+          handler(event)
+        } catch (err) {
+          reportError(err, { scope: 'TerrainEdit.surfacechange' })
+        }
+      }
+    },
+
+    /**
      * 取「当前画面已经渲染出来」的地形高度（米）。
      *
      * `globe.getHeight()` 读的是当前 LOD 的 renderedMesh，和屏幕上看到的地形一致，
@@ -1890,7 +2881,7 @@ export function createTerrainEditModule() {
      * @private
      */
     _ensureFollowLoop(this: TerrainEditInstance & Record<string, any>) {
-      if (this._disposed || this._followUninstall) return this
+      if (this._disposed || this._ctx.frameUninstall) return this
       let scene: any = null
       try {
         scene = this._getScene()
@@ -1900,7 +2891,9 @@ export function createTerrainEditModule() {
       if (!scene || typeof scene.addFrameCallback !== 'function') return this
       // 回调里拿到的 time 和 performance.now() 同一个时钟；
       // 放在 three 融合帧的最前面执行，本帧就能用新的对齐结果绘制。
-      this._followUninstall = scene.addFrameCallback((time: number) => {
+      // 逐帧回调全局只挂一个：多区域落地后由同一个回调遍历所有区域，
+      // 避免每个区域各挂一份、每帧各扫一遍边界。
+      this._ctx.frameUninstall = scene.addFrameCallback((time: number) => {
         this._onTerrainFrame(time)
       })
       this._installTileProgress()
@@ -1917,7 +2910,7 @@ export function createTerrainEditModule() {
      * @private
      */
     _installTileProgress(this: TerrainEditInstance & Record<string, any>) {
-      if (this._tileProgressRemove) return this
+      if (this._ctx.tileProgressRemove) return this
       const globe = this._viewer && this._viewer.scene && this._viewer.scene.globe
       const event = globe && globe.tileLoadProgressEvent
       if (!event || typeof event.addEventListener !== 'function') return this
@@ -1931,7 +2924,7 @@ export function createTerrainEditModule() {
         this._bindingsDirty = true
         if (this._surfaceBindings && this._surfaceBindings.size) this._refreshSurfaceBindings()
       })
-      this._tileProgressRemove = typeof remove === 'function' ? remove : null
+      this._ctx.tileProgressRemove = typeof remove === 'function' ? remove : null
       return this
     },
 
@@ -2074,7 +3067,7 @@ export function createTerrainEditModule() {
       }
 
       stitch = this._ensureStitch(grid)
-      if (this._areaMode && this._clip) {
+      if (this._areaMode && this._ctx.clip) {
         anySample = this._fitAreaEdge(grid, stitch)
       } else {
         anySample = this._fitPolygonBoundary(grid, stitch)
@@ -3143,6 +4136,8 @@ export function createTerrainEditModule() {
       // 范围变了，旧贴图（按旧包围盒裁的 UV）不能再用
       this._texture = null
       this._texturePending = false
+      this._pendingToken = 0
+      this._upgradeReq = null
       if (this._textureRefitTimer) {
         window.clearTimeout(this._textureRefitTimer)
         this._textureRefitTimer = null
@@ -3154,6 +4149,8 @@ export function createTerrainEditModule() {
       this._rebuild()
       this._renderBoundary()
       if (this._useTexture) this._requestTexture()
+      // 范围被整体替换：外部（道路 / 贴地模型）的烘死高程全部过期
+      this._emitSurfaceChange('region-update')
       return this
     },
 
@@ -3196,6 +4193,17 @@ export function createTerrainEditModule() {
     _heightAt(this: TerrainEditInstance & Record<string, any>, lng: number, lat: number) {
       const grid: TerrainGrid | null = this._grid
       if (!grid) return 0
+      return this._gridHeightAt(grid, lng, lat)
+    },
+
+    /** 任意格网上的双线性取高（多区域笔刷 / 采样共用） @private */
+    _gridHeightAt(
+      this: TerrainEditInstance & Record<string, any>,
+      grid: TerrainGrid | null,
+      lng: number,
+      lat: number
+    ) {
+      if (!grid) return 0
       const { bounds, stride, segments, current } = grid
       const fx = ((lng - bounds.minLng) / (bounds.maxLng - bounds.minLng)) * segments
       const fy = ((lat - bounds.minLat) / (bounds.maxLat - bounds.minLat)) * segments
@@ -3223,7 +4231,16 @@ export function createTerrainEditModule() {
      * @private
      */
     _isBrushablePoint(this: TerrainEditInstance & Record<string, any>, lng: number, lat: number) {
-      const grid: TerrainGrid | null = this._grid
+      return this._gridBrushable(this._grid, lng, lat)
+    },
+
+    /** 任意格网上「这个落点刷不刷得动」 @private */
+    _gridBrushable(
+      this: TerrainEditInstance & Record<string, any>,
+      grid: TerrainGrid | null,
+      lng: number,
+      lat: number
+    ) {
       if (!grid || !Number.isFinite(lng) || !Number.isFinite(lat)) return false
       const b = grid.bounds
       if (lng < b.minLng || lng > b.maxLng || lat < b.minLat || lat > b.maxLat) return false
@@ -3298,8 +4315,17 @@ export function createTerrainEditModule() {
      * @private
      */
     _shownAt(this: TerrainEditInstance & Record<string, any>, lng: number, lat: number) {
-      const alpha: Float32Array | null = this._editAlpha
-      const grid: TerrainGrid | null = this._grid
+      return this._gridAlphaAt(this._grid, this._editAlpha, lng, lat)
+    },
+
+    /** 任意格网 + 顶点 alpha 上的「可见比例」（多区域采样共用） @private */
+    _gridAlphaAt(
+      this: TerrainEditInstance & Record<string, any>,
+      grid: TerrainGrid | null,
+      alpha: Float32Array | null,
+      lng: number,
+      lat: number
+    ) {
       if (!alpha || !grid || alpha.length !== grid.vertexCount) return 1
       const b = grid.bounds
       const fx = ((lng - b.minLng) / (b.maxLng - b.minLng)) * grid.segments
@@ -3333,6 +4359,11 @@ export function createTerrainEditModule() {
       })
       if (scene && scene.remove) scene.remove(root)
       this._root = null
+      // 旧网格已经连同几何 / 材质一起 dispose 并从场景摘掉了：引用必须一起清掉。
+      // 否则 `_rebuild()` 中途异常 / 提前返回时，`_surface` 还指向这块已销毁的网格，
+      // 后续 `_refreshEditRegion` 在它上面“置 visible=true”看着一切正常，
+      // 实际场景里一个能画的网格都没有 —— 裁剪洞透出天空，就是一块永久黑斑。
+      this._surface = null
       this._skirtMesh = null
       this._skirtEdges = null
       this._skirtVerts = null
@@ -3354,10 +4385,32 @@ export function createTerrainEditModule() {
         this._rebuildPending = true
         return this
       }
+      // 重建失败不能留一个「场景里没有网格、裁剪洞还在」的状态：
+      // 那样洞底既没有 Cesium 地形也没有 three 块面，整块编辑区直接透出天空。
+      try {
+        this._rebuildCore()
+      } catch (err) {
+        reportError(err, { scope: 'TerrainEdit.rebuild' })
+        this._surface = null
+        this._clearTerrainClip()
+      }
+      return this
+    },
+
+    /** `_rebuild` 的本体（异常由外层兜住并撤掉裁剪洞） @private */
+    _rebuildCore(this: TerrainEditInstance & Record<string, any>) {
       const scene = this._getScene()
-      // 以多边形中心为新原点：three 局部坐标范围更小，避免远离原点时的精度抖动
       const center = polygonCenter(this._polygon)
-      scene.lngLat = [center.lng, center.lat]
+      // 局部坐标原点**只定一次**（默认取第一块区域的中心），之后重建区域不再挪动。
+      //
+      // 早先每次重建都把 `scene.lngLat` 改成当前多边形中心：换一块地重建，其他 three
+      // 对象（道路、模型）的局部坐标是按旧原点烘的，会整体漂移；多区域编辑更是直接
+      // 互相破坏 —— 建 B 的时候 A 的顶点坐标系就被换掉了。
+      // 固定之后，单区域首次建区的原点与旧行为完全一致（就是该区域中心）。
+      const origin = this._ensureOrigin(center)
+      if (origin && (scene.lngLat[0] !== origin.lng || scene.lngLat[1] !== origin.lat)) {
+        scene.lngLat = [origin.lng, origin.lat]
+      }
       scene.updateGroupMatrixWorld()
       scene.updateMatrixWorld(true)
 
@@ -3459,7 +4512,12 @@ export function createTerrainEditModule() {
         }
       }
 
-      if (!indices.length) return this
+      if (!indices.length) {
+        // 没有任何可渲染三角面：不能把洞留在原地
+        this._surface = null
+        this._clearTerrainClip()
+        return this
+      }
 
       // 统一绕序：保证法线朝上（局部坐标系经过多次旋转，不能凭经验假设正方向）
       const pA = new THREE.Vector3(positions[indices[0] * 3], positions[indices[0] * 3 + 1], positions[indices[0] * 3 + 2])
@@ -3512,11 +4570,16 @@ export function createTerrainEditModule() {
       const material = this._makeSurfaceMaterial(texture && texture.canvas)
       const mesh = new THREE.Mesh(geometry, material)
       mesh.name = 'terrain-edit-surface'
+      // 可见性完全交给掩膜：没刷过的格子 `uEditMask` 采样为 0 → alphaTest 丢弃。
+      // 不再因为「贴图没就绪」就把整块网格藏起来——掩膜挖的裁剪洞不等人，
+      // 网格一藏洞底就是天空（黑斑）；贴图没到顶多先用顶点色 / 旧贴图顶几秒。
+      mesh.visible = true
+      // 包围球是按会变的高度场解析估的：高度 / 掩膜都在动，别让它因为包围球
+      // 没跟上而被视锥剔除——剔除掉之后洞底下一样是天空。地表一共就一两张网格，
+      // 不做视锥剔除的开销可以忽略。
+      mesh.frustumCulled = false
       root.add(mesh)
       this._surface = mesh
-      // 影像还在取瓦片时，新 mesh 默认 visible=true；立刻藏起来，
-      // 等贴图贴好（_requestTexture 成功重建）再放开。
-      if (this._texturePending) mesh.visible = false
 
       // 初始没有任何编辑：整块网格 alpha=0，让真实地球直接露出来
       this._refreshEditRegion(geometry)
@@ -3587,6 +4650,814 @@ export function createTerrainEditModule() {
       return this
     },
 
+    /* ===== 多区域渲染（M2）：非活动区域的只读视图 ===== */
+
+    /**
+     * 同步「非活动区域」的静态视图。
+     *
+     * M2 把多块同屏拆成两步：非活动区域按自己的高度场渲染一块**只读**网格
+     * （不含笔刷、等高线、水面、逐帧缝合），活动区域继续走原来那套完整管线。
+     * 这样既不用把 6000 行的编辑管线整体参数化，也不会让非活动区域抢走笔刷。
+     *
+     * 版本号没变就跳过重建，所以收笔 / 形变之后这次同步基本是零成本。
+     * @private
+     */
+    _syncStaticViews(this: TerrainEditInstance & Record<string, any>) {
+      if (!THREE) return this
+      let root = this._staticViewRoot
+      if (!root) {
+        root = new THREE.Group()
+        root.name = 'terrain-edit-static-views'
+        this._getScene().add(root)
+        this._staticViewRoot = root
+      }
+      // 自愈：根组只由这里管可见性，任何路径把它隐藏了都在同步时恢复
+      root.visible = true
+      const activeId: string | null = this._regionId
+      const records: TerrainRegion[] = this._regions.list()
+      const seen = new Set<string>()
+      let changed = false
+      for (const record of records) {
+        if (!record.visible || record.id === activeId || !record.grid) continue
+        seen.add(record.id)
+        const view = this._views.get(record.id)
+        if (view && view.version === record.version) continue
+        // 重叠仲裁：只把「zIndex 更高、且可见」的区域当成需要让位的对象
+        const higher = records.filter(
+          (r) => r.visible && r.id !== record.id && r.zIndex > record.zIndex
+        )
+        this._buildStaticView(record, root, higher)
+        changed = true
+      }
+      for (const id of Array.from(this._views.keys()) as string[]) {
+        if (seen.has(id)) continue
+        this._disposeStaticView(id)
+        changed = true
+      }
+      if (changed) this._syncTerrainClip()
+      return this
+    },
+
+    /**
+     * 这块区域是否和别的区域「贴着」或重叠。
+     *
+     * 判定用包围盒 + `1.5 格` 容差：改一格的距离就能把两块拼上，用户眼里的
+     * 「相邻」就是这种量级；再用射线法逐点判断多边形太贵，而这里每帧都要问。
+     * @private
+     */
+    _touchesSibling(this: TerrainEditInstance & Record<string, any>, record: TerrainRegion | null) {
+      if (!record || !record.polygon || record.polygon.length < 3) return false
+      const self = polygonBounds(record.polygon)
+      const cell = record.grid && record.grid.cellSize > 0 ? record.grid.cellSize : 1
+      // 容差按米换成度：经度要除 cos(lat)，否则高纬度会把「相邻」判成「很远」
+      const midLat = (self.minLat + self.maxLat) / 2
+      const tolLat = (cell * 1.5) / 111319.49
+      const tolLng = tolLat / Math.max(0.05, Math.cos((midLat * Math.PI) / 180))
+      const list: TerrainRegion[] = this._regions.list()
+      for (const other of list) {
+        if (!other || other.id === record.id) continue
+        if (!other.polygon || other.polygon.length < 3) continue
+        const b = polygonBounds(other.polygon)
+        const apartLat = b.minLat > self.maxLat + tolLat || b.maxLat < self.minLat - tolLat
+        const apartLng = b.minLng > self.maxLng + tolLng || b.maxLng < self.minLng - tolLng
+        if (!apartLat && !apartLng) return true
+      }
+      return false
+    },
+
+    /**
+     * 这一块该用几格渐变。
+     *
+     * 与别的区域相邻时必须压到 1 格（最小值）：两块各自向外渐隐两格时，
+     * 缝两侧同时变透明，合起来就是一条 4 格（2400m 块上约 16m）的透底带 ——
+     * 底下地形已经被统一裁剪挖掉，透出来的是天空。
+     * @private
+     */
+    _fadeCellsFor(this: TerrainEditInstance & Record<string, any>, record: TerrainRegion | null) {
+      return this._touchesSibling(record) ? 1 : EDIT_MASK_FADE_CELLS
+    },
+
+    /**
+     * 这一块该在块边界留几格空白（`marginCells`）。
+     *
+     * 单块时必须留：块最外圈是羽化带，那里网格半透明，挖洞会透出地球背面。
+     * 但只要还有别的区域，留白就会变成**黑洞**：低 zIndex 的块在这块的范围里
+     * 让位归零、这块自己又留白一格，而这格底下的地形已经被低层块的洞挖掉了，
+     * 屏幕上就是一道沿着区域边界的黑线（实测 1 格 ≈ 4~6m）。
+     * 此刻洞口与网格严格对齐更重要，留白归零。
+     * @private
+     */
+    _maskMarginCells(this: TerrainEditInstance & Record<string, any>, record: TerrainRegion | null) {
+      if (this._touchesSibling(record)) return 0
+      const grid: any = record && record.grid ? record.grid : this._grid
+      const cellM = grid && grid.cellSize > 0 ? grid.cellSize : 1
+      return Math.max(1, Math.ceil(this._clipInsetMeters() / cellM))
+    },
+
+    /** 一块区域的只读网格：顶点色（含 alpha 掩膜）+ 索引裁剪 @private */
+    _buildStaticView(
+      this: TerrainEditInstance & Record<string, any>,
+      record: TerrainRegion,
+      root: any,
+      higher: TerrainRegion[]
+    ) {
+      const grid = record.grid
+      if (!grid || !record.polygon || record.polygon.length < 3) return this
+      this._disposeStaticView(record.id)
+      // 掩膜：既给出每顶点 alpha（没刷过的地方透明），也给出洞口轮廓（裁剪用）。
+      // 参数必须和活动区域那条管线**逐项一致**（`_refreshEditRegion` 里同一套常量）：
+      // 两边掩膜的膨胀 / 渐隐 / 内缩只要差一格，相邻两块的交界处就会一边有洞、
+      // 一边没有，屏幕上就是一道透出地球皮的缝。
+      const mask = buildEditMask({
+        segments: grid.segments,
+        stride: grid.stride,
+        current: grid.current,
+        base: grid.base,
+        inside: grid.inside,
+        eps: EDIT_EPS,
+        padCells: EDIT_MASK_PAD_CELLS,
+        fadeCells: this._fadeCellsFor(record),
+        clipInsetCells: EDIT_MASK_CLIP_INSET,
+        marginCells: this._maskMarginCells(record)
+      })
+      // 一笔都没刷过的区域没有可看的东西：不建网格、也不挖洞
+      if (!mask.active) return this
+
+      const seg = grid.segments
+      const stride = grid.stride
+      const center = polygonCenter(record.polygon)
+      const upA = this._toLocal(center.lng, center.lat, 0)
+      const upB = this._toLocal(center.lng, center.lat, 100)
+      const up = new THREE.Vector3().subVectors(upB, upA).normalize()
+      const stats = terrainStats(grid, record.polygon, grid.current)
+      const span = Math.max(1, stats.maxHeight - stats.minHeight)
+      const waterLevel = record.waterLevel
+      const higherPolys = higher
+        .map((r) => r.polygon)
+        .filter((poly: any) => Array.isArray(poly) && poly.length >= 3)
+
+      const positions = new Float32Array(grid.vertexCount * 3)
+      const colors = new Float32Array(grid.vertexCount * 4)
+      for (let i = 0; i < grid.vertexCount; i++) {
+        const row = Math.floor(i / stride)
+        const col = i % stride
+        const { lng, lat } = gridLngLat(grid, i)
+        const base = this._toLocal(lng, lat, 0)
+        const h = grid.current[i]
+        positions[i * 3] = base.x + up.x * h
+        positions[i * 3 + 1] = base.y + up.y * h
+        positions[i * 3 + 2] = base.z + up.z * h
+        const ratio = (stats.maxHeight - h) / span
+        const underwater = waterLevel != null && h < waterLevel
+        const color = terrainVertexColor(ratio, hash2d(col, row), underwater)
+        let alpha = mask.alpha[i]
+        // 重叠区让位：低 zIndex 的块在高 zIndex 的范围内完全不画，
+        // 否则两层不透明块面压在同一片地表上会 z-fighting（闪烁黑斑 + 双份描边）
+        if (alpha > 0 && higherPolys.length) {
+          for (const poly of higherPolys) {
+            if (pointInPolygon(lng, lat, poly)) {
+              alpha = 0
+              break
+            }
+          }
+        }
+        const at = i * 4
+        colors[at] = color[0]
+        colors[at + 1] = color[1]
+        colors[at + 2] = color[2]
+        colors[at + 3] = alpha
+      }
+
+      const indices: number[] = []
+      for (let row = 0; row < seg; row++) {
+        for (let col = 0; col < seg; col++) {
+          if (!mask.cells[row * seg + col]) continue
+          const a = row * stride + col
+          const b = a + 1
+          const c = a + stride
+          const d = c + 1
+          indices.push(a, c, b, b, c, d)
+        }
+      }
+      if (!indices.length) return this
+
+      // 统一绕序：和活动区域同一条规则。局部坐标系经过多次旋转，不能假设
+      // (a,c,b) 一定是正面朝上——朝下会被背面剔除，而这块地面底下的真实地形
+      // 已经被统一裁剪挖走了，屏幕上就是一块纯黑的洞。
+      const pA = new THREE.Vector3(positions[indices[0] * 3], positions[indices[0] * 3 + 1], positions[indices[0] * 3 + 2])
+      const pB = new THREE.Vector3(positions[indices[1] * 3], positions[indices[1] * 3 + 1], positions[indices[1] * 3 + 2])
+      const pC = new THREE.Vector3(positions[indices[2] * 3], positions[indices[2] * 3 + 1], positions[indices[2] * 3 + 2])
+      const normal = new THREE.Vector3().subVectors(pB, pA).cross(new THREE.Vector3().subVectors(pC, pA))
+      if (normal.dot(up) < 0) {
+        for (let i = 0; i < indices.length; i += 3) {
+          const tmp = indices[i + 1]
+          indices[i + 1] = indices[i + 2]
+          indices[i + 2] = tmp
+        }
+      }
+
+      const geometry = new THREE.BufferGeometry()
+      geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+      // 四分量顶点色：three 见到 itemSize 4 会用 USE_COLOR_ALPHA，alpha 直接当透明度
+      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 4))
+      // UV 先留空（顶点色阶段用不到）：影像贴图烘好后再按 `texture.uv` 写进来。
+      // 预建占位属性是必要的 —— 之后只 setAttribute 一次就能让材质吃到贴图，
+      // 不用重建几何（重建会丢掉已经算好的 index 和 alpha）。
+      geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(grid.vertexCount * 2), 2))
+      geometry.setIndex(indices)
+      geometry.computeBoundingSphere()
+
+      const mesh = new THREE.Mesh(geometry, this._staticViewMaterial())
+      mesh.name = `terrain-edit-region-${record.id}`
+      // zIndex 决定叠放顺序；活动区域仍是默认 renderOrder，多层时靠深度测试兜底
+      mesh.renderOrder = 100 + record.zIndex
+      // 不做视锥剔除：洞口是按这块网格的掩膜挖的（原地形已被挖掉），一旦包围球
+      // 被误判裁出视锥，屏幕上的洞就没东西盖着 —— 直接透出星空。
+      mesh.frustumCulled = false
+      root.add(mesh)
+      // 边上挂一圈下沉侧壁（土色）。
+      // 相邻两块各自是独立格网、顶点不共享，接缝处三角面永远对不齐——放大会看到
+      // 一条 1~2px 的黑缝（底下地形已被挖掉，透出来就是黑的）。裙边把这圈缝兜住，
+      // 和活动区域 `_buildSkirt` 是同一套思路，只是这里不需要跟随更新。
+      // 只读视图不再挂侧壁裙边（用户反馈「裙边太难看」）：它只在相邻块重叠的 1~2px
+// 接缝处有用，单独一块时却会沿编辑区外圈露出一整圈灰褐色土墙，非常扎眼。
+      // `_buildStaticSkirt` 保留实现，仅在需要时再启用。
+      const skirt: any = null
+      if (skirt) {
+        skirt.renderOrder = mesh.renderOrder
+        root.add(skirt)
+      }
+      const view = {
+        id: record.id,
+        version: record.version,
+        mesh,
+        clipRings: mask.rings || [],
+        grid,
+        skirt,
+        material: null,
+        texturePending: false,
+        // 顶点 alpha 掩膜（= 顶点色里的 alpha，采样 / 拾取判「这块透不透明」用）
+        alpha: mask.alpha as Float32Array
+      }
+      this._views.set(record.id, view)
+      // 顶点色只是「贴图还没到」的临时底：影像烘好后换成真贴图，
+      // 否则同屏会同时出现「有影像的块」和「纯色板的块」，一眼就能看出哪块是副的。
+      // 这块的影像以前烘过（例如收笔后重建只读视图），直接套用旧结果 —— 别每收一笔就重拉一遍瓦片。
+      const bakeKey = this._staticBakeKey(grid)
+      const baked: any = this._viewBakes.get(record.id)
+      if (baked && baked.key === bakeKey) {
+        this._applyStaticViewTexture(view, baked.result)
+      } else {
+        this._queueStaticViewTexture(record.id)
+      }
+      return this
+    },
+
+    /** 只读视图影像缓存的键：同一块区域的经纬度范围不变时，烘出来的画布可以复用 @private */
+    _staticBakeKey(grid: any) {
+      const b = grid && grid.bounds ? grid.bounds : null
+      if (!b) return ''
+      return [b.minLng, b.minLat, b.maxLng, b.maxLat].map((v: number) => Number(v).toFixed(6)).join(',')
+    },
+
+    /**
+     * 排队为非活动区域烘一张影像贴图（全局串行，一次只烘一块）。
+     *
+     * 串行是刻意的：`buildImageryTexture` 一次要几十上百张瓦片，多块并发只会
+     * 一起被影像服务限流、一起超时，最后还是全退化成顶点色。串行时至少第一块
+     * 能按时贴上去。
+     * @private
+     */
+    _queueStaticViewTexture(this: TerrainEditInstance & Record<string, any>, id: string) {
+      if (!this._useTexture || !this._staticViewTexture) return this
+      const view = this._views.get(id)
+      if (!view || view.texturePending) return this
+      if (this._bakeQueue.indexOf(id) >= 0) return this
+      // 不按「已贴图块数」限流：早先超过预算直接放弃排队，被放弃的区域就永远
+      // 停在顶点色（用户反馈的「加到第三/第四个区域后旧区域变灰」）。显存由
+      // `STATIC_VIEW_PIXEL_BUDGET` 按档位降级兜底，队列只负责串行摊瓦片请求。
+      this._bakeQueue.push(id)
+      void this._pumpStaticBakes()
+      return this
+    },
+
+    /**
+     * 烘焙画布质检：拼出来的贴图平均亮度过低（黑图 / 限流降级瓦片拼图）按失败处理。
+     *
+     * 瓦片服务被限流时会返回「近黑但非纯黑」的降级瓦片，逐张 isBlankTile 拦不干净；
+     * 拼出来就是用户截图里的「编辑区黑斑」。这里对整张画布做平均亮度兜底：
+     * 低于阈值宁可退回顶点色 / 旧档，也绝不把黑图扣到网格上。 @private
+     */
+    _bakeCanvasUsable(this: TerrainEditInstance & Record<string, any>, result: any): boolean {
+      const canvas = result && result.canvas
+      if (!canvas || typeof canvas.getContext !== 'function') return false
+      try {
+        const ctx = canvas.getContext('2d')
+        if (!ctx) return false
+        let sum = 0
+        let n = 0
+        for (let y = 0; y < 8; y++) {
+          for (let x = 0; x < 8; x++) {
+            const d = ctx.getImageData(
+              Math.floor(((x + 0.5) * canvas.width) / 8),
+              Math.floor(((y + 0.5) * canvas.height) / 8),
+              1,
+              1
+            ).data
+            sum += d[0] + d[1] + d[2]
+            n++
+          }
+        }
+        // 平均每像素 RGB 之和 ≥ 48（约 16/通道）。实测真影像瓦片 100+，黑图 4~38。
+        return n > 0 && sum / n >= 48
+      } catch (e) {
+        // 读不回像素 = 画布被跨域污染，上传即抛 SecurityError，按失败处理
+        return false
+      }
+    },
+
+    /** 串行兑现烘焙队列 @private */
+    async _pumpStaticBakes(this: TerrainEditInstance & Record<string, any>) {
+      if (this._bakeRunning || this._disposed) return this
+      this._bakeRunning = true
+      try {
+        while (this._bakeQueue.length && !this._disposed) {
+          const id = this._bakeQueue.shift()
+          const view = this._views.get(id)
+          if (!view) continue
+          try {
+            await this._bakeStaticViewTexture(view)
+          } catch (e) {
+            // 单块失败不影响后面的块：失败的那块保持顶点色
+            console.warn('[terrain-edit] 区域贴图烘焙失败：', e)
+          } finally {
+            if (view) view.texturePending = false
+          }
+        }
+      } finally {
+        this._bakeRunning = false
+      }
+      return this
+    },
+
+    /** 烘一块只读视图的影像：串行队列里只等快档，升档交给独立的后台链 @private */
+    async _bakeStaticViewTexture(this: TerrainEditInstance & Record<string, any>, view: any) {
+      const record = this._regions.get(view.id)
+      const grid = view.grid
+      if (!record || !grid || !record.visible) return this
+      const layers = this._viewer && this._viewer.imageryLayers
+      const list: any[] = []
+      for (let i = 0; layers && i < layers.length; i++) {
+        const layer = layers.get(i)
+        if (layer && layer.show !== false) list.push(layer)
+      }
+      if (!list.length) return this
+      const b = grid.bounds
+      const bounds = { minLng: b.minLng, minLat: b.minLat, maxLng: b.maxLng, maxLat: b.maxLat }
+      // 缺瓦片 > 20% 的结果会把画布底色（灰绿）拼进贴图，看着就是一块发暗的补丁，
+      // 比暂时留顶点色还差 —— 当作失败，等重试
+      const usable = (r: any) => {
+        if (!r || !r.canvas) return false
+        const total = (r.tiles || 0) + (r.missing || 0)
+        if (!total) return false
+        // 缺瓦比例 + 整张画布亮度双检：黑图拼图一律按失败处理
+        return (r.missing || 0) / total <= 0.2 && this._bakeCanvasUsable(r)
+      }
+      const alive = () =>
+        !this._disposed && this._views.has(view.id) && this._views.get(view.id) === view
+      view.texturePending = true
+      // 只有快档（512 / 4 瓦，10s 超时）挡在串行队列里。2400m 区域的高清档要几百张
+      // 瓦片、限流时一两分钟，放进队列会把后面每块区域都堵成灰块（用户反馈的
+      // 「新增第三/第四个区域后旧区域变灰」）。快档落地后立刻换下一区域，
+      // 中/高清由 `_staticUpgradeChain` 另起一条串行链在后台升。
+      // 快档直接对齐屏幕影像：复用 Cesium 影像缓存里正在显示的瓦片，几乎零耗时，
+      // 和周围影像同层级、同色调（不再先用 512/12 级那张又糊又绿的旧图占位）。
+      const got = await this._bakeStaticTier(view, list, bounds, {
+        maxSize: Math.min(2048, Math.max(1024, Math.round(Math.max(
+          (b.maxLng - b.minLng) * 111319.49 * Math.cos((((b.minLat + b.maxLat) / 2) * Math.PI) / 180),
+          (b.maxLat - b.minLat) * 111319.49
+        ) / 0.45))),
+        maxTiles: 220,
+        metersPerPixel: 0.45,
+        timeoutMs: 9000
+      }, 20000, usable, alive)
+      if (got) {
+        view._bakeRetryCount = 0
+        this._applyStaticViewTexture(view, got)
+      } else {
+        // 快档失败（超时 / 限流 / 黑图质检拒收）不是终点：不重试就永远停在顶点色，
+        // 屏幕上就是一块灰。退避后重新排队，最多 4 次；成功落地即清零。
+        const retry = (view._bakeRetryCount = (view._bakeRetryCount || 0) + 1)
+        if (retry <= 4 && alive()) {
+          const delay = Math.min(30000, 4000 * retry)
+          setTimeout(() => {
+            if (this._disposed || !this._views.has(view.id)) return
+            this._queueStaticViewTexture(view.id)
+          }, delay)
+        }
+      }
+      this._staticUpgradeChain = (this._staticUpgradeChain || Promise.resolve())
+        .then(() => this._upgradeStaticViewTexture(view))
+        .catch((e: unknown) => {
+          console.warn('[terrain-edit] 区域贴图升清失败：', e)
+        })
+      return this
+    },
+
+    /** 试烘一档贴图（2 次尝试、600ms 退避），失败返回 null @private */
+    async _bakeStaticTier(
+      this: TerrainEditInstance & Record<string, any>,
+      view: any,
+      list: any[],
+      bounds: any,
+      tier: { maxSize: number; maxTiles: number; metersPerPixel: number; timeoutMs?: number },
+      timeoutMs: number,
+      usable: (r: any) => boolean,
+      alive: () => boolean
+    ) {
+      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+      let got: any = null
+      for (let attempt = 0; attempt < 2 && !got; attempt++) {
+        if (!alive()) return null
+        got = await Promise.race([
+          buildImageryTexture(Cesium, list, bounds, tier),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('区域贴图超时')), timeoutMs)
+          )
+        ]).catch(() => null)
+        if (got && !usable(got)) got = null
+        if (!got && attempt === 0) await sleep(600)
+      }
+      return alive() ? got : null
+    },
+
+    /**
+     * 后台把一块只读视图从中清升到高清。
+     *
+     * 独立串行链（`_staticUpgradeChain`）：升档要几百张瓦片、限流时一两分钟，
+     * 绝不能挡在 `_pumpStaticBakes` 的队列里 —— 挡住了后面每块区域都烘不上快档，
+     * 用户看到的就是「加一块新区，旧区全变灰」。升档期间旧档贴图一直留在网格上。
+     * @private
+     */
+    async _upgradeStaticViewTexture(this: TerrainEditInstance & Record<string, any>, view: any) {
+      const record = this._regions.get(view.id)
+      const grid = view.grid
+      if (!record || !grid || !record.visible) return this
+      const layers = this._viewer && this._viewer.imageryLayers
+      const list: any[] = []
+      for (let i = 0; layers && i < layers.length; i++) {
+        const layer = layers.get(i)
+        if (layer && layer.show !== false) list.push(layer)
+      }
+      if (!list.length) return this
+      const b = grid.bounds
+      const bounds = { minLng: b.minLng, minLat: b.minLat, maxLng: b.maxLng, maxLat: b.maxLat }
+      const usable = (r: any) => {
+        if (!r || !r.canvas) return false
+        const total = (r.tiles || 0) + (r.missing || 0)
+        if (!total) return false
+        // 同快档：缺瓦 > 20% 的拼图比旧档还差，当作失败；黑图拼图同理
+        return (r.missing || 0) / total <= 0.2 && this._bakeCanvasUsable(r)
+      }
+      const alive = () =>
+        !this._disposed && this._views.has(view.id) && this._views.get(view.id) === view
+      // 像素预算按「已用量」摊：预算见底也只降到 512 的兜底级，**不能跳过**——
+      // 跳过就是一块纯灰的顶点色块（「旧区域变灰」就是这么来的）。
+      const used = this._texturedPixels || 0
+      const remain = Math.max(0, STATIC_VIEW_PIXEL_BUDGET - used)
+      const cap = remain >= 512 * 512 ? Math.min(2048, Math.floor(Math.sqrt(remain))) : 512
+      // 中清（≤1024）过渡、高清（≤cap）最后。高清 maxTiles 900→320：0.6m/px 覆盖
+      // 2400m 见方约 245 瓦，320 足够整块；900 只会把限流窗口拉长到分钟级。
+      const tiers = [
+        { maxSize: cap, maxTiles: 1024, metersPerPixel: 0.26, timeoutMs: 60000 }
+      ]
+      // 已烘好的最好一档（快档结果）：升档只在更好时覆盖
+      let result: any = (this._viewBakes.get(view.id) || {}).result || null
+      for (const tier of tiers) {
+        if (!alive()) return this
+        const got = await this._bakeStaticTier(view, list, bounds, tier, 180000, usable, alive)
+        if (!alive()) return this
+        if (!got) continue
+        const gotTotal = (got.tiles || 0) + (got.missing || 0)
+        const gotMiss = gotTotal > 0 ? (got.missing || 0) / gotTotal : 1
+        if (result) {
+          const curTotal = (result.tiles || 0) + (result.missing || 0)
+          const curMiss = curTotal > 0 ? (result.missing || 0) / curTotal : 1
+          const gotPx = got.canvas ? got.canvas.width * got.canvas.height : 0
+          const curPx = result && result.canvas ? result.canvas.width * result.canvas.height : 0
+          const better =
+            got.level > result.level ||
+            (got.level === result.level && gotPx > curPx * 1.2) ||
+            (got.level === result.level && gotMiss + 0.02 < curMiss)
+          if (!better) continue
+        }
+        result = got
+        this._applyStaticViewTexture(view, got)
+      }
+      return this
+    },
+
+    /** 把烘好的画布套到某块只读视图上 @private */
+    _applyStaticViewTexture(this: TerrainEditInstance & Record<string, any>, view: any, result: any) {
+      const mesh = view.mesh
+      const geometry = mesh && mesh.geometry
+      if (!geometry || !result || !result.canvas) return this
+      const grid = view.grid
+      const uvAttr = geometry.getAttribute('uv')
+      if (uvAttr && grid) {
+        const arr = uvAttr.array as Float32Array
+        for (let i = 0; i < grid.vertexCount; i++) {
+          const { lng, lat } = gridLngLat(grid, i)
+          const pair = result.uv(lng, lat)
+          arr[i * 2] = pair[0]
+          arr[i * 2 + 1] = pair[1]
+        }
+        uvAttr.needsUpdate = true
+      }
+      const prevSize = view.textureSize || 0
+      const nextSize = (result.width || 0) * (result.height || 0)
+      // 有贴图后顶点色只留 alpha：RGB 刷成白色，否则影像会被地形色板再染一遍
+      const color = geometry.getAttribute('color')
+      if (color && (color.itemSize === 4 || color.itemSize === 3)) {
+        const arr = color.array as Float32Array
+        for (let i = 0; i < color.count; i++) {
+          arr[i * color.itemSize] = 1
+          arr[i * color.itemSize + 1] = 1
+          arr[i * color.itemSize + 2] = 1
+        }
+        color.needsUpdate = true
+      }
+      // 升档复用：换画布不换材质/纹理对象。早先每次升清都新建 CanvasTexture+材质、
+      // dispose 旧的，融合渲染器上 program 反复换手会把渲染状态搅乱（用户截图里的
+      // 「贴图丢失 / 变灰」的帮凶之一）。
+      const cur = view.material
+      if (cur && cur.map && cur.userData && cur.userData.__terrainStaticTex) {
+        const oldTex = cur.map
+        const oldImg = oldTex.image
+        // 画布尺寸变了（2048 → 4096 等）必须换一个新的纹理对象：同一 WebGL 纹理
+        // 已经按旧尺寸做了不可变存储，再塞更大的 canvas 会触发
+        // `glTexSubImage2DRobustANGLE: Offset overflows texture dimensions`，
+        // 上传失败时整块只读视图发黑 / 花屏。换纹理对象但保留材质 → program 不重编，
+        // 既没有尺寸冲突，也不会搅乱融合渲染器状态。
+        const sameSize =
+          !!(oldImg && oldImg.width === result.canvas.width && oldImg.height === result.canvas.height)
+        let tex = oldTex
+        if (!sameSize) {
+          tex = new THREE.CanvasTexture(result.canvas)
+          if ('colorSpace' in tex && THREE.SRGBColorSpace !== undefined) {
+            tex.colorSpace = THREE.SRGBColorSpace
+          } else if (THREE.sRGBEncoding != null) {
+            tex.encoding = THREE.sRGBEncoding
+          }
+          cur.map = tex
+          if (oldTex.dispose) oldTex.dispose()
+        } else {
+          oldTex.image = result.canvas
+        }
+        tex.anisotropy = this._maxAnisotropy()
+        tex.needsUpdate = true
+        view.textureSize = nextSize
+        this._syncTerrainClip()
+        this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result })
+        this._texturedPixels = Math.max(0, (this._texturedPixels || 0) - prevSize) + nextSize
+        return this
+      }
+      const tex = new THREE.CanvasTexture(result.canvas)
+      if ('colorSpace' in tex && THREE.SRGBColorSpace !== undefined) {
+        tex.colorSpace = THREE.SRGBColorSpace
+      } else if (THREE.sRGBEncoding != null) {
+        tex.encoding = THREE.sRGBEncoding
+      }
+      tex.anisotropy = this._maxAnisotropy()
+      tex.needsUpdate = true
+      const material = new THREE.MeshBasicMaterial({
+        map: tex,
+        vertexColors: true,
+        transparent: true,
+        alphaTest: 0.02,
+        depthWrite: true,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1
+      })
+      material.userData.__terrainStaticTex = true
+      // 程序缓存键唯一化：onBeforeCompile 默认按 toString 参与 program key，多个区域的
+      // 贴图材质会共用一个 program —— 其中一个 dispose 就会 releaseStatesOfProgram
+      // 把别的区域网格 VAO 一起删掉，融合模式下表现为「编辑块间歇性不渲 / 黑斑」。
+      this._staticMatSeq = (this._staticMatSeq || 0) + 1
+      const programKey = 'terrain-static-' + this._staticMatSeq
+      material.customProgramCacheKey = () => programKey
+      // 坏图兜底：贴图采样出透明像素（异常画布 / 上传失败）时不能把面丢掉——
+      // 丢面就露出洞底透星空（「黑板」问题）。退回土色底，面永远在。
+      material.onBeforeCompile = (shader: any) => {
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <map_fragment>',
+          '#include <map_fragment>\n\tif (diffuseColor.a < 0.02) { diffuseColor.rgb = vec3(0.42, 0.39, 0.34); diffuseColor.a = opacity; }'
+        )
+      }
+      // 从「无贴图共享材质」切到「带贴图独立材质」时着色器程序要重编，显式标一下更稳
+      material.needsUpdate = true
+      const old = view.material
+      const oldMap = old && old.map
+      mesh.material = material
+      view.material = material
+      view.textureSize = nextSize
+      // 裁剪环的准入只看「网格在场且可见」（顶点色块同样兜得住洞口）；贴图落地后
+      // 仍要重算一次裁剪——挖洞条件没变，但块面从顶点色换成了影像，重算让
+      // `_texturedPixels` / sig 体系拿到新版本号。
+      this._syncTerrainClip()
+      // 缓存这一份烘焙结果（低清先存、高清到了覆盖）：只读视图重建时直接复用，
+      // 不用再打影像服务要一遍瓦片
+      this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result })
+      this._texturedPixels = Math.max(0, (this._texturedPixels || 0) - prevSize) + nextSize
+      if (old && old !== this._staticMat) old.dispose()
+      if (oldMap && oldMap !== tex && oldMap.dispose) oldMap.dispose()
+      return this
+    },
+
+    /** 只读视图的边界侧壁（土色，兜住相邻块的三角面缝隙） @private */
+    _buildStaticSkirt(
+      this: TerrainEditInstance & Record<string, any>,
+      record: TerrainRegion,
+      mask: any,
+      positions: Float32Array,
+      up: any
+    ) {
+      if (!THREE || !mask || !mask.cells) return null
+      const grid = record.grid
+      if (!grid) return null
+      const seg = grid.segments
+      const stride = grid.stride
+      const cellM = grid.cellSize > 0 ? grid.cellSize : 1
+      const depth = Math.max(3, cellM * 1.5)
+      const inside = (r: number, c: number) =>
+        r >= 0 && c >= 0 && r < seg && c < seg && mask.cells[r * seg + c] === 1
+      const verts: number[] = []
+      const idx: number[] = []
+      // 一条边加两片三角（正反各一），省得为裙边单独开 DoubleSide 材质
+      const addEdge = (i0: number, i1: number) => {
+        const base = verts.length / 3
+        const push = (i: number, down: boolean) => {
+          const h = down ? -depth : 0
+          verts.push(
+            positions[i * 3] + up.x * h,
+            positions[i * 3 + 1] + up.y * h,
+            positions[i * 3 + 2] + up.z * h
+          )
+        }
+        push(i0, false)
+        push(i1, false)
+        push(i0, true)
+        push(i1, true)
+        idx.push(base, base + 1, base + 2, base + 1, base + 3, base + 2)
+        idx.push(base, base + 2, base + 1, base + 1, base + 2, base + 3)
+      }
+      for (let r = 0; r < seg; r++) {
+        for (let c = 0; c < seg; c++) {
+          if (!inside(r, c)) continue
+          const a = r * stride + c
+          const b = a + 1
+          const cc = a + stride
+          const d = cc + 1
+          // 只有「这一侧没有相邻格」的边才是真正的边界，内部边不用挂墙
+          if (!inside(r - 1, c)) addEdge(a, b)
+          if (!inside(r, c + 1)) addEdge(b, d)
+          if (!inside(r + 1, c)) addEdge(d, cc)
+          if (!inside(r, c - 1)) addEdge(cc, a)
+        }
+      }
+      if (!idx.length) return null
+      const geometry = new THREE.BufferGeometry()
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3))
+      geometry.setIndex(idx)
+      geometry.computeBoundingSphere()
+      const mesh = new THREE.Mesh(geometry, this._staticSkirtMaterial())
+      mesh.name = `terrain-edit-skirt-${record.id}`
+      return mesh
+    },
+
+    /** 裙边材质（土色，双面）：整块区域共用一份 @private */
+    _staticSkirtMaterial(this: TerrainEditInstance & Record<string, any>) {
+      if (this._skirtMat) return this._skirtMat
+      this._skirtMat = new THREE.MeshBasicMaterial({
+        color: 0x5f5245,
+        side: THREE.DoubleSide,
+        transparent: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1
+      })
+      return this._skirtMat
+    },
+
+    /** 非活动区域共用的材质（无贴图、纯顶点色 + alpha 掩膜） @private */
+    _staticViewMaterial(this: TerrainEditInstance & Record<string, any>) {
+      if (this._staticMat) return this._staticMat
+      this._staticMat = new THREE.MeshBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        alphaTest: 0.02,
+        depthWrite: true,
+        // 与活动区域同样的多边形偏移：两块块面接缝处才不会互相扎穿
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1
+      })
+      return this._staticMat
+    },
+
+    /** 释放一块静态视图 @private */
+    _disposeStaticView(this: TerrainEditInstance & Record<string, any>, id: string) {
+      const view = this._views.get(id)
+      if (!view) return this
+      const mesh = view.mesh
+      if (mesh) {
+        if (mesh.parent) mesh.parent.remove(mesh)
+        if (mesh.geometry) mesh.geometry.dispose()
+      }
+      if (view.skirt) {
+        if (view.skirt.parent) view.skirt.parent.remove(view.skirt)
+        if (view.skirt.geometry) view.skirt.geometry.dispose()
+      }
+      // 每块贴图视图有自己的材质和 map（共享材质 `_staticMat` 不能动）
+      const material = view.material
+      if (material && material !== this._staticMat) {
+        const map = material.map
+        material.dispose()
+        if (map && map.dispose) map.dispose()
+      }
+      if (view.textureSize) {
+        this._texturedPixels = Math.max(0, (this._texturedPixels || 0) - view.textureSize)
+      }
+      this._views.delete(id)
+      const queued = this._bakeQueue.indexOf(id)
+      if (queued >= 0) this._bakeQueue.splice(queued, 1)
+      return this
+    },
+
+    /** 清空全部静态视图（换场景 / 销毁时） @private */
+    _disposeAllStaticViews(this: TerrainEditInstance & Record<string, any>) {
+      this._bakeQueue.length = 0
+      for (const id of Array.from(this._views.keys())) this._disposeStaticView(id)
+      this._texturedPixels = 0
+      if (this._viewBakes) this._viewBakes.clear()
+      if (this._staticViewRoot) {
+        if (this._staticViewRoot.parent) this._staticViewRoot.parent.remove(this._staticViewRoot)
+        this._staticViewRoot = null
+      }
+      if (this._staticMat) {
+        this._staticMat.dispose()
+        this._staticMat = null
+      }
+      if (this._skirtMat) {
+        this._skirtMat.dispose()
+        this._skirtMat = null
+      }
+      return this
+    },
+
+    /**
+     * 把非活动区域的洞口轮廓汇总成裁剪环（含各自的地表高度）。
+     *
+     * 每个环上的点必须用它**自己那块**格网的高程：Cesium 的裁剪平面按顶点三维位置
+     * 计算，用错高度洞就会整体平移（见 `_applyTerrainClip` 的注释）。
+     * @private
+     */
+    _collectStaticClipRings(this: TerrainEditInstance & Record<string, any>) {
+      const rings: Array<Array<[number, number, number]>> = []
+      let sig = 5381
+      for (const view of this._views.values()) {
+        const grid: any = view.grid
+        if (!grid) continue
+        // 不变量：**洞底下必须是真能画出来的块面**。只读视图的网格只要还挂在场景里
+        // 且可见，就按它挖洞——顶点色阶段的块面同样兜得住洞口（掩膜 alpha>0 的格子
+        // 恰好盖在洞口上）。网格被摘掉 / 不可见时保留原地形，绝不透空（「黑板」）。
+        // 早先这里还要求「已带贴图」，结果贴图烘焙排队的窗口里挖不了洞，用户刷出的
+        // 坑被恢复的原地形整个盖住（「加第二个区域后第一个区域不见了」）。
+        const mesh = view.mesh
+        if (!mesh || !mesh.parent || !mesh.visible) continue
+        sig = Math.imul(sig ^ (view.version | 0), 16777619)
+        const b = grid.bounds
+        const stride = grid.stride
+        for (const ring of view.clipRings || []) {
+          if (!ring || ring.length < 3) continue
+          const pts: Array<[number, number, number]> = []
+          for (const pair of ring) {
+            const col = pair[0]
+            const row = pair[1]
+            const lng = b.minLng + col * grid.dLng
+            const lat = b.minLat + row * grid.dLat
+            const h = grid.base[row * stride + col]
+            pts.push([lng, lat, Number.isFinite(h) ? h : 0])
+          }
+          if (pts.length < 3) continue
+          rings.push(pts)
+          sig = Math.imul(sig ^ pts.length, 16777619)
+        }
+      }
+      return { rings, sig: sig | 0 }
+    },
+
     /**
      * 计算「编辑区域掩膜」：只有真正被刷动过的格网附近才显示 three 网格。
      *
@@ -3634,10 +5505,13 @@ export function createTerrainEditModule() {
         inside: grid.inside,
         eps: EDIT_EPS,
         padCells: EDIT_MASK_PAD_CELLS,
-        fadeCells: EDIT_MASK_FADE_CELLS,
+        // 与别的区域相邻时只用 1 格渐隐：两侧各留 2 格半透明会在缝上叠成一条
+        // 透底带（底下地形已被统一裁剪挖掉）。判定见 `_fadeCellsFor`。
+        fadeCells: this._fadeCellsFor(this._regions.get(this._regionId || DEFAULT_REGION_ID)),
         clipInsetCells: EDIT_MASK_CLIP_INSET,
-        // 块最外圈是羽化带（半透明），那里不显示也不挖洞，否则洞会挖到羽化带上透空
-        marginCells: Math.max(1, Math.ceil(this._clipInsetMeters() / cellM)),
+        // 块最外圈是羽化带（半透明），那里不显示也不挖洞，否则洞会挖到羽化带上透空。
+        // 多区域时这条规则反过来要关掉（见 `_maskMarginCells`）：留白会变成黑洞。
+        marginCells: this._maskMarginCells(this._regions.get(this._regionId || DEFAULT_REGION_ID)),
         reuse: this._maskBuffers,
         // 只把这一帧改过的矩形交给掩膜做增量扫描（见 buildEditMask 的 `dirty`）：
         // 全量重扫 600 段格网要 20ms 以上，而拖拽期每 90ms 就要重算一次。
@@ -3654,8 +5528,9 @@ export function createTerrainEditModule() {
       this._updateEditMaskTexture(mask.alpha, grid.stride)
       this._writeEditAlpha(geometry)
       // 掩膜为空时连 draw call 都省掉；有编辑时再打开。
-      // 贴图还在烘的时候例外：此时网格只有顶点色，一打开就是一块异色矩形。
-      if (this._surface && !this._texturePending) this._surface.visible = true
+      // 贴图烘焙中同样保持可见：格子是否显示由 uEditMask 决定，不看贴图到没到
+      //（网格一藏，下面挖的洞就会透出天空）。
+      if (this._surface) this._surface.visible = true
 
       if (!mask.active) {
         this._editClipBounds = null
@@ -3846,9 +5721,29 @@ export function createTerrainEditModule() {
     },
     _syncTerrainClip(this: TerrainEditInstance & Record<string, any>) {
       const bounds = this._editClipBounds
-      const rings: Array<Array<[number, number]>> | null = this._editClipRings || null
-      if (!bounds || !rings || !rings.length) {
-        if (this._clip || this._editClipSig) {
+      // 多区域：活动区域的环按它自己的格网取高，其他区域的环自带高程，
+      // 一起并进同一个裁剪集合 —— Cesium 只有一个 clippingPolygons，
+      // 每块区域各建一个集合会互相覆盖。
+      // 不变量：**洞底下必须有网格**。活动网格不在（重建失败 / 还没建好）时，
+      // 活动区域的环一律不参与裁剪——宁可不挖洞，也不留一块透出天空的洞。
+      const surfaceAlive = !!(this._surface && this._root && !this._disposed)
+      const activeRings: Array<Array<[number, number] | [number, number, number]>> =
+        surfaceAlive && this._editClipRings && this._editClipRings.length ? this._editClipRings : []
+      const statics = this._collectStaticClipRings()
+      const rings = activeRings.length
+        ? activeRings.concat(statics.rings as any)
+        : (statics.rings as any)
+      if (!rings.length) {
+        if (this._ctx.clip || this._editClipSig) {
+          this._editClipSig = 0
+          this._clearTerrainClip()
+        }
+        return this
+      }
+      // 单区域（没有别的块）时行为与旧版完全一致：bounds 必须存在才挖洞
+      if (!activeRings.length && !statics.rings.length) return this
+      if (activeRings.length && !bounds && !statics.rings.length) {
+        if (this._ctx.clip || this._editClipSig) {
           this._editClipSig = 0
           this._clearTerrainClip()
         }
@@ -3867,6 +5762,7 @@ export function createTerrainEditModule() {
           sig = Math.imul(sig ^ Math.round(p[1] * 1e5), 16777619)
         }
       }
+      sig = Math.imul(sig ^ statics.sig, 16777619)
       const sigKey = (sig | 0) === 0 ? 1 : sig | 0
       // 拖拽期限流：重建裁剪集合会让 Cesium 重算整张裁剪纹理、并让地形瓦片重绘。
       // 90ms 一次等于每秒 11 次全量裁剪更新，是拖动时最贵的一笔开销；
@@ -3881,10 +5777,10 @@ export function createTerrainEditModule() {
       }
       // 外部 clear()/setPolygon() 可能已经把裁剪撤掉了，这里用 _clip 兜底判断，
       // 避免签名相同却不再重新挖洞。
-      if (sigKey === this._editClipSig && this._clip) return this
+      if (sigKey === this._editClipSig && this._ctx.clip) return this
       this._editClipSig = sigKey
       this._lastClipAt = now
-      this._applyTerrainClip(bounds, rings)
+      this._applyTerrainClip(bounds || null, rings as any)
       return this
     },
 
@@ -3920,8 +5816,8 @@ export function createTerrainEditModule() {
      */
     _applyTerrainClip(
       this: TerrainEditInstance & Record<string, any>,
-      boundsOverride?: { minLng: number; maxLng: number; minLat: number; maxLat: number },
-      ringOverride?: Array<Array<[number, number]>> | null
+      boundsOverride?: { minLng: number; maxLng: number; minLat: number; maxLat: number } | null,
+      ringOverride?: Array<Array<[number, number] | [number, number, number]>> | null
     ) {
       if (!this._cutTerrain || !this._grid) return this
       const viewer = this._viewer
@@ -3946,7 +5842,7 @@ export function createTerrainEditModule() {
       }
       // 已经设过别人的裁剪：不去覆盖，避免和外部功能互相打架
       const current = globe.clippingPolygons
-      if (current && (!this._clip || current !== this._clip.collection)) return this
+      if (current && (!this._ctx.clip || current !== this._ctx.clip.collection)) return this
 
       // 裁剪多边形必须贴在该处地表高度上，不能放在椭球面（height = 0）。
       //
@@ -3983,7 +5879,11 @@ export function createTerrainEditModule() {
           if (!ring || ring.length < 3) continue
           const positions: any[] = []
           for (const p of ring) {
-            positions.push(Cesium.Cartesian3.fromDegrees(p[0], p[1], clipHeightAt(p[0], p[1])))
+            // 别的区域的环自带高程（用错高度洞会整体平移，见上面的注释）
+            const h = typeof p[2] === 'number' && Number.isFinite(p[2])
+              ? p[2]
+              : clipHeightAt(p[0], p[1])
+            positions.push(Cesium.Cartesian3.fromDegrees(p[0], p[1], h))
           }
           // 首尾重复会被当成退化边，去掉
           if (positions.length > 3) {
@@ -4038,7 +5938,7 @@ export function createTerrainEditModule() {
         const collection = new Cesium.ClippingPolygonCollection({ polygons })
         this._clearTerrainClip()
         globe.clippingPolygons = collection
-        this._clip = { globe, collection }
+        this._ctx.clip = { globe, collection }
         // 地形洞已经挖好，但 three 若没有和 Cesium 共享深度，块面仍会整片盖在地形上：
         // 前景山体挡不住它，看起来还是「贴片」。这里提示一次，方便集成时对齐配置。
         const threeJs: any = this._threeJs
@@ -4062,9 +5962,9 @@ export function createTerrainEditModule() {
      * @private
      */
     _clearTerrainClip(this: TerrainEditInstance & Record<string, any>) {
-      const clip = this._clip
+      const clip = this._ctx.clip
       if (!clip) return this
-      this._clip = null
+      this._ctx.clip = null
       try {
         const globe = clip.globe
         if (globe && !globe.isDestroyed?.() && globe.clippingPolygons === clip.collection) {
@@ -4421,7 +6321,7 @@ export function createTerrainEditModule() {
       if (this._disposed || !this._surface) return this
       this._surfaceDirty = true
       // 已挂逐帧跟随回调：交由本帧合并刷新；否则兜底同步刷一次（overlay 模式无逐帧回调）
-      if (typeof this._followUninstall !== 'function') {
+      if (typeof this._ctx.frameUninstall !== 'function') {
         this._flushSurfaceUpdate()
       }
       return this
@@ -5538,6 +7438,71 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 把烘好的地表贴图**原地**换到当前活动区域上。
+     *
+     * 贴图升级（快档 → 高清档）只换 `material.map` 与 UV，不重建几何体、材质和
+     * program：之前每次升档都走 `_rebuild()`，`_clearMeshes()` 会把材质连同 program
+     * 一起 dispose，融合渲染器上紧接着新网格偶发不渲染 —— 裁剪洞底就透出天空，
+     * 屏幕上是一块带星点的纯黑斑（录屏 0:27~0:45 那块）。顺带也省掉 160 段格网
+     * 每次升档几百毫秒的同步重建卡顿。
+     *
+     * 只有材质还没编进 map 分支（首次贴图前是顶点色材质）时才退回一次完整重建。
+     * @private
+     */
+    _applySurfaceTexture(
+      this: TerrainEditInstance & Record<string, any>,
+      result: any,
+      bounds: { minLng: number; minLat: number; maxLng: number; maxLat: number }
+    ) {
+      this._texture = result
+      this._textureBounds = bounds
+      this._pristineCanvas = null
+      this._pristineSource = null
+      try {
+        const g: any = globalThis as any
+        const cv: any = result && result.canvas
+        const c2 = cv && cv.getContext ? cv.getContext('2d') : null
+        const px = c2 ? c2.getImageData(cv.width >> 1, cv.height >> 1, 1, 1).data : null
+        ;(g.__terrainApplyLog = g.__terrainApplyLog || []).push({
+          at: Date.now(),
+          level: result && result.level,
+          tiles: result && result.tiles,
+          missing: result && result.missing,
+          size: cv ? [cv.width, cv.height] : null,
+          center: px ? [px[0], px[1], px[2], px[3]] : null
+        })
+      } catch (e) {
+        /* debug only */
+      }
+      const mesh = this._surface
+      const geometry = mesh && mesh.geometry
+      const material: any = mesh && mesh.material
+      if (
+        !mesh ||
+        !geometry ||
+        !material ||
+        !material.map ||
+        !material.userData ||
+        !material.userData.terrainUniforms ||
+        !geometry.getAttribute('uv')
+      ) {
+        this._rebuild()
+        this._bakeSurfacePatches()
+        return this
+      }
+      this._updateSurfaceUVs(geometry)
+      const tex: any = this._ensureMapTexture(result.canvas)
+      tex.minFilter = THREE.LinearMipmapLinearFilter
+      tex.magFilter = THREE.LinearFilter
+      tex.generateMipmaps = true
+      tex.anisotropy = this._maxAnisotropy()
+      tex.needsUpdate = true
+      if (material.map !== tex) material.map = tex
+      this._bakeSurfacePatches()
+      return this
+    },
+
+    /**
      * 向影像图层取一块覆盖当前范围的地表贴图
      * @private
      */
@@ -5551,11 +7516,12 @@ export function createTerrainEditModule() {
       }
       const b = this._grid.bounds
       const token = ++this._textureToken
-      // 贴图没就绪前不要让网格用顶点色顶上：那是**一整块矩形色板**，看起来
-      // 就像编辑区被换成了一张完全不同的贴图。等影像贴上（或彻底失败后
-      // 回退顶点色）再放开显示。
+      // 贴图没就绪前**不能把网格藏起来**：裁剪洞是 `_syncTerrainClip` 按掩膜挖的，
+      // 网格一藏，洞底下既没有 Cesium 地形也没有 three 块面，直接透出天空（黑斑）。
+      // 网格可见性完全交给 `uEditMask` 掩膜（没刷过的格子 alpha=0，本来就不显示），
+      // 这里只记状态：贴图没到之前，刷过的格子用顶点色 / 旧贴图顶一会儿，绝不透空。
       this._texturePending = true
-      if (this._surface) this._surface.visible = false
+      this._pendingToken = token
       // ── 烘「整块格网」，不是「编辑区包围盒」 ─────────────────────────────
       //
       // 早先只烘掩膜包围盒 + 40% 余量，想省瓦片、把像素预算都花在看得见的地方。
@@ -5588,59 +7554,114 @@ export function createTerrainEditModule() {
       const texPreset = {
         // 0.45m/像素 ≈ 本地纬度 18 级影像的原始分辨率：一格画布对应一个影像像元，
         // 编辑区和周围影像的锐度、颗粒完全一致（这正是「看起来是同一张图」的前提）。
-        maxSize: Math.min(3072, Math.max(512, Math.round(longSide / 0.45))),
-        maxTiles: 900,
-        metersPerPixel: 0.26
+        maxSize: Math.min(4096, Math.max(512, Math.round(longSide / 0.45))),
+        maxTiles: 1400,
+        metersPerPixel: 0.26,
+        timeoutMs: 60000
       }
-      // 低精度兜底：只取一张覆盖整块的低层级瓦片（约 16m/像素）。糊，但和周围
-      // 是同一套影像 —— 用户先看到「还是那片地表」，而不是一块顶点色色板。
-      // Ion 单张瓦片实测常要 5~8s，所以只请求一张，把等待压到十几秒。
-      const fastPreset = { maxSize: 256, maxTiles: 1, metersPerPixel: 20 }
-      // 中清过渡：十几张瓦片，二十来秒能看出地表纹理，比高清早两分钟。
-      const midPreset = { maxSize: 1024, maxTiles: 24, metersPerPixel: 4.0 }
-      // 先把这张低清同源影像铺上去，用户几秒后就能正常刷。
-      // 中清 / 全分辨率两版放到后台依次烘（见 `_upgradeTexture`）：
-      // 高清要两百多张瓦片、经常一两分钟，绝不能挡在这里。
-      let result = null
-      try {
-        result = await Promise.race([
-          buildImageryTexture(
-            Cesium,
-            list,
-            { minLng, minLat, maxLng, maxLat },
-            fastPreset
-          ),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('取地表贴图超时')), 12000)
-          )
-        ])
-      } catch (e) {
-        console.warn('[terrain-edit] 取地表贴图失败：', e)
-        result = null
-      }
-      // 期间范围又变了 / 已销毁，丢弃这次结果
-      if (token !== this._textureToken || this._disposed) return this
-      if (result) {
+      // 快档直接对齐屏幕影像：`buildImageryTexture` 会优先复用 Cesium 已加载的
+      // 缓存瓦片（与周围同层级、同色调、同锐度，几乎零耗时），没缓存时才联网补。
+      // 早先快档是 512/12 级（约 8~16m/像素，还是另一套更绿的旧影像）：贴到坑里
+      // 就是「整片发绿发糊」，而且各区域卡在不同档位，四个区域四个样。
+      // 快档：层级只求「同色同源、几秒内能出来」。maxTiles 限 220 张，2400~2688m
+      // 这块会自动退到 16 级（约 116+25 张，几秒烘完），3360m 退到 15 级；之前放
+      // 1024 张会选 17 级（529+144 张），限流下二三十秒才出图还常缺几十张。
+      const fastPreset = { maxSize: 2048, maxTiles: 220, metersPerPixel: 0.45, timeoutMs: 16000 }
+      // 切回之前做过只读视图的区域时（它活跃过 → 只读烘过），先直接套用 `_viewBakes`
+      // 里已经烘好的影像；否则又得从 512 占位级重来一遍 —— 那一档被放大后就是
+      // 用户截图里「区域 2 激活后整片发绿发糊」的样子。高清升级仍照常在后台跑。
+      const cachedKey = [minLng, minLat, maxLng, maxLat]
+        .map((v: number) => Number(v).toFixed(6))
+        .join(',')
+      const cachedBake: any =
+        this._viewBakes && this._regionId ? this._viewBakes.get(this._regionId) : null
+      if (cachedBake && cachedBake.key === cachedKey && cachedBake.result) {
         this._texturePending = false
-        this._texture = result
-        // **必须在 `_rebuild()` 之前写**：重建会走 `_refreshEditRegion`，
-        // 那里会拿它和掩膜范围比对，晚一步就自己触发补烘循环。
-        this._textureBounds = { minLng, minLat, maxLng, maxLat }
-        this._pristineCanvas = null
-        this._pristineSource = null
-        this._rebuild()
-        this._bakeSurfacePatches()
+        this._pendingToken = 0
+        this._texRetryCount = 0
+        this._applySurfaceTexture(cachedBake.result, { minLng, minLat, maxLng, maxLat })
         void this._upgradeTexture(
           Cesium,
           list,
           { minLng, minLat, maxLng, maxLat },
-          [midPreset, texPreset],
+          [texPreset],
+          token
+        )
+        return this
+      }
+      // 先把这张低清同源影像铺上去，用户几秒后就能正常刷。
+      // 中清 / 全分辨率两版放到后台依次烘（见 `_upgradeTexture`）：
+      // 高清要两百多张瓦片、经常一两分钟，绝不能挡在这里。
+      let result: any = null
+      // 刚加完新区域 / 切区时，同一时刻常有好几路烘图在打影像服务（限流 429），
+      // 只试一次就退到顶点色，那块编辑区就成了纯灰块。多试一次、错开 800ms。
+      for (let attempt = 0; attempt < 2 && !result; attempt++) {
+        try {
+          result = await Promise.race([
+            buildImageryTexture(
+              Cesium,
+              list,
+              { minLng, minLat, maxLng, maxLat },
+              fastPreset
+            ),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error('取地表贴图超时')), 20000)
+            )
+          ])
+          if (result) {
+            const total = (result.tiles || 0) + (result.missing || 0)
+            const missRatio = total > 0 ? (result.missing || 0) / total : 1
+            // 缺瓦片露底色 / 整张发黑的结果宁可不贴：顶点色只是「没贴图」，
+            // 比一块灰绿补丁或黑斑更不吓人，下一轮重试拿到好图再换上
+            if (missRatio > 0.15 || !this._bakeCanvasUsable(result)) result = null
+          }
+        } catch (e) {
+          console.warn('[terrain-edit] 取地表贴图失败：', e, `(第 ${attempt + 1} 次)`)
+          result = null
+        }
+        if (!result && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 800))
+          if (token !== this._textureToken || this._disposed) break
+        }
+      }
+      // 期间范围又变了 / 已销毁，丢弃这次结果：此时自己已不是最新一路请求，
+      // 但若 `_texturePending` 仍是本路置上的（比如新一路还没开始 / 已被切区清掉），
+      // 必须由这里复位，否则网格会永远停在「贴图没就绪」的状态里。
+      if (token !== this._textureToken || this._disposed) {
+        if (this._pendingToken === token) {
+          this._pendingToken = 0
+          this._texturePending = false
+        }
+        return this
+      }
+      if (result) {
+        this._texturePending = false
+        this._pendingToken = 0
+        this._texRetryCount = 0
+        // 首张贴图必须在 `_rebuild()` 之前写好：重建会走 `_refreshEditRegion`，
+        // 那里会拿它和掩膜范围比对，晚一步就自己触发补烘循环。
+        // 材质已带 map（例如上一档贴图还在 / 切区缓存命中）时原地换图，不重建网格。
+        this._applySurfaceTexture(result, { minLng, minLat, maxLng, maxLat })
+        void this._upgradeTexture(
+          Cesium,
+          list,
+          { minLng, minLat, maxLng, maxLat },
+          [texPreset],
           token
         )
       } else {
-        // 连一张都取不到：恢复顶点色，至少编辑功能还能用。
+        // 连一张都取不到：保持顶点色，至少编辑功能还能用（网格不隐藏，不会透空）。
         this._texturePending = false
+        this._pendingToken = 0
         if (this._surface) this._surface.visible = true
+        // 不能一次失败就永远停在顶点色（整片草绿）：退避后再试，最多 4 次
+        const retries = (this._texRetryCount = (this._texRetryCount || 0) + 1)
+        if (retries <= 8) {
+          setTimeout(() => {
+            if (this._disposed || token !== this._textureToken || !this._useTexture) return
+            void this._requestTexture()
+          }, Math.min(20000, 3000 * retries))
+        }
       }
       return this
     },
@@ -5648,6 +7669,10 @@ export function createTerrainEditModule() {
     /**
      * 后台把低清占位贴图换成全分辨率影像。
      * 高清版要几十张瓦片、限流时可能一两分钟，绝不能挡住用户刷地形。
+     *
+     * 同一时刻只跑一路；期间又来新请求时不再直接丢掉（早先 `if (this._upgrading) return`
+     * 会把切区 / 补烘发起的那一路悄悄跳过，贴图永远停在 256 的占位级），而是记进
+     * `_upgradeReq`，等当前这路收尾后马上接着执行。
      * @private
      */
     async _upgradeTexture(
@@ -5658,31 +7683,81 @@ export function createTerrainEditModule() {
       preset: any,
       token: number
     ) {
-      if (this._upgrading || this._disposed) return this
+      if (this._disposed) return this
+      this._upgradeReq = { Cesium, list, bounds, preset, token }
+      if (this._upgrading) return this
       this._upgrading = true
       try {
-        // 先中清后高清：每一版到了就立刻替换，用户能逐级看到纹理变清楚
-        for (const item of (Array.isArray(preset) ? preset : [preset])) {
-          let result = null
-          try {
-            result = await buildImageryTexture(Cesium, list, bounds, item)
-          } catch (e) {
-            console.warn('[terrain-edit] 地表贴图升级失败：', e)
-            continue
+        while (this._upgradeReq && !this._disposed) {
+          const req = this._upgradeReq
+          this._upgradeReq = null
+          const ok = () => req.token === this._textureToken && !this._disposed
+          if (!ok()) continue
+          const presets: any[] = Array.isArray(req.preset) ? req.preset : [req.preset]
+          const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+          // 先中清后高清：每一版到了就立刻替换，用户能逐级看到纹理变清楚
+          for (const item of presets) {
+            if (!ok()) break
+            let result: any = null
+            // 限流 / 偶发空结果时最多试 3 次（退避 0.8s / 1.6s），
+            // 不能因为一次拿不到就把贴图永远留在 256 的占位级（屏幕上一片糊）。
+            for (let attempt = 0; attempt < 3; attempt++) {
+              if (!ok()) break
+              try {
+                result = await Promise.race([
+                  buildImageryTexture(req.Cesium, req.list, req.bounds, item),
+                  new Promise((_, reject) =>
+                    setTimeout(() => reject(new Error('地表贴图升级超时')), 180000)
+                  )
+                ])
+              } catch (e) {
+                console.warn('[terrain-edit] 地表贴图升级失败：', e, `(第 ${attempt + 1} 次)`)
+                result = null
+              }
+              if (!ok()) break
+              if (result) {
+                const total = (result.tiles || 0) + (result.missing || 0)
+                const missRatio = total > 0 ? (result.missing || 0) / total : 0
+                // 缺瓦片多的结果会把画布底色拼进贴图（灰绿暗斑）：宁可保留旧档也绝不贴上去。
+                // （旧逻辑在最后一次重试时放宽到「缺多少都贴」，限流时等于把一块花补丁钉在屏幕上）
+                if (missRatio > 0.08) {
+                  result = null
+                  if (attempt < 2) await sleep(800 * (attempt + 1))
+                  continue
+                }
+                break
+              }
+              if (attempt < 2) await sleep(800 * (attempt + 1))
+            }
+            if (!ok()) break
+            if (!result) continue
+            if (!this._bakeCanvasUsable(result)) continue
+            const cur: any = this._texture
+            // 期间已经换成同等或更高清的图，就别把分辨率倒退回去；
+            // 同层级但画布更大 / 缺瓦片更少（更完整、更清楚）的图仍然值得替换
+            const curTotal = cur ? (cur.tiles || 0) + (cur.missing || 0) : 0
+            const curMiss = cur && curTotal > 0 ? (cur.missing || 0) / curTotal : 1
+            const newTotal = (result.tiles || 0) + (result.missing || 0)
+            const newMiss = newTotal > 0 ? (result.missing || 0) / newTotal : 1
+            const curPx = cur && cur.canvas ? (cur.canvas.width || 0) * (cur.canvas.height || 0) : 0
+            const newPx = result.canvas ? (result.canvas.width || 0) * (result.canvas.height || 0) : 0
+            const betterLevel = !cur || (result.level || 0) > (cur.level || 0)
+            const sameLevelCleaner =
+              !!cur && result.level === cur.level && newPx > curPx * 1.2 && newMiss <= curMiss + 0.05
+            const sameLevelTighter =
+              !!cur && result.level === cur.level && newMiss + 0.02 < curMiss
+            if (!betterLevel && !sameLevelCleaner && !sameLevelTighter) continue
+            this._applySurfaceTexture(result, req.bounds)
+            console.log(
+              '[terrain-edit] 地表贴图已升级到 level',
+              result.level,
+              `缺瓦片 ${result.missing || 0}/${newTotal}`
+            )
           }
-          if (token !== this._textureToken || this._disposed) return this
-          // 期间已经换成同等或更高清的图，就别把分辨率倒退回去
-          if (!result || (this._texture && this._texture.level >= result.level)) continue
-          this._texture = result
-          this._textureBounds = bounds
-          this._pristineCanvas = null
-          this._pristineSource = null
-          this._rebuild()
-          this._bakeSurfacePatches()
-          console.log('[terrain-edit] 地表贴图已升级到 level', result.level)
         }
       } finally {
         this._upgrading = false
+        this._upgradeReq = null
       }
       return this
     },
@@ -5794,15 +7869,22 @@ export function createTerrainEditModule() {
         this._followVisible = options.followVisible === true
         this._seamDirty = true
       }
-      await this.setPolygon(
-        [
-          [point.lng - dLng, point.lat - dLat],
-          [point.lng + dLng, point.lat - dLat],
-          [point.lng + dLng, point.lat + dLat],
-          [point.lng - dLng, point.lat + dLat]
-        ],
-        { segments, slopeWidth: feather, fillHoles: options.fillHoles }
-      )
+      // setArea 内部会走一遍 setPolygon：那一次的「范围被替换」事件由这里统一发，
+      // 否则一次建区会触发两条 surfacechange，外部模块白重烘一次
+      this._suppressSurfaceEvent = true
+      try {
+        await this.setPolygon(
+          [
+            [point.lng - dLng, point.lat - dLat],
+            [point.lng + dLng, point.lat - dLat],
+            [point.lng + dLng, point.lat + dLat],
+            [point.lng - dLng, point.lat + dLat]
+          ],
+          { segments, slopeWidth: feather, fillHoles: options.fillHoles }
+        )
+      } finally {
+        this._suppressSurfaceEvent = false
+      }
       // setPolygon 会把范围当成「手绘」重置，这里再标回区域模式：
       // 区域是人为划的矩形，不该画边框；导出时也要带上原始参数，便于原样重建
       this._areaMode = true
@@ -5812,6 +7894,8 @@ export function createTerrainEditModule() {
       // 没有编辑时整块网格透明、地形保持原样；有编辑时才挖掉编辑范围底下的地形。
       this._refreshEditRegion(this._surface && this._surface.geometry)
       this._syncTerrainClip()
+      // 新区域建好（或原地重建）：基准面是刚采样出来的，外部烘死的高程全部过期
+      this._emitSurfaceChange('region-create')
       return this
     },
 
@@ -5914,12 +7998,49 @@ export function createTerrainEditModule() {
       return this
     },
 
+    /**
+     * 设置笔刷（鼠标涂抹 + 不带 options 的 `strokeAt()`）写入哪些区域。
+     *
+     * - `'active'`（默认）：只写活动区域，与旧版本一致；
+     * - `'top'`：写落点命中的可见区域中 `zIndex` 最高的那一块（重叠区刷到上层）；
+     * - `'all'`：写落点命中的所有可见区域。
+     * 非活动区域在拖动途中只改高度场，松手（`endStroke`）时统一刷新显示。
+     * @param mode - 路由方式
+     */
+    setStrokeRoute(
+      this: TerrainEditInstance & Record<string, any>,
+      mode: TerrainStrokeRouteMode
+    ): TerrainEditInstance {
+      const next: TerrainStrokeRouteMode =
+        mode === 'top' || mode === 'all' ? mode : 'active'
+      this._strokeRoute = next
+      return this
+    },
+
     /** 开始一次涂抹（记录撤销快照） */
-    beginStroke(this: TerrainEditInstance & Record<string, any>) {
+    beginStroke(
+      this: TerrainEditInstance & Record<string, any>,
+      options?: TerrainStrokeOptions
+    ) {
       if (!this._grid) return this
       this._stroking = true
+      // 不传 options 时用持久路由（默认 'active'）：鼠标左键每次按下都会走这里，
+      // 默认行为与旧版本完全一致，只有显式 setStrokeRoute() 之后才会改道
+      this._strokeMode = options && options.mode ? options.mode : this._strokeRoute || 'active'
       this._strokeBase = new Float32Array(this._grid.current)
       this._strokeTarget = null
+      const activeId: string = this._regionId || DEFAULT_REGION_ID
+      this._strokeStates = new Map()
+      this._strokeStates.set(activeId, {
+        id: activeId,
+        grid: this._grid,
+        base: this._strokeBase,
+        target: null,
+        dirty: false,
+        rect: null,
+        autoTarget: null,
+        active: true
+      })
       this._sprayTick = false
       this._strokeMoved = false
       // 新的一笔第一次落笔就刷新掩膜 / 等高线，不等节流窗口
@@ -5930,66 +8051,195 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 取（或登记）某块区域在本次笔画里的状态。
+     *
+     * 每一块各有一份撤销基准 `base` 与锁定标高 `target`（见 §4.7 的坑）：
+     * 跨区刷时若共用同一个标高，就会拿 A 块的坑底把 B 块整片削平。
+     * 非活动区域第一次被这一笔碰到时，顺手把快照压进它自己的历史栈。
+     * @private
+     */
+    _strokeStateFor(
+      this: TerrainEditInstance & Record<string, any>,
+      regionId: string,
+      grid: TerrainGrid,
+      active: boolean
+    ) {
+      const existing = this._strokeStates.get(regionId)
+      if (existing && existing.grid === grid) return existing
+      let base: Float32Array
+      if (active) {
+        base = this._strokeBase || new Float32Array(grid.current)
+      } else {
+        const record: TerrainRegion | null = this._regions.get(regionId)
+        if (!record) return null
+        base = new Float32Array(grid.current)
+        if (!Array.isArray(record.history)) record.history = []
+        record.history.push(new Float32Array(grid.current))
+        if (record.history.length > MAX_HISTORY) record.history.shift()
+      }
+      const state = {
+        id: regionId,
+        grid,
+        base,
+        target: null as number | null,
+        dirty: false,
+        rect: null as { minRow: number; maxRow: number; minCol: number; maxCol: number } | null,
+        autoTarget: null as number | null,
+        active
+      }
+      this._strokeStates.set(regionId, state)
+      return state
+    },
+
+    /**
      * 在某点落笔（一次涂抹中连续调用即形成轨迹）
+     *
+     * 多区域下按 `options.mode` 路由（缺省 `'active'` = 只写活动区域，与旧版本一致）：
+     * - `'active'`：只把笔刷施加到活动区域的格网；
+     * - `'top'`：取落点命中的可见区域中 `zIndex` 最高的那一块（重叠区刷到上层）；
+     * - `'all'`：所有命中区域都刷；活动区域若在本格网内可刷但多边形精判没命中（贴边格）也补进来。
+     *
+     * 非活动区域在拖动途中只改高度场、不重建视图（避免每帧重烘整块网格），
+     * 收笔时统一落定（`endStroke`）。
      * @param lng - 经度
      * @param lat - 纬度
+     * @param options - 多区域路由参数（`{ mode }`）
      */
-    strokeAt(this: TerrainEditInstance & Record<string, any>, lng: number, lat: number) {
+    strokeAt(
+      this: TerrainEditInstance & Record<string, any>,
+      lng: number,
+      lat: number,
+      options?: TerrainStrokeOptions
+    ) {
       if (!this._grid) return this
-      // 落点不在可编辑区（块外 / 羽化带 / 多边形之外）：一格都不会被写入。
-      // 直接返回，别把「空刷」记成一笔 —— 否则撤销栈里会多出一条什么都没改的记录。
-      if (!this._isBrushablePoint(lng, lat)) {
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) return this
+      const activeId: string = this._regionId || DEFAULT_REGION_ID
+      const mode: TerrainStrokeRouteMode =
+        options && options.mode
+          ? options.mode
+          : this._stroking
+            ? this._strokeMode
+            : this._strokeRoute || 'active'
+      // 落点解析成「这一笔要写哪几块」：块外 / 羽化带 / 多边形之外一块都不命中时直接返回，
+      // 别把「空刷」记成一笔 —— 否则撤销栈里会多出一条什么都没改的记录。
+      const targets: Array<{ id: string; grid: TerrainGrid; active: boolean }> = []
+      if (mode === 'active' || !this._regions.size) {
+        if (this._isBrushablePoint(lng, lat)) {
+          targets.push({ id: activeId, grid: this._grid, active: true })
+        }
+      } else {
+        const hits: TerrainRegion[] = this._recordsAt(lng, lat, true)
+        if (mode === 'top') {
+          const top: TerrainRegion | null = hits.length ? hits[hits.length - 1] : null
+          if (top && top.grid) {
+            const isActive = top.id === activeId && top.grid === this._grid
+            if (!isActive || this._isBrushablePoint(lng, lat)) {
+              targets.push({ id: top.id, grid: top.grid, active: isActive })
+            }
+          }
+        } else {
+          const activeInHits = hits.some((r) => r.id === activeId && r.grid === this._grid)
+          for (const record of hits) {
+            if (!record.grid) continue
+            const isActive = record.id === activeId && record.grid === this._grid
+            if (isActive && !this._isBrushablePoint(lng, lat)) continue
+            targets.push({ id: record.id, grid: record.grid, active: isActive })
+          }
+          // 活动区域的 `inside` 是按顶点栅格化的，贴边一点的位置可能多边形精判不命中；
+          // 这里补进来，别让 'all' 反而比 'active' 少刷一格
+          if (!activeInHits && this._isBrushablePoint(lng, lat)) {
+            targets.push({ id: activeId, grid: this._grid, active: true })
+          }
+        }
+      }
+      if (!targets.length) {
         this._lastStrokeOutOfArea = true
         return this
       }
-      if (!this._stroking) this.beginStroke()
+      this._lastStrokeOutOfArea = false
+      if (!this._stroking) {
+        this.beginStroke(options && options.mode ? { mode: options.mode } : undefined)
+      }
       const brush = this._brush
-      let target = brush.targetHeight
-      if (brush.mode === 'level' && target == null) {
-        // 未指定目标高度时，取「第一次落笔处的地形高度」，符合地形软件的习惯。
-        // 只在本次笔画内有效：抬笔后清掉，否则下一次落笔会以旧目标整平，看着像没反应。
-        target = this._heightAt(lng, lat)
-        this._brush.targetHeight = target
-        this._targetAuto = true
-      }
-      if (brush.mode === 'lower' || brush.mode === 'raise') {
-        const dir: -1 | 1 = brush.mode === 'lower' ? -1 : 1
-        const step = Math.max(0.5, brush.maxDelta)
-        if (this._strokeTarget == null) {
-          // 第一笔：按落笔处高度对齐到「下一级台阶」，整条笔画都锁这个标高。
-          // 拖动时沿途的新地面同样被压到这里，于是刷出来是平底平台 / 沟槽，
-          // 而不是每笔各降一级、坑底跟着原地形起伏的一串碗。
-          this._strokeTarget = benchHeight(this._heightAt(lng, lat) + dir * step, step, dir)
-        } else if (this._sprayTick && !this._strokeMoved) {
-          // 指针停住不动、定时器按拍施加：每拍再走一级，按住才会一层层往下掉。
-          // **拖动期间一律不推进**（`_strokeMoved`）：按着不放拖一条沟时，所有落笔
-          // 必须共用 `_strokeTarget` 这一个标高，沟底才是平的；否则每次手停顿一下
-          // 就多挖一级，拖完地上就是一个越拖越深的天坑。
-          this._strokeTarget += dir * step
-        }
-        // 不再夹深度上限：下沉是「整圈等宽下压」，每拍再降一级、直径始终是 2R，
-        // 夹一个「平底至少剩 30% 半径」的深度只会让用户按到一半突然不动
-        // （那正是「一圈圈往里收、越挖越小」那版留下的限制，已经撤掉）。
-        target = this._strokeTarget
-      }
+      const sprayTick = !!this._sprayTick
       this._sprayTick = false
-      const impact = applyBrush(this._grid, {
-        mode: brush.mode,
-        lng,
-        lat,
-        radius: brush.radius,
-        strength: brush.strength,
-        hardness: brush.hardness,
-        roughness: brush.roughness,
-        maxDelta: brush.maxDelta,
-        strokeLimit: brush.strokeLimit,
-        targetHeight: target == null ? undefined : target,
-        strokeBase: this._strokeBase
-      })
-      if (impact && impact.changed) {
-        this._dirty = true
-        this._markSurfaceRect(impact.minRow, impact.maxRow, impact.minCol, impact.maxCol)
-        this._scheduleSurfaceUpdate()
+      let activeChanged = false
+      for (const target of targets) {
+        const state: any = this._strokeStateFor(target.id, target.grid, target.active)
+        if (!state) continue
+        let goal = brush.targetHeight
+        if (brush.mode === 'level' && goal == null) {
+          // 未指定目标高度时，取「第一次落笔处的地形高度」，符合地形软件的习惯。
+          // 只在本次笔画内有效：抬笔后清掉，否则下一次落笔会以旧目标整平，看着像没反应。
+          if (state.autoTarget == null) {
+            state.autoTarget = this._gridHeightAt(target.grid, lng, lat)
+          }
+          goal = state.autoTarget
+          if (target.active && !this._targetAuto) {
+            this._brush.targetHeight = goal
+            this._targetAuto = true
+          }
+        }
+        if (brush.mode === 'lower' || brush.mode === 'raise') {
+          const dir: -1 | 1 = brush.mode === 'lower' ? -1 : 1
+          const step = Math.max(0.5, brush.maxDelta)
+          if (state.target == null) {
+            // 第一笔：按落笔处高度对齐到「下一级台阶」，整条笔画都锁这个标高。
+            // 拖动时沿途的新地面同样被压到这里，于是刷出来是平底平台 / 沟槽，
+            // 而不是每笔各降一级、坑底跟着原地形起伏的一串碗。
+            state.target = benchHeight(this._gridHeightAt(target.grid, lng, lat) + dir * step, step, dir)
+          } else if (sprayTick && !this._strokeMoved) {
+            // 指针停住不动、定时器按拍施加：每拍再走一级，按住才会一层层往下掉。
+            // **拖动期间一律不推进**（`_strokeMoved`）：按着不放拖一条沟时，所有落笔
+            // 必须共用同一个标高，沟底才是平的；否则每次手停顿一下就多挖一级。
+            state.target += dir * step
+          }
+          // 不再夹深度上限：下沉是「整圈等宽下压」，每拍再降一级、直径始终是 2R，
+          // 夹一个「平底至少剩 30% 半径」的深度只会让用户按到一半突然不动
+          // （那正是「一圈圈往里收、越挖越小」那版留下的限制，已经撤掉）。
+          goal = state.target
+        }
+        const impact = applyBrush(target.grid, {
+          mode: brush.mode,
+          lng,
+          lat,
+          radius: brush.radius,
+          strength: brush.strength,
+          hardness: brush.hardness,
+          roughness: brush.roughness,
+          maxDelta: brush.maxDelta,
+          strokeLimit: brush.strokeLimit,
+          targetHeight: goal == null ? undefined : goal,
+          strokeBase: state.base
+        })
+        // 老字段始终指向活动区域那一份，外部 / 旧逻辑读到的还是老语义
+        if (target.active) this._strokeTarget = state.target
+        if (impact && impact.changed) {
+          if (target.active) {
+            activeChanged = true
+            this._dirty = true
+            this._markSurfaceRect(impact.minRow, impact.maxRow, impact.minCol, impact.maxCol)
+            this._scheduleSurfaceUpdate()
+          } else {
+            state.dirty = true
+            const prev = state.rect
+            state.rect = prev
+              ? {
+                  minRow: Math.min(prev.minRow, impact.minRow),
+                  maxRow: Math.max(prev.maxRow, impact.maxRow),
+                  minCol: Math.min(prev.minCol, impact.minCol),
+                  maxCol: Math.max(prev.maxCol, impact.maxCol)
+                }
+              : {
+                  minRow: impact.minRow,
+                  maxRow: impact.maxRow,
+                  minCol: impact.minCol,
+                  maxCol: impact.maxCol
+                }
+          }
+        }
+      }
+      if (activeChanged) {
         // 等高线跟着笔迹实时重画（120ms 一次，折中流畅与开销）
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
         if (now - (this._lastContourAt || 0) > CONTOUR_REFRESH_MS) {
@@ -6003,6 +8253,8 @@ export function createTerrainEditModule() {
     /** 结束一次涂抹（落定等高线与统计） */
     endStroke(this: TerrainEditInstance & Record<string, any>) {
       if (!this._stroking) return this
+      // 这一笔到底有没有改动高度场：收笔后 _dirty / _surfaceDirty 会被清掉，先记下来
+      const changed = !!(this._dirty || this._surfaceDirty)
       this._stroking = false
       this._strokeBase = null
       // 抬笔即释放锁定标高，下一笔重新按脚下地形取台阶
@@ -6060,6 +8312,48 @@ export function createTerrainEditModule() {
         if (typeof window !== 'undefined') window.setTimeout(() => this._rebuild(), REBUILD_SETTLE_MS)
         else this._rebuild()
       }
+      // 多区域（M3）：这一笔写到过的非活动区域在这里落定。
+      // 拖动途中它们只改高度场、不重建视图；收笔时统一清薄脊、推进记录版本，
+      // 再由下面的 surfacechange 事件触发 `_syncStaticViews()` 重建只读视图
+      // （视图重建会复用影像烘焙缓存，不会重新去拉瓦片）。
+      const inactiveChanged: string[] = []
+      this._strokeStates.forEach((state: any) => {
+        if (!state || state.active || !state.grid || !state.dirty) return
+        const record: TerrainRegion | null = this._regions.get(state.id)
+        if (!record || record.grid !== state.grid) return
+        let rect = state.rect
+        if (this._options.ridgeCleanup !== false && this._brush && rect) {
+          const brushMode = this._brush.mode
+          if (brushMode === 'lower' || brushMode === 'level') {
+            // 和活动区域收笔同一套薄脊清理；改过就外扩两格（邻格法线 / 明暗跟着变）
+            const relaxed = relaxThinRidges(state.grid, rect)
+            if (relaxed) {
+              rect = {
+                minRow: rect.minRow - 2,
+                maxRow: rect.maxRow + 2,
+                minCol: rect.minCol - 2,
+                maxCol: rect.maxCol + 2
+              }
+            }
+          }
+        }
+        record.grid = state.grid
+        record.version = (Number(record.version) || 0) + 1
+        record.updatedAt = Date.now()
+        inactiveChanged.push(state.id)
+      })
+      this._strokeStates = new Map()
+      // 收笔才算一次「地表变更」：拖拽途中每帧发事件会让道路之类的外部模块疯狂重烘。
+      // 放在最后发，监听者拿到的格网、掩膜、等高线都已经是最终状态。
+      const activeId: string = this._regionId || DEFAULT_REGION_ID
+      const changedIds: string[] = []
+      if (changed) changedIds.push(activeId)
+      for (const id of inactiveChanged) if (changedIds.indexOf(id) < 0) changedIds.push(id)
+      if (changedIds.length) this._emitSurfaceChange('stroke', { regionIds: changedIds })
+      // 区域高度变化只刷新落在这些区域里的贴地绑定（§4.8）：别为一块的改动把全部模型重摆一遍
+      if (inactiveChanged.length && this._surfaceBindings && this._surfaceBindings.size) {
+        this._refreshSurfaceBindings(new Set(inactiveChanged))
+      }
       return this
     },
 
@@ -6101,6 +8395,8 @@ export function createTerrainEditModule() {
       if (!next) {
         this._texture = null
         this._texturePending = false
+        this._pendingToken = 0
+        this._upgradeReq = null
         this._textureBounds = null
         this._disposeSurfaceTextures()
         this._rebuild()
@@ -6445,28 +8741,70 @@ export function createTerrainEditModule() {
 
     /**
      * 拾取射线与「屏幕上真正可见的地表」的交点（编辑块或渲染地形高度场）。
+     *
+     * 多区域（M3）：活动区域 + 所有非活动区域的只读视图一起参与求交，取**最近**的命中。
      * @private
      */
     _pickEditedSurface(
       this: TerrainEditInstance & Record<string, any>,
       ray: any
     ) {
-      const grid: TerrainGrid | null = this._grid
+      if (!Cesium) return null
+      let best: any = null
+      let bestT = Infinity
+      const consider = (hit: any) => {
+        if (!hit) return
+        // 交点在射线方向上的投影（= 沿射线走了多远）：谁小谁近
+        const p = Cesium.Cartesian3.fromRadians(hit.longitude, hit.latitude, hit.height)
+        const t =
+          (p.x - ray.origin.x) * ray.direction.x +
+          (p.y - ray.origin.y) * ray.direction.y +
+          (p.z - ray.origin.z) * ray.direction.z
+        if (t < bestT) {
+          bestT = t
+          best = hit
+        }
+      }
+      if (this._grid && this._surface) {
+        consider(this._pickGridCandidate(ray, this._grid, this._surface, true, null))
+      }
+      this._views.forEach((view: any) => {
+        if (!view || !view.grid || !view.mesh || view.mesh.visible === false) return
+        consider(this._pickGridCandidate(ray, view.grid, view.mesh, false, view))
+      })
+      return best
+    },
+
+    /**
+     * 射线与「某一块地形网格」求交。
+     *
+     * `active = true` 时走活动区域的语义（settle 下沉 / 边缘 stitch / followVisible 透明回退到渲染地形）；
+     * 否则按只读视图的语义：网格高度就是 `grid.current`，透明处（alpha < PICK_SHOWN_MIN）
+     * 或被更高 zIndex 区域盖住的地方不算命中。
+     * @private
+     */
+    _pickGridCandidate(
+      this: TerrainEditInstance & Record<string, any>,
+      ray: any,
+      grid: TerrainGrid,
+      mesh: any,
+      active: boolean,
+      view?: any
+    ) {
       const THREE_: any = THREE
-      const surface: any = this._surface
-      if (!grid || !Cesium) return null
+      if (!grid || !mesh || !THREE_) return null
 
       // 只在块的包围球范围里搜索：先算出射线进出球的两个 t，省掉几公里的空走
       let tStart = 1
       let tEnd = 0
       try {
         const scene = this._getScene()
-        const geo = surface && surface.geometry
+        const geo = mesh.geometry
         if (!geo) return null
         if (!geo.boundingSphere) geo.computeBoundingSphere()
         const sphere: any = geo.boundingSphere
-        if (!sphere || !THREE_) return null
-        const centerWorld = surface.localToWorld(new THREE_.Vector3().copy(sphere.center))
+        if (!sphere) return null
+        const centerWorld = mesh.localToWorld(new THREE_.Vector3().copy(sphere.center))
         const origin = scene.getSceneOriginPosition()
         const ox = centerWorld.x + origin.x - ray.origin.x
         const oy = centerWorld.y + origin.y - ray.origin.y
@@ -6508,41 +8846,51 @@ export function createTerrainEditModule() {
         )
       }
 
-      // 求交要对「画出来的那一层」做：块面整体下沉了 sink 米、边缘还缝了
-      // stitch 米，这里也必须用同样的高度，否则平缓视线下落点会偏出几百米
-      const hit = this._marchRaySurface(
-        ray,
-        tStart,
-        tEnd,
-        grid.cellSize,
-        (lng: number, lat: number) =>
-          this._heightAt(lng, lat) - (this._sinkDepth || 0) - this._stitchAt(lng, lat),
-        acceptPoint
-      )
+      // 求交要对「画出来的那一层」做：活动块面整体下沉了 sink 米、边缘还缝了
+      // stitch 米，这里也必须用同样的高度，否则平缓视线下落点会偏出几百米；
+      // 只读视图没有这两项修正，直接用格网高度
+      const heightAt = active
+        ? (lng: number, lat: number) =>
+            this._heightAt(lng, lat) - (this._sinkDepth || 0) - this._stitchAt(lng, lat)
+        : (lng: number, lat: number) => sampleGridHeight(grid, lng, lat)
+      const hit = this._marchRaySurface(ray, tStart, tEnd, grid.cellSize, heightAt, acceptPoint)
       if (!hit) return null
 
-      // 命中的是「透明的块面」：那一带屏幕上看到的是 Cesium 的地形，块只是
-      // 隐形地挡在前面。followVisible 下必须拾真实地形，否则落点会沿射线偏出
-      // 几米到几十米。这里直接沿同一条射线对渲染高度场再求一次交，不再调用
-      // globe.pick —— 后者在低视角 / 有裁剪洞的编辑区上每次要几百毫秒。
-      if (
-        this._followVisible &&
-        this._areaMode &&
-        this._shownAt(Cesium.Math.toDegrees(hit.longitude), Cesium.Math.toDegrees(hit.latitude)) <
-          PICK_SHOWN_MIN
-      ) {
-        const rendered = this._marchRaySurface(
-          ray,
-          tStart,
-          tEnd,
-          grid.cellSize,
-          (lng: number, lat: number) => this._sampleRenderedHeight(lng, lat),
-          acceptPoint
-        )
-        if (!rendered) return null
-        ;(rendered as any).edited = false
-        return rendered
+      if (active) {
+        // 命中的是「透明的块面」：那一带屏幕上看到的是 Cesium 的地形，块只是
+        // 隐形地挡在前面。followVisible 下必须拾真实地形，否则落点会沿射线偏出
+        // 几米到几十米。这里直接沿同一条射线对渲染高度场再求一次交，不再调用
+        // globe.pick —— 后者在低视角 / 有裁剪洞的编辑区上每次要几百毫秒。
+        if (
+          this._followVisible &&
+          this._areaMode &&
+          this._shownAt(Cesium.Math.toDegrees(hit.longitude), Cesium.Math.toDegrees(hit.latitude)) <
+            PICK_SHOWN_MIN
+        ) {
+          const rendered = this._marchRaySurface(
+            ray,
+            tStart,
+            tEnd,
+            grid.cellSize,
+            (lng: number, lat: number) => this._sampleRenderedHeight(lng, lat),
+            acceptPoint
+          )
+          if (!rendered) return null
+          ;(rendered as any).edited = false
+          return rendered
+        }
+        ;(hit as any).edited = true
+        return hit
       }
+
+      // 非活动区域：透明的地方（没刷过 / 让位给上层）不算命中，交给更远的候选 / 真实地形
+      const hitLng = Cesium.Math.toDegrees(hit.longitude)
+      const hitLat = Cesium.Math.toDegrees(hit.latitude)
+      const alpha: Float32Array | null = view && view.alpha ? view.alpha : null
+      if (alpha && this._gridAlphaAt(grid, alpha, hitLng, hitLat) < PICK_SHOWN_MIN) return null
+      // 被更高 zIndex 的可见区域盖住的地方，屏幕上看不到这一块
+      const hits: TerrainRegion[] = this._recordsAt(hitLng, hitLat, true)
+      if (hits.length && view && hits[hits.length - 1].id !== view.id) return null
       ;(hit as any).edited = true
       return hit
     },
@@ -6567,7 +8915,14 @@ export function createTerrainEditModule() {
         // 落点在可编辑区之外（块外 / 羽化带 / 多边形之外）：不落笔。
         // 以前这里照发一笔，`applyBrush` 却一格都写不进去 —— 用户看到「圈跟着鼠标、
         // 按下去毫无反应」，只能一遍遍地点同一处，误以为笔刷坏了。
-        if (!this._isBrushablePoint(hit.lng, hit.lat)) {
+        // 多区域路由（setStrokeRoute('top' | 'all')）下，落在别的可见区域里也算可刷。
+        const route: TerrainStrokeRouteMode = this._strokeRoute || 'active'
+        const inArea =
+          route === 'active'
+            ? this._isBrushablePoint(hit.lng, hit.lat)
+            : this._isBrushablePoint(hit.lng, hit.lat) ||
+              this._recordsAt(hit.lng, hit.lat, true).length > 0
+        if (!inArea) {
           this._lastStrokeOutOfArea = true
           return
         }
@@ -6922,6 +9277,7 @@ export function createTerrainEditModule() {
         this._waterLevel = this._resolveWaterLevel(opts.waterLevel)
       }
       this._rebuild()
+      this._emitSurfaceChange('deform')
       return this
     },
 
@@ -6942,6 +9298,7 @@ export function createTerrainEditModule() {
       this._grid.current = applyTerrainTemplate(this._grid, options)
       this._stepHeight = options.stepHeight && options.stepHeight > 0 ? options.stepHeight : 0
       this._rebuild()
+      this._emitSurfaceChange('template')
       return this
     },
 
@@ -7101,6 +9458,7 @@ export function createTerrainEditModule() {
       if (!this._grid || !this._history.length) return this
       this._grid.current = this._history.pop() as Float32Array
       this._rebuild()
+      this._emitSurfaceChange('undo')
       return this
     },
 
@@ -7126,11 +9484,17 @@ export function createTerrainEditModule() {
       this._polygon = []
       this._polygonHeight = []
       this._history = []
+      // 多区域：`clear()` 的旧语义就是「全清」，区域表跟着一起清空
+      this._regions.clear()
+      this._regionId = null
+      this._disposeAllStaticViews()
       // 掩膜的增量缓冲跟着地块一起丢掉（含「已刷动格」记录）
       this._maskBuffers = null
       this._waterLevel = null
       this._texture = null
       this._texturePending = false
+      this._pendingToken = 0
+      this._upgradeReq = null
       if (this._textureRefitTimer) {
         window.clearTimeout(this._textureRefitTimer)
         this._textureRefitTimer = null
@@ -7147,6 +9511,7 @@ export function createTerrainEditModule() {
       this._areaInfo = null
       this._fillHoles = true
       this._strokeBase = null
+      this._strokeStates = new Map()
       if (this._targetAuto) {
         this._brush.targetHeight = null
         this._targetAuto = false
@@ -7164,6 +9529,7 @@ export function createTerrainEditModule() {
       // 编辑块没了，贴地对象退回真实地形高度，别留在坑底半空中
       this._bindingsDirty = true
       if (this._surfaceBindings && this._surfaceBindings.size) this._refreshSurfaceBindings()
+      this._emitSurfaceChange('clear', { bounds: null })
       return this
     },
 
@@ -7258,6 +9624,10 @@ export function createTerrainEditModule() {
         }
       }
       if (!data || typeof data !== 'object') throw invalid('地形数据为空')
+      // 多区域快照（v2）：一条数据里装 N 块区域，载入后恢复导出的活动区域
+      if (data.version === 2 && Array.isArray(data.regions)) {
+        return this._importAll(data)
+      }
       if (data.kind !== TERRAIN_SNAPSHOT_KIND) {
         throw invalid('不是 TerrainEdit.exportData() 导出的数据')
       }
@@ -7302,6 +9672,9 @@ export function createTerrainEditModule() {
       // 历史属于上一份地形，载入后不该还能撤回去；贴图按新范围重取
       this._history = []
       this._texture = null
+      this._texturePending = false
+      this._pendingToken = 0
+      this._upgradeReq = null
       if (this._textureRefitTimer) {
         window.clearTimeout(this._textureRefitTimer)
         this._textureRefitTimer = null
@@ -7324,6 +9697,8 @@ export function createTerrainEditModule() {
       // 材质要等地表贴图就绪后才能烘焙手绘区域，挂在贴图请求后面
       const textureReady = this._useTexture ? this._requestTexture() : Promise.resolve(this)
       void Promise.resolve(textureReady).then(() => this._restoreMaterials(data.materials))
+      // 整块被替换（范围与高度都换了），按全局变更广播
+      this._emitSurfaceChange('import', { bounds: null })
       return this
     },
 
@@ -7410,6 +9785,7 @@ export function createTerrainEditModule() {
       this._rebuild()
       this._renderBoundary()
       if (this._useTexture) this._requestTexture()
+      this._emitSurfaceChange('import', { bounds: { ...b } })
       return this
     },
 
@@ -7425,37 +9801,125 @@ export function createTerrainEditModule() {
     _sampleSurfaceOnce(
       this: TerrainEditInstance & Record<string, any>,
       lng: number,
-      lat: number
+      lat: number,
+      fallback: 'rendered' | 'none' = 'rendered',
+      regionId?: string
     ): number | null {
       const grid: TerrainGrid | null = this._grid
+      // 指定区域：只认这一块（它的格网；找不到 / 没有格网就走兜底）
+      if (regionId != null && regionId !== '') {
+        const record: TerrainRegion | null = this._regions.get(regionId)
+        if (record && record.grid) {
+          if (record.grid === grid) return this._sampleActiveGrid(lng, lat, fallback)
+          return this._sampleStaticGrid(record.grid, lng, lat, fallback, this._views.get(record.id))
+        }
+        if (!record && regionId === (this._regionId || DEFAULT_REGION_ID) && grid) {
+          return this._sampleActiveGrid(lng, lat, fallback)
+        }
+        return fallback === 'none' ? null : this._sampleRenderedHeight(lng, lat)
+      }
+      // 不指定区域（旧调用）：按落点路由到可见区域里 zIndex 最高的那一块
+      if (grid && this._regions.size) {
+        const hits: TerrainRegion[] = this._recordsAt(lng, lat, true)
+        const top: TerrainRegion | null = hits.length ? hits[hits.length - 1] : null
+        if (top && top.grid) {
+          if (top.grid === grid) return this._sampleActiveGrid(lng, lat, fallback)
+          return this._sampleStaticGrid(top.grid, lng, lat, fallback, this._views.get(top.id))
+        }
+      }
+      // 没命中任何区域多边形：先按旧行为在活动格网（含 6% 外扩容差带）里采样 ——
+      // 老版本格网范围内一律返回格网高度，这里必须保持一致，否则边缘一圈的取值会变
       if (grid) {
         const height = sampleGridHeight(grid, lng, lat, {
           sink: this._sinkDepth || 0,
           stitch: this._stitch
         })
-        if (height != null) {
-          if (this._followVisible && this._areaMode) {
-            const shown = this._shownAt(lng, lat)
-            if (shown < 0.999) {
-              // 透明的地方按当前渲染地形给高度；半透明过渡带按掩膜比例插值，
-              // 这样从「看得见的地形」到「刷出来的块面」之间不会有个高度断层。
-              const rendered = this._sampleRenderedHeight(lng, lat)
-              const base = sampleGridHeight(grid, lng, lat, { height: grid.base })
-              if (
-                rendered != null &&
-                base != null &&
-                Math.abs(rendered - base) <= SEAM_TRUST_GAP
-              ) {
-                return rendered + (height - rendered) * shown
-              }
-            }
-          }
-          return height
-        }
+        if (height != null) return this._followVisibleBlend(grid, lng, lat, height, this._editAlpha)
       }
       // 格网外 / 还没圈定范围：退回真实地形。它读的是当前 LOD，
       // 会随视角变（同一座山能差一两米），只适合当兜底，不能当编辑后的基准面。
+      // 调用方明确要 `fallback: 'none'` 时就交回 null，由它自己决定怎么兜底。
+      if (fallback === 'none') return null
       return this._sampleRenderedHeight(lng, lat)
+    },
+
+    /**
+     * 活动区域格网取高（老语义：含 settle 下沉、边缘 stitch、透明处插值）。
+     * @private
+     */
+    _sampleActiveGrid(
+      this: TerrainEditInstance & Record<string, any>,
+      lng: number,
+      lat: number,
+      fallback: 'rendered' | 'none'
+    ): number | null {
+      const grid: TerrainGrid | null = this._grid
+      if (!grid) return fallback === 'none' ? null : this._sampleRenderedHeight(lng, lat)
+      const height = sampleGridHeight(grid, lng, lat, {
+        sink: this._sinkDepth || 0,
+        stitch: this._stitch
+      })
+      if (height == null) {
+        // 格网外：兜回落真实地形
+        if (fallback === 'none') return null
+        return this._sampleRenderedHeight(lng, lat)
+      }
+      if (this._followVisible && this._areaMode) {
+        return this._followVisibleBlend(grid, lng, lat, height, this._editAlpha)
+      }
+      return height
+    },
+
+    /**
+     * 非活动区域的取高：格网 `current` 插值（只读视图没有 settle / stitch），
+     * followVisible 时按该区域只读视图的顶点 alpha 与渲染地形插值。
+     * @private
+     */
+    _sampleStaticGrid(
+      this: TerrainEditInstance & Record<string, any>,
+      grid: TerrainGrid | null,
+      lng: number,
+      lat: number,
+      fallback: 'rendered' | 'none',
+      view?: any
+    ): number | null {
+      if (!grid) return fallback === 'none' ? null : this._sampleRenderedHeight(lng, lat)
+      const height = sampleGridHeight(grid, lng, lat)
+      if (height == null) {
+        if (fallback === 'none') return null
+        return this._sampleRenderedHeight(lng, lat)
+      }
+      const alpha: Float32Array | null = view && view.alpha ? view.alpha : null
+      if (alpha) {
+        const shown = this._gridAlphaAt(grid, alpha, lng, lat)
+        if (shown < 0.999) return this._followVisibleBlend(grid, lng, lat, height, alpha)
+      }
+      return height
+    },
+
+    /**
+     * 「看得见的那层地表」插值：透明处取渲染地形、半透明过渡带按掩膜比例插值。
+     * 只在 `followVisible` 打开时生效（默认关闭 = 返回真值）。
+     * @private
+     */
+    _followVisibleBlend(
+      this: TerrainEditInstance & Record<string, any>,
+      grid: TerrainGrid,
+      lng: number,
+      lat: number,
+      height: number,
+      alpha: Float32Array | null
+    ): number {
+      if (!this._followVisible) return height
+      // 活动区域只对 `area` 模式做插值（旧行为）；静态区域传进来的 alpha 只有它自己那份
+      const shown = this._gridAlphaAt(grid, alpha, lng, lat)
+      if (shown >= 0.999) return height
+      const rendered = this._sampleRenderedHeight(lng, lat)
+      const base = sampleGridHeight(grid, lng, lat, { height: grid.base })
+      if (rendered != null && base != null && Math.abs(rendered - base) <= SEAM_TRUST_GAP) {
+        return rendered + (height - rendered) * shown
+      }
+      return height
     },
 
     /**
@@ -7477,7 +9941,14 @@ export function createTerrainEditModule() {
       const mode: TerrainSurfaceSampleMode =
         options && options.mode === 'max' ? 'max' : 'bilinear'
       const footprint = Math.max(0, Number(options && options.footprint) || 0)
-      const center = this._sampleSurfaceOnce(lng, lat)
+      const fallback: 'rendered' | 'none' =
+        options && options.fallback === 'none' ? 'none' : 'rendered'
+      // 指定区域：多区域下从某一块取高；不传则按落点路由到 zIndex 最高的可见区域
+      const regionId: string | undefined =
+        options && typeof options.regionId === 'string' && options.regionId
+          ? options.regionId
+          : undefined
+      const center = this._sampleSurfaceOnce(lng, lat, fallback, regionId)
       if (!footprint) return center
 
       // 环绕采样：中心 + 8 个方向。台阶 / 坑壁是高度突变面，单点采样会让宽底座模型
@@ -7499,7 +9970,9 @@ export function createTerrainEditModule() {
         push(
           this._sampleSurfaceOnce(
             lng + Math.cos(angle) * dLng,
-            lat + Math.sin(angle) * dLat
+            lat + Math.sin(angle) * dLat,
+            fallback,
+            regionId
           )
         )
       }
@@ -7536,7 +10009,16 @@ export function createTerrainEditModule() {
         offset: Number.isFinite(offset) ? offset : 0,
         mode: options && options.mode === 'max' ? 'max' : 'bilinear',
         footprint: Math.max(0, Number(options && options.footprint) || 0),
-        height: null
+        height: null,
+        // 多区域（M3）：按落点路由绑定到 zIndex 最高的可见区域（可用 options.regionId 指定）；
+        // 落在所有区域之外时为 null，保持「跟着活动区域 / 真实地形」的旧语义
+        regionId: null
+      }
+      if (typeof options?.regionId === 'string' && options.regionId) {
+        binding.regionId = options.regionId
+      } else {
+        const hits: TerrainRegion[] = this._recordsAt(lng, lat, true)
+        if (hits.length) binding.regionId = hits[hits.length - 1].id
       }
       if (!this._surfaceBindings) this._surfaceBindings = new Map()
       // 同一个模型重复调用只保留一条：避免一帧里被两个绑定来回摆
@@ -7584,13 +10066,21 @@ export function createTerrainEditModule() {
       if (edited) {
         const lng = Cesium.Math.toDegrees(edited.longitude)
         const lat = Cesium.Math.toDegrees(edited.latitude)
-        // 高度统一走 sampleHeight：它含 sink / stitch，与 placeOnSurface 落位用的是同一套值，
-        // 拿射线交点的椭球高会和「画出来的面」差出沉降量，模型就贴不上了。
-        const height = this.sampleHeight(lng, lat)
+        // 高度必须用射线交点自带的椭球高：该点严格在相机射线上，投回屏幕必然在光标
+        // 正下方。之前统一换成 sampleHeight()（格网双线性 + sink/stitch）在台阶立面
+        // 上会和三角形的真实交点差出几米，投回屏幕偏出 8px 阈值，demo 的兜底就退回
+        // globe.pick 打到坑底原来的地形 —— 落点沿视线滑到坑外，画路时取点越画越「飘」。
+        // 这里保证 pickSurface 返回的就是「光标下面那个点」；需要贴地真值时调用方
+        // 另有 sampleHeight。
+        const fallbackHeight = this.sampleHeight(lng, lat)
         return {
           lng,
           lat,
-          height: height == null ? edited.height : height,
+          height: Number.isFinite(edited.height)
+            ? edited.height
+            : fallbackHeight == null
+              ? 0
+              : fallbackHeight,
           // followVisible 下命中透明块面时，交点来自渲染地形高度场而不是编辑块
           edited: edited.edited !== false
         }
@@ -7615,7 +10105,10 @@ export function createTerrainEditModule() {
      * （`_refreshSeam`，只在融合模式的逐帧回调里跑）、以及瓦片加载完成后的补算。
      * @private
      */
-    _refreshSurfaceBindings(this: TerrainEditInstance & Record<string, any>) {
+    _refreshSurfaceBindings(
+      this: TerrainEditInstance & Record<string, any>,
+      onlyRegionIds?: Set<string> | null
+    ) {
       const bindings: Map<any, TerrainSurfaceBinding> | null = this._surfaceBindings
       if (!bindings || !bindings.size) {
         this._bindingsDirty = false
@@ -7630,16 +10123,27 @@ export function createTerrainEditModule() {
       const group = scene && scene.childrenGroup
       if (!scene || !group || typeof scene.positionToWorldVector !== 'function') return this
 
-      this._bindingsDirty = false
+      // 局部刷新（只传了区域集合）：别的区域的绑定原样不动，`_bindingsDirty` 也留着别清
+      const partial = !!(onlyRegionIds && onlyRegionIds.size)
+      if (!partial) this._bindingsDirty = false
       // 逐个调 setObjectPosition 每次都会 updateMatrixWorld(true)：模型一多就是 N 次
       // 全场景遍历。这里先统一刷一次矩阵，再自己换算，绑定数量基本不影响帧率。
       if (typeof scene.updateGroupMatrixWorld === 'function') scene.updateGroupMatrixWorld()
       if (typeof scene.updateMatrixWorld === 'function') scene.updateMatrixWorld(true)
 
       bindings.forEach((binding: TerrainSurfaceBinding) => {
+        if (
+          partial &&
+          onlyRegionIds &&
+          binding.regionId &&
+          !onlyRegionIds.has(binding.regionId)
+        ) {
+          return
+        }
         const height = this.sampleHeight(binding.lng, binding.lat, {
           mode: binding.mode,
-          footprint: binding.footprint
+          footprint: binding.footprint,
+          regionId: binding.regionId || undefined
         })
         binding.height = height
         // 瓦片还没建好、格网外又取不到真实地形：保持原位，等瓦片加载 / 下一帧再补
@@ -7667,28 +10171,28 @@ export function createTerrainEditModule() {
       if (this._disposed) return
       this._disposed = true
       // 先摘掉逐帧跟随回调，避免场景销毁后还在访问已释放的格网
-      if (typeof this._followUninstall === 'function') {
+      if (typeof this._ctx.frameUninstall === 'function') {
         try {
-          this._followUninstall()
+          this._ctx.frameUninstall()
         } catch (err) {
           reportError(err, { scope: 'TerrainEdit.dispose' })
         }
       }
-      this._followUninstall = null
+      this._ctx.frameUninstall = null
       // 摘掉挂起的法线 / 明暗补算定时器，避免销毁后再访问已释放格网
       if (this._normalsTimer) {
         window.clearTimeout(this._normalsTimer)
         this._normalsTimer = null
       }
       this._surfaceDirty = false
-      if (typeof this._tileProgressRemove === 'function') {
+      if (typeof this._ctx.tileProgressRemove === 'function') {
         try {
-          this._tileProgressRemove()
+          this._ctx.tileProgressRemove()
         } catch (err) {
           reportError(err, { scope: 'TerrainEdit.dispose' })
         }
       }
-      this._tileProgressRemove = null
+      this._ctx.tileProgressRemove = null
       // 先收笔并解绑涂抹事件，再把相机操作还给 cesium
       this._destroyBrushHandler()
       this.enableBrush(false)
@@ -7731,6 +10235,8 @@ export function createTerrainEditModule() {
       if (this._surfaceBindings) this._surfaceBindings.clear()
       this._surfaceBindings = null
       this._bindingsDirty = false
+      // 监听者归调用方持有：销毁时只清表，不回调（避免销毁过程中重入）
+      if (this._ctx && this._ctx.listeners) this._ctx.listeners.clear()
     }
   } as unknown as TerrainEditInstance
 
