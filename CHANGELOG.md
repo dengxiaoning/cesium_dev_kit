@@ -6,6 +6,18 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.13.1 - 2026-12-17
+
+### 修复（Fixed）
+
+- ### 修复 Fixed(terrain-edit): 多区域编辑四处体验问题
+  
+  - 首张贴图改为原地换 `map`（材质一开始就编进影像分支 + 1×1 占位白图），不再走整块重建；贴图烘焙支持 `shouldCancel`，切区/新请求立即停止旧瓦片请求，避免多区域并发把影像服务打成 429、一直停在灰色顶点色
+  - 区域模式下 `_renderBoundary()` 同步清掉 three 侧 `terrain-edit-rim` 方框（此前只在下次 `_rebuild()` 才消失）
+  - `Road._positionsFromLngLat()` 支持 `heightProvider.coversRegion()`：编辑区内顶点逐个取真值、不做隔站插值与尖刺回拉；`_roadTouchesBounds()` 改为线段-矩形求交，跨区路段不再漏刷
+  - 拾取 `_pickGridCandidate()` 增加水平足迹 slab 求交裁剪射线区间，多区域 pointermove 不再逐块空跑 384 步
+  - 演示页收笔/增删区域时不再重复触发全量道路重建与延时重贴；高程缓存作废不再拷贝整张 key 数组
+
 ## 1.13.0 - 2026-12-17
 
 ### 新增 / 变更（Added / Changed）

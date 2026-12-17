@@ -1342,7 +1342,7 @@ export function createRoadModule(): RoadConstructor {
       for (const binding of this._vehicles.values()) this._syncVehicleTransform(binding)
     }
 
-    /** 道路控制点的包围盒是否落在这个范围内（按半路宽 + 20m 放宽） @private */
+    /** 道路是否「碰到」这个范围（按半路宽 + 20m 放宽） @private */
     private _roadTouchesBounds(road: RoadState, bounds: RoadLngLatBounds): boolean {
       const points = road && road.points
       if (!points || !points.length) return false
@@ -1365,11 +1365,64 @@ export function createRoadModule(): RoadConstructor {
       const midLat = (minLat + maxLat) / 2
       const padLng =
         padMeters / Math.max(1, 111319.49079327358 * Math.cos((midLat * Math.PI) / 180))
-      return !(
+      // 包围盒先粗筛
+      if (
         maxLng + padLng < bounds.minLng ||
         minLng - padLng > bounds.maxLng ||
         maxLat + padLat < bounds.minLat ||
         minLat - padLat > bounds.maxLat
+      ) {
+        return false
+      }
+      // 控制点包围盒与编辑区相交 ≠ 路面真的经过编辑区：长直路的一段完全可以从
+      // 这块区域里穿过，而两端的控制点都在区外（包围盒互含）。逐段做
+      // 线段-矩形求交，只要有一段落进（放宽后的）范围就算碰到，避免「跨区那一段
+      // 路面不重贴、悬在旧高度上」的部分漂移。
+      const x0 = bounds.minLng - padLng
+      const x1 = bounds.maxLng + padLng
+      const y0 = bounds.minLat - padLat
+      const y1 = bounds.maxLat + padLat
+      const inside = (p: RoadLngLat) => p.lng >= x0 && p.lng <= x1 && p.lat >= y0 && p.lat <= y1
+      let prev: RoadLngLat | null = null
+      for (const point of points) {
+        if (!point) continue
+        if (inside(point)) return true
+        if (prev && this._segmentHitsRect(prev, point, x0, x1, y0, y1)) return true
+        prev = point
+      }
+      return false
+    }
+
+    /** Liang–Barsky：线段 ab 是否与轴对齐矩形 [x0,x1]×[y0,y1] 相交 @private */
+    private _segmentHitsRect(
+      a: RoadLngLat,
+      b: RoadLngLat,
+      x0: number,
+      x1: number,
+      y0: number,
+      y1: number
+    ): boolean {
+      const dx = b.lng - a.lng
+      const dy = b.lat - a.lat
+      let t0 = 0
+      let t1 = 1
+      const clip = (p: number, q: number): boolean => {
+        if (Math.abs(p) < 1e-15) return q >= 0
+        const r = q / p
+        if (p < 0) {
+          if (r > t1) return false
+          if (r > t0) t0 = r
+        } else {
+          if (r < t0) return false
+          if (r < t1) t1 = r
+        }
+        return true
+      }
+      return (
+        clip(-dx, a.lng - x0) &&
+        clip(dx, x1 - a.lng) &&
+        clip(-dy, a.lat - y0) &&
+        clip(dy, y1 - a.lat)
       )
     }
 
@@ -2024,27 +2077,69 @@ export function createRoadModule(): RoadConstructor {
 
       // 顶点超过采样预算的长折线：隔 stride 个顶点取一次样，中间顶点沿程线性插值
       // （`stride = 1` 时逐个取样，与旧版完全一致）。
-      const stride = count > ROAD_HEIGHT_SAMPLE_BUDGET ? Math.ceil(count / ROAD_HEIGHT_SAMPLE_BUDGET) : 1
+      //
+      // 例外：外部 heightProvider 可以声明 `coversRegion(lng, lat)` —— 表示这一带
+      // 取高走编辑区格网（纯内存插值，非常便宜）。区内顶点一律逐个取真值：
+      // 隔站取样 + 线性插值会把刷出来的陡坎 / 坑底抹成一条斜直线，路面在
+      // 特征点落在两站之间的那一段就会悬空或埋进土里（「部分点漂移」）。
+      // 采样预算只用来约束区外昂贵的原生地形 / 栅格采样。
+      const provider: any = this._heightProvider
+      const covers =
+        provider && typeof provider.coversRegion === 'function'
+          ? (p: RoadLngLat) => {
+              try {
+                return provider.coversRegion(p.lng, p.lat) === true
+              } catch (e) {
+                return false
+              }
+            }
+          : null
+      const exact: boolean[] = new Array(count).fill(false)
       const heights: Array<number | undefined> = new Array(count)
-      if (stride <= 1) {
-        for (let i = 0; i < count; i++) heights[i] = sampleOne(points[i])
-      } else {
-        const stations: number[] = []
-        for (let i = 0; i < count - 1; i += stride) stations.push(i)
-        stations.push(count - 1)
-        const stationValues = stations.map((idx) => sampleOne(points[idx]))
-        for (let k = 0; k < stations.length; k++) {
-          const a = stations[k]
-          const va = stationValues[k]
-          heights[a] = va
-          if (k === stations.length - 1) break
-          const b = stations[k + 1]
-          const vb = stationValues[k + 1]
-          for (let j = a + 1; j < b; j++) {
-            const t = (j - a) / (b - a)
-            if (va !== undefined && vb !== undefined) heights[j] = va + (vb - va) * t
-            else heights[j] = va !== undefined ? va : vb
+      if (clamp !== 'absolute' && covers) {
+        for (let i = 0; i < count; i++) {
+          if (covers(points[i])) {
+            exact[i] = true
+            heights[i] = sampleOne(points[i])
           }
+        }
+      }
+      let pendingCount = 0
+      for (let i = 0; i < count; i++) if (!exact[i]) pendingCount++
+      const stride =
+        pendingCount > ROAD_HEIGHT_SAMPLE_BUDGET
+          ? Math.ceil(pendingCount / ROAD_HEIGHT_SAMPLE_BUDGET)
+          : 1
+      if (stride <= 1) {
+        for (let i = 0; i < count; i++) if (!exact[i]) heights[i] = sampleOne(points[i])
+      } else {
+        // 连续的非精确段各自按 stride 布站，站间线性插值；精确顶点天然把段断开
+        let i = 0
+        while (i < count) {
+          if (exact[i]) {
+            i++
+            continue
+          }
+          let end = i
+          while (end + 1 < count && !exact[end + 1]) end++
+          const stations: number[] = []
+          for (let j = i; j < end; j += stride) stations.push(j)
+          stations.push(end)
+          const stationValues = stations.map((idx) => sampleOne(points[idx]))
+          for (let k = 0; k < stations.length; k++) {
+            const a = stations[k]
+            const va = stationValues[k]
+            heights[a] = va
+            if (k === stations.length - 1) break
+            const b = stations[k + 1]
+            const vb = stationValues[k + 1]
+            for (let j = a + 1; j < b; j++) {
+              const t = (j - a) / (b - a)
+              if (va !== undefined && vb !== undefined) heights[j] = va + (vb - va) * t
+              else heights[j] = va !== undefined ? va : vb
+            }
+          }
+          i = end + 1
         }
       }
       // 前段整段没采到时用首个有效值回填，避免道路起点被拽到远处
@@ -2060,6 +2155,9 @@ export function createRoadModule(): RoadConstructor {
       if (clamp !== 'absolute' && resolved.length >= 3) {
         const snapshot = resolved.slice()
         for (let i = 1; i < resolved.length - 1; i++) {
+          // 编辑区内逐点取的就是格网真值（不是 LOD 抖动出来的假尖刺），
+          // 深坑底 / 窄陡坎不能被当孤立尖刺拉回坑口高度
+          if (exact[i]) continue
           const prev = snapshot[i - 1]
           const next = snapshot[i + 1]
           const neighbors = Math.abs(prev - next)

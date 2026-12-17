@@ -1153,6 +1153,58 @@ describe('Road M2 沿程绑定', () => {
     road.destroy()
   })
 
+  it('heightProvider.coversRegion：编辑区内的顶点逐个取真值，陡坎不再被隔站插值抹平', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([VALID_ROAD])
+    const [state] = road.getAllRoads()
+    const n = 1000
+    const baseLng = 104.0
+    const step = 0.00005
+    const line = Array.from({ length: n }, (_v, i) => ({ lng: baseLng + i * step, lat: 30.67 }))
+    // 中段挖一个 5 个点的窄坑：隔站（stride=5）采样时正好落在两站之间，插值会把坑抹平
+    const heightAt = (lng: number) => {
+      const idx = (lng - baseLng) / step
+      return idx > 497 && idx < 503 ? 900 : 1000
+    }
+    const provider: any = vi.fn((lng: number) => heightAt(lng))
+    provider.coversRegion = (lng: number) =>
+      lng > baseLng + 450 * step && lng < baseLng + 550 * step
+    road.setHeightProvider(provider)
+    const positions = road._positionsFromLngLat(line, state)
+    expect(positions.length).toBe(n)
+    for (let i = 498; i <= 502; i++) {
+      expect(positions[i].height).toBeCloseTo(900, 3)
+    }
+    expect(positions[100].height).toBeCloseTo(1000, 3)
+    road.destroy()
+  })
+
+  it('控制点都在 bounds 外、但路段穿过编辑区的道路也会重贴', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.setHeightProvider(() => 100)
+    road.applyState([
+      { points: [{ lng: 103.9, lat: 30.7 }, { lng: 104.2, lat: 30.7 }], surface: { width: 8 } }
+    ])
+    const [state] = road.getAllRoads()
+    const spy = vi.spyOn(road, '_renderRoad')
+    // 编辑区在路段中段，两端控制点都在区外
+    road.refreshSurface({
+      bounds: { minLng: 104.0, maxLng: 104.05, minLat: 30.69, maxLat: 30.71 },
+      immediate: true
+    })
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(spy.mock.calls[0][0].id).toBe(state.id)
+    // 真正不相交的范围不触发重贴
+    spy.mockClear()
+    road.refreshSurface({
+      bounds: { minLng: 104.0, maxLng: 104.05, minLat: 30.0, maxLat: 30.01 },
+      immediate: true
+    })
+    expect(spy).not.toHaveBeenCalled()
+    spy.mockRestore()
+    road.destroy()
+  })
+
   it('setSurfacePicker 命中时优先用于取点', () => {
     const road: any = new Road(makeViewer(), makeCesium())
     road.setSurfacePicker(() => ({ lng: 118.5, lat: 31.25, height: 12 }))

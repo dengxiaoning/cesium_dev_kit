@@ -483,7 +483,9 @@ export default defineComponent({
             const maxLng = bounds.maxLng + pad
             const minLat = bounds.minLat - pad
             const maxLat = bounds.maxLat + pad
-            for (const key of Array.from(this.roadHeightCache.keys())) {
+            // 直接遍历 Map 的 key 并原地删（规范允许边遍历边删当前项），
+            // 不再每笔 Array.from 拷一份十几万条的数组再逐个解析。
+            for (const key of this.roadHeightCache.keys()) {
               const comma = key.indexOf(',')
               const lng = Number(key.slice(0, comma))
               const lat = Number(key.slice(comma + 1))
@@ -495,6 +497,9 @@ export default defineComponent({
           // 作废缓存还不够：路面几何还钉在旧高程上。让库按 bounds 把受影响的路
           // 重贴一遍（120ms 合并、单路容错），否则「刷完地形路面不跟着走」——
           // 地形刷低了路面悬空（飘），刷高了路面埋进地里（缩放后路面带消失）。
+          // 这里已经涵盖「收笔 → 按新地表重算道路」，LEFT_UP 里不要再调一次
+          // refreshRoadHeights：setHeightProvider 会把**所有**道路同步重建一遍，
+          // 和这次 refreshSurface 叠在一起，每收一笔就卡两回。
           this.kit?.road.refreshSurface(
             bounds && typeof bounds.minLng === 'number' ? { bounds } : {}
           )
@@ -574,11 +579,8 @@ export default defineComponent({
       // 钉回编辑前的高度（用户反馈的「绘制道路还是会飘」的根因）。
       const handler = new Cesium.ScreenSpaceEventHandler(this.viewer.scene.canvas)
       handler.setInputAction(() => {
-        if (this.mode === 'terrain' && this.roads.length) {
-          window.setTimeout(() => {
-            if (this.mode === 'terrain' && this.roads.length) this.refreshRoadHeights()
-          }, 0)
-        }
+        // 收笔后的道路重贴由上面的 surfacechange 监听统一触发（带 bounds、120ms 合并）；
+        // 这里不再调 refreshRoadHeights —— 它会把全部道路同步重建一遍，笔笔都卡。
         this.updateCheck()
       }, Cesium.ScreenSpaceEventType.LEFT_UP)
       this.strokeHandler = handler
@@ -613,7 +615,7 @@ export default defineComponent({
       // 抬 0.35m 视觉上察觉不到，却能让路面稳定压在地表之上。
       const surfaceLift = 0.35
       // 两个关键注入：高程来源 + 地表拾取都指向地形编辑器，而不是 Cesium 的原生地形
-      this.kit.road.setHeightProvider((lng: number, lat: number) => {
+      const heightProvider: any = (lng: number, lat: number) => {
         const key = `${lng.toFixed(6)},${lat.toFixed(6)}`
         // 缓存优先：拖一次路宽滑块会连续触发几十次 _renderRoad，
         // 每条路 3000+ 采样点若每次都走 globe.getHeight（~1.3 ms/点）就是几十秒的同步阻塞。
@@ -637,7 +639,21 @@ export default defineComponent({
           return native + surfaceLift
         }
         return undefined
-      })
+      }
+      // 告诉道路：落在编辑区格网里的点取高是纯内存插值（便宜），道路对区内顶点
+      // 必须逐个取真值，不能隔站线性插值 —— 否则刷出来的陡坎 / 坑底落在两站之间
+      // 的那一段路面会悬空或埋土（「部分点漂移」）。区外仍走 200 点采样预算。
+      heightProvider.coversRegion = (lng: number, lat: number) => {
+        for (const region of this.regions) {
+          const b = region.bounds
+          if (!b) continue
+          if (lng >= b.minLng && lng <= b.maxLng && lat >= b.minLat && lat <= b.maxLat) {
+            return true
+          }
+        }
+        return false
+      }
+      this.kit.road.setHeightProvider(heightProvider)
       this.kit.road.setSurfacePicker((position: { x: number; y: number }) =>
         this.pickSurfaceAt(position)
       )
@@ -903,10 +919,8 @@ export default defineComponent({
         this.refreshRegions()
         this.syncBrush()
         this.terrainEdit.enableBrush(this.mode === 'terrain')
-        // 新区域进来了：道路按新地表重算，并等瓦片精化后再贴两次
-        this.refreshRoadHeights()
-        this.followRoadsSoon(400)
-        this.followRoadsSoon(1200)
+        // 新区域进来了：道路重贴由 surfacechange（region-create，带新区域 bounds）统一触发，
+        // 这里不再 refreshRoadHeights / followRoadsSoon —— 那会把全部道路同步重建三四遍
         this.error = ''
         this.tip = `${tip}（${view.size} m），原有区域的编辑全部保留；点区域行可切回别的块`
       } catch (err) {
@@ -1111,8 +1125,7 @@ export default defineComponent({
         }
         this.syncBrush()
         te.enableBrush(this.mode === 'terrain')
-        this.refreshRoadHeights()
-        this.followRoadsSoon(400)
+        // region-remove 的 surfacechange 会清缓存并让道路全部重贴，这里不再重复
         this.tip = `已删除 ${region.name}，当前活动区域：${te.getActiveRegion() || '—'}`
       } catch (err) {
         this.error = '删除区域失败：' + this.errText(err)

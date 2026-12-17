@@ -27,6 +27,12 @@ export interface TerrainTextureOptions {
   maxTiles?: number
   /** 整张烘焙的时间预算（毫秒），到点后不再等剩余瓦片，带着已有结果返回，默认 60000 */
   timeoutMs?: number
+  /**
+   * 取消探针：返回 true 时立刻停止再发新瓦片请求，整张烘焙返回 null。
+   * 切区 / 重建区域 / 新的贴图请求到来时旧的一路必须让路，否则多块区域的
+   * 烘焙同时在跑，把影像服务打成 429，谁也拿不到图（编辑区一直灰块）。
+   */
+  shouldCancel?: () => boolean
 }
 
 export interface TerrainTextureResult {
@@ -234,6 +240,13 @@ export async function buildImageryTexture(
   const TILE_TIMEOUT = 10000
   const budgetMs = Math.max(1500, options.timeoutMs ?? 60000)
   const deadline = Date.now() + budgetMs
+  const cancelled = () => {
+    try {
+      return typeof options.shouldCancel === 'function' && options.shouldCancel() === true
+    } catch (e) {
+      return false
+    }
+  }
   const centerLat = (bounds.minLat + bounds.maxLat) / 2
   const widthMeters = dLng * 111319.49 * Math.cos((centerLat * Math.PI) / 180)
   const heightMeters = dLat * 111319.49
@@ -328,6 +341,7 @@ export async function buildImageryTexture(
     isBase: boolean,
     levelCap?: number
   ) => {
+    if (cancelled()) return { ok: 0, bad: 0, level: 0, skipped: true }
     const provider = entry.provider
     const alpha = Math.min(1, Math.max(0, entry.alpha))
     const scheme = provider.tilingScheme
@@ -488,7 +502,7 @@ export async function buildImageryTexture(
     // 直接把天地图打成 429，整块贴图全是缺口）。
     let cursor = 0
     const worker = async (attempts: number) => {
-      while (cursor < tasks.length && !dead && Date.now() < deadline) {
+      while (cursor < tasks.length && !dead && !cancelled() && Date.now() < deadline) {
         const task = tasks[cursor++]
         await drawTile(task, attempts)
       }
@@ -499,24 +513,26 @@ export async function buildImageryTexture(
     await Promise.all(
       Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker(2))
     )
+    if (cancelled()) return { ok: 0, bad: 0, level, skipped: true }
     // 到点还没轮到的瓦片也算失败（缺口），不阻塞返回
     bad += tasks.length - cursor
     // 第二遍「补漏」：第一遍剩下的缺口逐张错峰重试（并发 2 + 间隔 80ms）。
     // 40 多张 429 缺口的补取耗时几秒，但能把画布底色（#6b6f5f 灰绿块）彻底补掉；
     // 旧逻辑对缺口只重试一次就带着灰绿补丁交付，屏幕上就是一块块发绿的补丁。
-    for (let pass = 0; pass < 3 && pending.length && Date.now() < deadline && !(ok === 0 && bad >= 6); pass++) {
+    for (let pass = 0; pass < 3 && pending.length && !cancelled() && Date.now() < deadline && !(ok === 0 && bad >= 6); pass++) {
       const retry = pending.splice(0, pending.length)
       bad = Math.max(0, bad - retry.length)
       dead = false
       let processed = 0
-      for (let i = 0; i < retry.length && !dead && Date.now() < deadline; i += 2) {
+      for (let i = 0; i < retry.length && !dead && !cancelled() && Date.now() < deadline; i += 2) {
         const slice = retry.slice(i, i + 2)
         processed += slice.length
         await Promise.all(slice.map((task) => drawTile(task, 1)))
-        if (i + 2 < retry.length && !dead) await new Promise((r) => setTimeout(r, 80))
+        if (i + 2 < retry.length && !dead && !cancelled()) await new Promise((r) => setTimeout(r, 80))
       }
       // 预算用完 / 整层被限流时没来得及补的，仍算缺口
       bad += retry.length - processed
+      if (cancelled()) return { ok: 0, bad: 0, level, skipped: true }
       if (processed < retry.length) break
     }
     dbg.ok = ok
@@ -534,9 +550,11 @@ export async function buildImageryTexture(
   // 自下而上叠：跟 Cesium 的合成顺序一致，最上层最后画，透明度也照搬
   let layerIndex = 0
   for (const entry of list) {
+    if (cancelled()) return null
     const isBase = layerIndex === 0
     layerIndex++
     let res: any = await drawLayer(entry, isBase)
+    if (cancelled()) return null
     // 黑瓦片占比过高（>12%）说明该层级超出影像可用最大级别：降一级重烘，
     // 最多降 2 级。典型场景：Bing 在 2400m 区域 z18 大片回黑（200/529），
     // 降回 z17 就全是正常影像，缺口与灰底补丁随之消失。

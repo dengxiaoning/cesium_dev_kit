@@ -4165,8 +4165,17 @@ export function createTerrainEditModule() {
         this._draftSource.entities.remove(this._boundaryEntity)
       }
       this._boundaryEntity = null
-      // 笔刷区域是人为划的矩形，画出来像「贴片」，不显示
-      if (this._areaMode) return
+      // 笔刷区域是人为划的矩形，画出来像「贴片」，不显示。
+      // 注意：`setArea()` 内部先走 `setPolygon()`（那一拍 `_areaMode` 还是 false，
+      // `_rebuild()` → `_buildRim()` 已经把 three 的 LineLoop 边框建出来了），
+      // 等 `setArea()` 再把 `_areaMode` 置 true 时这里只拆了 Cesium 折线、
+      // 没管 three 的 rim，结果那条青色方框要等到下一次整块重建（往往是几十秒后
+      // 首次贴图落地触发 `_rebuild()`）才消失。这里顺手让 `_buildRim()` 再跑一次：
+      // 它会先拆旧 rim，再因 `_areaMode` 提前返回。
+      if (this._areaMode) {
+        this._buildRim()
+        return
+      }
       const source = this._ensureDraftSource()
       const positions = this._polygon.map((p: TerrainLngLat) =>
         Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0)
@@ -4567,7 +4576,18 @@ export function createTerrainEditModule() {
       this._baseColors = (geometry.getAttribute('color').array as Float32Array).slice()
       this._bakeShading(geometry)
 
-      const material = this._makeSurfaceMaterial(texture && texture.canvas)
+      // 材质从一开始就编进「影像分支」（贴图未到时先挂一张 1×1 白占位图）：
+      // 这样首张贴图落地时只需要原地换 `material.map` + 补 UV，不必再 `_rebuild()`。
+      // 旧逻辑首次贴图必须整块重建（160~224 段格网几百毫秒），贴在笔画中途还会被
+      // `_rebuildPending` 推迟到收笔之后 —— 用户看到的就是「一开始笔刷是一片灰的」。
+      const placeholderCanvas =
+        !(texture && texture.canvas) && this._useTexture ? this._placeholderMapCanvas() : null
+      const material = this._makeSurfaceMaterial(
+        texture && texture.canvas ? texture.canvas : placeholderCanvas || undefined
+      )
+      this._textureColorsReady = useMap
+      // 重建时若已有真贴图，UV 已在上面按 texture.uv 写好，记下范围供后续升档判断
+      this._uvBoundsKey = useMap ? this._textureBoundsKey(this._textureBounds || null) : null
       const mesh = new THREE.Mesh(geometry, material)
       mesh.name = 'terrain-edit-surface'
       // 可见性完全交给掩膜：没刷过的格子 `uEditMask` 采样为 0 → alphaTest 丢弃。
@@ -5080,7 +5100,8 @@ export function createTerrainEditModule() {
       for (let attempt = 0; attempt < 2 && !got; attempt++) {
         if (!alive()) return null
         got = await Promise.race([
-          buildImageryTexture(Cesium, list, bounds, tier),
+          // 取消探针：视图被换掉 / 删除后，在途的这一路立刻停止再发瓦片请求
+          buildImageryTexture(Cesium, list, bounds, { ...tier, shouldCancel: () => !alive() }),
           new Promise((_, reject) =>
             setTimeout(() => reject(new Error('区域贴图超时')), timeoutMs)
           )
@@ -6877,6 +6898,71 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 1×1 白色画布占位图（地表材质一开始就编进影像分支用）。
+     *
+     * 只在浏览器环境里建（SSR / 单测没有 document 时返回 null，退回旧的
+     * 「无 map 材质 → 首次贴图再重建」路径）。
+     * @private
+     */
+    _placeholderMapCanvas(this: TerrainEditInstance & Record<string, any>) {
+      if (this._placeholderCanvas) return this._placeholderCanvas
+      try {
+        const doc: any = (globalThis as any).document
+        if (!doc || typeof doc.createElement !== 'function') return null
+        const cv: any = doc.createElement('canvas')
+        cv.width = 1
+        cv.height = 1
+        const ctx = cv.getContext && cv.getContext('2d')
+        if (!ctx) return null
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, 1, 1)
+        this._placeholderCanvas = cv
+        return cv
+      } catch (e) {
+        return null
+      }
+    },
+
+    /** 贴图范围签名：相同范围（仅分辨率升级）UV 不变，不用重写几万个顶点 @private */
+    _textureBoundsKey(bounds: any) {
+      if (!bounds) return ''
+      return [bounds.minLng, bounds.minLat, bounds.maxLng, bounds.maxLat]
+        .map((v: number) => Number(v).toFixed(6))
+        .join(',')
+    },
+
+    /**
+     * 按当前 `_texture.uv` 把影像 UV 写满整块格网（不做弧长展开）。
+     *
+     * 只替换 `map` 不重建几何时，UV 还是占位阶段的 0 —— 必须补一遍，
+     * 否则整块都采样贴图的 (0,0) 那个像素。
+     * @private
+     */
+    _fillSurfaceUVs(this: TerrainEditInstance & Record<string, any>, geometry?: any) {
+      const geo = geometry || (this._surface && this._surface.geometry)
+      const texture = this._texture
+      const grid: TerrainGrid | null = this._grid
+      if (!geo || !texture || typeof texture.uv !== 'function' || !grid) return this
+      const uvAttr = geo.getAttribute('uv')
+      if (!uvAttr) return this
+      const arr = uvAttr.array as Float32Array
+      const { bounds, stride, segments, dLng, dLat } = grid
+      for (let row = 0; row <= segments; row++) {
+        const lat = bounds.minLat + row * dLat
+        const rowBase = row * stride
+        for (let col = 0; col <= segments; col++) {
+          const lng = bounds.minLng + col * dLng
+          const pair = texture.uv(lng, lat)
+          const i = rowBase + col
+          arr[i * 2] = pair[0]
+          arr[i * 2 + 1] = pair[1]
+        }
+      }
+      uvAttr.needsUpdate = true
+      return this
+    },
+
+    /**
      * 载入材质贴图，并按地表贴图的规矩设好环绕 / 各向异性 / 色彩空间。
      * @private
      */
@@ -7458,6 +7544,7 @@ export function createTerrainEditModule() {
       this._textureBounds = bounds
       this._pristineCanvas = null
       this._pristineSource = null
+      const boundsKey = this._textureBoundsKey(bounds)
       try {
         const g: any = globalThis as any
         const cv: any = result && result.canvas
@@ -7489,6 +7576,18 @@ export function createTerrainEditModule() {
         this._rebuild()
         this._bakeSurfacePatches()
         return this
+      }
+      // 首次贴图落地：材质从一开始就挂着占位白图，这里要做的只是
+      // ① 补 UV；② 顶点色从岩土色板刷成白色底（图 × 明暗）；③ 原地换 map。
+      // 全程不重建几何 / 材质，笔画中途贴图到了也能立刻换上。
+      if (this._uvBoundsKey !== boundsKey) {
+        this._fillSurfaceUVs(geometry)
+        this._uvBoundsKey = boundsKey
+      }
+      if (!this._textureColorsReady) {
+        if (this._baseColors) this._baseColors.fill(1)
+        this._textureColorsReady = true
+        this._bakeShading(geometry)
       }
       this._updateSurfaceUVs(geometry)
       const tex: any = this._ensureMapTexture(result.canvas)
@@ -7598,12 +7697,13 @@ export function createTerrainEditModule() {
       for (let attempt = 0; attempt < 2 && !result; attempt++) {
         try {
           result = await Promise.race([
-            buildImageryTexture(
-              Cesium,
-              list,
-              { minLng, minLat, maxLng, maxLat },
-              fastPreset
-            ),
+            // 取消探针：切区 / 新的贴图请求进来后旧的一路立刻停发瓦片。
+            // 不取消的话旧区域那几百张瓦片还在后台跑，和新区域抢限流窗口，
+            // 结果是所有区域一起 429、一起停在灰色顶点色。
+            buildImageryTexture(Cesium, list, { minLng, minLat, maxLng, maxLat }, {
+              ...fastPreset,
+              shouldCancel: () => token !== this._textureToken || this._disposed
+            }),
             new Promise((_, reject) =>
               setTimeout(() => reject(new Error('取地表贴图超时')), 20000)
             )
@@ -7705,7 +7805,12 @@ export function createTerrainEditModule() {
               if (!ok()) break
               try {
                 result = await Promise.race([
-                  buildImageryTexture(req.Cesium, req.list, req.bounds, item),
+                  buildImageryTexture(req.Cesium, req.list, req.bounds, {
+                    ...item,
+                    // 升档动辄几百张瓦片（60s 预算）：切区 / 新请求一到必须立刻停，
+                    // 否则旧区域的高清档会把新区域的快档拖死在限流里
+                    shouldCancel: () => !ok()
+                  }),
                   new Promise((_, reject) =>
                     setTimeout(() => reject(new Error('地表贴图升级超时')), 180000)
                   )
@@ -8838,6 +8943,45 @@ export function createTerrainEditModule() {
       const north = Cesium.Matrix4.getColumn(enu, 1, new Cesium.Cartesian3())
       const delta = new Cesium.Cartesian3()
       const half = (grid.cellSize * grid.segments) / 2 + grid.cellSize * 2
+      // 水平足迹做一次 slab 求交，把 [tStart, tEnd] 裁到射线真正穿过这块矩形的区间，
+      // 根本没穿过就直接 return。多区域时每个 pointermove 都要对每块区域做一次
+      // 「行进 + 二分」（单块最多 384 步），区域越多鼠标越卡 —— 大头就在这里。
+      {
+        const ox = ray.origin.x - center.x
+        const oy = ray.origin.y - center.y
+        const oz = ray.origin.z - center.z
+        const dx = ray.direction.x
+        const dy = ray.direction.y
+        const dz = ray.direction.z
+        const oe = ox * east.x + oy * east.y + oz * east.z
+        const on = ox * north.x + oy * north.y + oz * north.z
+        const de = dx * east.x + dy * east.y + dz * east.z
+        const dn = dx * north.x + dy * north.y + dz * north.z
+        let tA = tStart
+        let tB = tEnd
+        let miss = false
+        const slab = (o: number, d: number) => {
+          if (Math.abs(d) < 1e-9) {
+            if (Math.abs(o) > half) miss = true
+            return
+          }
+          const t1 = (-half - o) / d
+          const t2 = (half - o) / d
+          if (t1 < t2) {
+            if (t1 > tA) tA = t1
+            if (t2 < tB) tB = t2
+          } else {
+            if (t2 > tA) tA = t2
+            if (t1 < tB) tB = t1
+          }
+          if (tB < tA) miss = true
+        }
+        slab(oe, de)
+        if (!miss) slab(on, dn)
+        if (miss || !(tB > tA)) return null
+        tStart = tA
+        tEnd = tB
+      }
       const acceptPoint = (p: any) => {
         Cesium.Cartesian3.subtract(p, center, delta)
         return (
