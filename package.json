@@ -420,7 +420,7 @@
     "@types/node": "^20.11.0",
     "@types/react": "^19.0.0",
     "@vitejs/plugin-vue": "^1.9.3",
-    "@vitejs/plugin-vue-jsx": "^1.2.0",
+    "@vitejs/plugin-vue-jsx": "^5.1.6",
     "@vitest/coverage-v8": "^2.1.9",
     "@vue/compiler-sfc": "^3.4.32",
     "@vueup/vue-quill": "^1.2.0",
