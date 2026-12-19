@@ -42,8 +42,13 @@ jobs:
       - name: Type check
         run: npm run typecheck
 
+      # tsup 的 dts 在 worker 线程里跑 rollup-plugin-dts，TerrainEdit 等大模块的
+      # 声明合并峰值超过 CI runner 的默认堆上限（ERR_WORKER_OUT_OF_MEMORY），
+      # 显式抬高老生代上限到 4GB（本地实测 ~2GB 会 OOM，4GB 可通过）。
       - name: Build library (ESM/CJS/types)
         run: npm run build:lib
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
 
       - name: Check package exports
         run: npm run check:exports

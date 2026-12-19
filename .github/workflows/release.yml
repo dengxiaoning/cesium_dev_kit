@@ -60,8 +60,11 @@ jobs:
       - name: Type check
         run: npm run typecheck
 
+      # 同 CI：tsup 的 dts worker 合并大模块声明时默认堆上限不够，需抬到 4GB
       - name: Build library
         run: npm run build:lib
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
 
       - name: Check package exports
         run: npm run check:exports
