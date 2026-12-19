@@ -103,6 +103,27 @@ const ROAD_SPIKE_TOLERANCE = 25
  */
 const ROAD_HEIGHT_SAMPLE_BUDGET = 200
 
+/**
+ * 左右边线「横向坡度探针」的采样预算（每条边每帧最多探这么多个站）。
+ *
+ * 旧实现：中心线、左边缘、右边缘各走一遍 `_positionsFromLngLat`，等于每条路把
+ * 地形采样做 3 遍；长路上千点时区域外每点 `globe.getHeight` ~1.3ms，拖一次路宽
+ * 滑块就是几十次全量采样，主线程被钉死。
+ *
+ * 新实现：中心线采样一次并按道路缓存（见 {@link _centerlineCache}）；边线不再
+ * 逐点重采，而是「中心线高程 + 横向坡度 × 半宽」外推。横向坡度只在极少量站点
+ * 采样后沿程线性插值：既保留横坡（否则一边悬空、一边埋土），又不会随路宽变化
+ * 重复全量采样——改路宽时中心线命中缓存，边线只做几何计算，几乎零采样。
+ */
+const ROAD_EDGE_PROBE_BUDGET = 48
+/**
+ * 横向坡度探针的横向距离（米）。
+ *
+ * 取固定值而不是半宽：坡度缓存与路宽解耦，拖路宽时不必重新探测。宽路按比例
+ * 外推，最终仍会被 `clampEdge` 的 maxTilt / maxRise 限幅，不会被拉成竖墙。
+ */
+const ROAD_EDGE_PROBE_METERS = 6
+
 /** 相机跟随配置：true / false，或带朝向、俯仰、距离的对象 */
 export type VehicleFollowConfig = boolean | { heading?: number; pitch?: number; range?: number }
 
@@ -353,6 +374,26 @@ export function createRoadModule(): RoadConstructor {
     // 每条道路上一次成功采到的地表高程（裸高程，不含 heightOffset）。
     // 瓦片没就绪 / 视距拉远导致采样失败时用它兜底，绝不让顶点落到 0 高程。
     private _bakedHeight = new Map<string, number>()
+    /**
+     * 中心线采样结果 + 横向坡度缓存（按道路 id）。
+     *
+     * 一条路的面几何只要「中心线（含高程）+ 横向坡度」就能铺出来，路宽 / 材质变化
+     * 并不改变这两者。拖路宽时命中缓存即可，不必把地形高程重采一遍；地形变化
+     * （refreshSurface / setHeightProvider）或控制点几何变化时才作废。
+     * `key` 由控制点 + clamp / smooth / heightOffset 组成，几何或贴地参数一变自动失效。
+     */
+    private _centerlineCache = new Map<
+      string,
+      { key: string; points: RoadThreePoint[]; crossSlope: number[] }
+    >()
+    /**
+     * 每条道路最近一次建带用的左右边线（已按 maxTilt / maxRise 限幅）。
+     *
+     * 路面带几何是这两条边线之间的线性插值；沿程车辆的高度必须和它同源，
+     * 否则车按「车道点脚下地形」摆、带按「限幅边线插值」摆：横坡陡或路宽大时
+     * 两者能差出十几米，车整个埋进路面带里。
+     */
+    private _bandEdges = new Map<string, { left: RoadThreePoint[]; right: RoadThreePoint[] }>()
 
     // three.js 渲染后端
     private _three: RoadThreeLayer | null = null
@@ -760,6 +801,7 @@ export function createRoadModule(): RoadConstructor {
 
     /** 几何变更后重渲染、刷新手柄并抛出 update */
     private _afterGeometryChange(road: RoadState): void {
+      this._centerlineCache.delete(road.id)
       this._renderRoad(road)
       if (this._selectedId === road.id) this._refreshHandles()
       this._emit({ type: 'update', road: cloneRoadState(road) })
@@ -1268,7 +1310,8 @@ export function createRoadModule(): RoadConstructor {
     setHeightProvider(provider: RoadHeightProvider | null): void {
       this._assertAlive()
       this._heightProvider = typeof provider === 'function' ? provider : null
-      // 高程来源变了，已画道路要重建成逐点高程网格
+      // 高程来源变了，中心线高程缓存全部失效，已画道路要重建成逐点高程网格
+      this._centerlineCache.clear()
       for (const road of this._roads.values()) this._renderRoad(road)
       if (this._selectedId) this._refreshHandles()
       for (const binding of this._vehicles.values()) this._syncVehicleTransform(binding)
@@ -1332,6 +1375,8 @@ export function createRoadModule(): RoadConstructor {
         if (!hit) continue
         // 单条道路重建失败不能拖垮整批：`_renderRoad` 一进来就先删实体，
         // 抛错中断会让这条和后面的道路都停在「已删未建」状态（表现为道路消失）。
+        // 地形变了，这条路的中心线高程缓存作废，下面重建会按新地表重采
+        this._centerlineCache.delete(road.id)
         try {
           this._renderRoad(road)
         } catch (err) {
@@ -1603,6 +1648,14 @@ export function createRoadModule(): RoadConstructor {
       const lanePoints = this._vehiclePathPoints(road, config)
       if (lanePoints.length < 2) return
       const samples = this._threePoints(lanePoints, road)
+      // 沿程高度以路面带表面为准（见 _vehiclePathPoints）：否则宽路 / 陡横坡上车
+      // 按脚下地形摆，会埋进 clampEdge 抬起来的带面里。
+      if ((lanePoints as any).__bandHeights) {
+        for (let i = 0; i < samples.length; i++) {
+          const h = lanePoints[i]?.height
+          if (typeof h === 'number' && Number.isFinite(h)) samples[i].height = h
+        }
+      }
       try {
         this._three.addVehicle({
           id: binding.id,
@@ -1835,6 +1888,8 @@ export function createRoadModule(): RoadConstructor {
       this._removeRoadVehicles(id, false)
       const existed = this._roads.delete(id)
       this._bakedHeight.delete(id)
+      this._bandEdges.delete(id)
+      this._centerlineCache.delete(id)
       this._three?.removeRoad(id)
       if (this._selectedId === id) this._selectedId = null
       this._removeEntity(id)
@@ -1855,6 +1910,8 @@ export function createRoadModule(): RoadConstructor {
       this._roads.clear()
       this._entities.clear()
       this._bakedHeight.clear()
+      this._bandEdges.clear()
+      this._centerlineCache.clear()
       this._selectedId = null
       this._activeIndex = null
       this._pendingSurface = undefined
@@ -1890,6 +1947,7 @@ export function createRoadModule(): RoadConstructor {
           continue
         }
         this._roads.set(validated.state.id, validated.state)
+        this._centerlineCache.delete(validated.state.id)
         this._renderRoad(validated.state)
         // 还原沿程绑定：先取出存档配置，清空后由 attachVehicle 写入规范化副本，避免重复存档
         const savedVehicles = validated.state.vehicles ?? []
@@ -1912,8 +1970,37 @@ export function createRoadModule(): RoadConstructor {
       const oriented = config.reverse ? reversePath(centerline) : centerline
       const offset = laneSideOffset(road.surface?.width, config.lane, config.laneOffset)
       const withLane = laneOffsetPoints(oriented, offset)
-      // 起点里程：把路径旋到指定里程后出发（循环时首尾自然衔接）
-      return rotatePathStart(withLane, config.startOffset ?? 0)
+      // 高度贴「路面带表面」：建带时左右边线各自 clampEdge 限幅、带面是二者线性插值
+      // （见 _renderRoad）。车道点自己脚下采的是地形，横坡陡 / 路宽大时和带面差很多
+      // （46% 横坡 + 67 m 路宽实测差 15 m，车整个埋在带面下）。这里按横向比例在
+      // 限幅后的左右边线高程之间插值，写到 height 上让沿程采样沿用。
+      const edges = this._bandEdges.get(road.id)
+      const n = withLane.length
+      const useEdges = !!edges && n > 0 && edges.left.length === n && edges.right.length === n
+      if (useEdges && edges) {
+        const width = clampWidth(road.surface?.width)
+        // 横向比例 u（离**原中心线**左边线的比例）：
+        // offset 是按「行进方向」的左/右算的（>0 偏左），reverse 时行进方向与原中心线相反，
+        // 先换算回原方向的横向偏移，再落到 0（左边线）~1（右边线）。
+        const lateral = config.reverse ? -offset : offset
+        const u = Math.max(0, Math.min(1, 0.5 - lateral / width))
+        for (let i = 0; i < n; i++) {
+          const j = config.reverse ? n - 1 - i : i
+          const hl = edges.left[j]?.height
+          const hr = edges.right[j]?.height
+          if (
+            typeof hl === 'number' && Number.isFinite(hl) &&
+            typeof hr === 'number' && Number.isFinite(hr)
+          ) {
+            withLane[i].height = hl + (hr - hl) * u
+          }
+        }
+      }
+      // 起点里程：把路径旋到指定里程后出发（循环时首尾自然衔接）。
+      // rotatePathStart 连 height 一起插值搬运，带面高程能跟着转。
+      const rotated = rotatePathStart(withLane, config.startOffset ?? 0)
+      if (useEdges) (rotated as any).__bandHeights = true
+      return rotated
     }
 
     /** 依据道路状态（重）建 corridor 实体 */
@@ -1934,21 +2021,24 @@ export function createRoadModule(): RoadConstructor {
         const mat = state.surface.material
         const width = clampWidth(state.surface.width)
         const half = width / 2
-        const points = this._threePoints(centerline, state)
-        // 边线各点单独采样地表：横坡上只按中心线高度铺面，会一边悬空一边插进山体。
+        // 中心线采样结果按道路缓存：改路宽 / 换材质只重算边线几何，中心线直接命中，
+        // 不再把地形高程逐点重采一遍。
+        const { points, crossSlope } = this._sampleCenterlineCached(state, centerline)
+        // 边线不再各采一遍地形：由中心线高程 + 横向坡度外推。
         // 下坠侧（悬空）封顶 maxTilt；上抬侧（埋入山体）允许更大跟随量 maxRise：
         // 旧实现对称封顶，横坡超过 maxTilt 时上坡边被压进坡里，斜视下路面带被地形
         // 啃成断续虚线。峭壁 / 挖方立面仍会封顶，避免路面被拉成一堵竖墙。
         const maxTilt = Math.min(4, Math.max(1, width * 0.25))
         const maxRise = Math.min(10, Math.max(maxTilt * 2, width * 0.5))
-        const clampEdge = (edge: RoadThreePoint[], center: RoadThreePoint[]): RoadThreePoint[] =>
-          edge.map((p, i) => {
-            const base = center[i]?.height ?? p.height
-            const h = Math.min(base + maxRise, Math.max(base - maxTilt, p.height))
-            return h === p.height ? p : { ...p, height: h }
-          })
-        const left = clampEdge(this._threePoints(laneOffsetPoints(centerline, half), state), points)
-        const right = clampEdge(this._threePoints(laneOffsetPoints(centerline, -half), state), points)
+        const { left, right } = this._buildBandEdges(
+          centerline,
+          points,
+          crossSlope,
+          half,
+          maxTilt,
+          maxRise
+        )
+        this._bandEdges.set(state.id, { left, right })
         this._three.setRoad(state.id, {
           points,
           width,
@@ -1995,6 +2085,130 @@ export function createRoadModule(): RoadConstructor {
 
       const entity = this._roadLayer.entities.add({ id: state.id, corridor })
       this._entities.set(state.id, entity)
+    }
+
+    /**
+     * 中心线采样结果的缓存 key：控制点几何 + 影响高程的贴地参数。
+     *
+     * 刻意不含 `width` / `material`：拖路宽、换材质时 key 不变，直接命中缓存，
+     * 不必把整条路的地形高程再采一遍。
+     */
+    private _centerlineCacheKey(state: RoadState): string {
+      const clamp = state.surface.clamp ?? 'terrain'
+      const smooth = state.surface.smooth
+      const offset = state.surface.heightOffset ?? 0
+      return `${clamp}|${String(smooth)}|${offset}|${JSON.stringify(state.points)}`
+    }
+
+    /**
+     * 取（或采样并缓存）道路中心线 + 横向坡度。
+     *
+     * 中心线采样走 `_threePoints`（内含逐点 / 隔站高程采样与尖刺过滤）；横向坡度
+     * 只按极少量探针估算（见 {@link _computeCrossSlope}），供左右边线外推使用。
+     */
+    private _sampleCenterlineCached(
+      state: RoadState,
+      centerline: RoadLngLat[]
+    ): { points: RoadThreePoint[]; crossSlope: number[] } {
+      const key = this._centerlineCacheKey(state)
+      const cached = this._centerlineCache.get(state.id)
+      if (cached && cached.key === key) return cached
+      const points = this._threePoints(centerline, state)
+      const crossSlope = this._computeCrossSlope(centerline)
+      const entry = { key, points, crossSlope }
+      this._centerlineCache.set(state.id, entry)
+      return entry
+    }
+
+    /**
+     * 估算中心线每个点处的「横向坡度」（米高程 / 米横向距离，沿左手法向为正）。
+     *
+     * 只按 {@link ROAD_EDGE_PROBE_BUDGET} 的预算稀疏取样：每个探针站沿法向 ±
+     * `ROAD_EDGE_PROBE_METERS` 各采一次地表，取高差求坡度；站间线性插值铺满整条路。
+     * 探针距离固定、与路宽无关，所以结果可跨路宽复用——改宽度时只需按新半宽缩放，
+     * 不再触碰地形采样。探针失败处坡度记 0（边线退回中心线高度，仍受 clampEdge 限幅）。
+     */
+    private _computeCrossSlope(centerline: RoadLngLat[]): number[] {
+      const n = centerline.length
+      const slopes: number[] = new Array(n).fill(0)
+      if (n < 2) return slopes
+
+      const stride = Math.max(1, Math.ceil((n - 1) / ROAD_EDGE_PROBE_BUDGET))
+      const stations: number[] = []
+      for (let i = 0; i < n; i += stride) stations.push(i)
+      if (stations[stations.length - 1] !== n - 1) stations.push(n - 1)
+
+      const stationSlopes: number[] = stations.map((i) => {
+        const prev = centerline[Math.max(0, i - 1)]
+        const next = centerline[Math.min(n - 1, i + 1)]
+        const dir = deltaMeters(prev, next)
+        const len = Math.hypot(dir.x, dir.y)
+        if (len < 1e-6) return 0
+        // 左手法向：与 laneOffsetPoints(+offset) 的左边缘方向一致
+        const nx = -dir.y / len
+        const ny = dir.x / len
+        const cur = centerline[i]
+        const plus = offsetMeters(cur, nx * ROAD_EDGE_PROBE_METERS, ny * ROAD_EDGE_PROBE_METERS)
+        const minus = offsetMeters(cur, -nx * ROAD_EDGE_PROBE_METERS, -ny * ROAD_EDGE_PROBE_METERS)
+        const hp = this._sampleHeightAt(plus.lng, plus.lat)
+        const hm = this._sampleHeightAt(minus.lng, minus.lat)
+        if (hp === undefined || hm === undefined) return 0
+        return (hp - hm) / (2 * ROAD_EDGE_PROBE_METERS)
+      })
+
+      for (let k = 0; k < stations.length; k++) {
+        const a = stations[k]
+        const va = stationSlopes[k]
+        slopes[a] = va
+        if (k === stations.length - 1) break
+        const b = stations[k + 1]
+        const vb = stationSlopes[k + 1]
+        for (let j = a + 1; j < b; j++) {
+          const t = (j - a) / (b - a)
+          slopes[j] = va + (vb - va) * t
+        }
+      }
+      return slopes
+    }
+
+    /** 在给定经纬度处同步采一次地表高程（外部 provider 优先，失败回退 Cesium 地形） */
+    private _sampleHeightAt(lng: number, lat: number): number | undefined {
+      let carto: any
+      try {
+        const Cartographic = this._Cesium?.Cartographic
+        if (Cartographic?.fromDegrees) carto = Cartographic.fromDegrees(lng, lat)
+      } catch (err) {
+        carto = undefined
+      }
+      return this._sampleHeight(carto, lng, lat)
+    }
+
+    /**
+     * 由中心线高程 + 横向坡度派生左右边线（不再逐点采样地形）。
+     *
+     * 边线平面位置仍走 `laneOffsetPoints`（与旧实现一致）；高程 = 中心线高程 +
+     * 坡度 × 半宽，再按 maxTilt / maxRise 限幅，避免峭壁处被拉成竖墙。
+     */
+    private _buildBandEdges(
+      centerline: RoadLngLat[],
+      points: RoadThreePoint[],
+      crossSlope: number[],
+      half: number,
+      maxTilt: number,
+      maxRise: number
+    ): { left: RoadThreePoint[]; right: RoadThreePoint[] } {
+      const make = (edgePoints: RoadLngLat[], sign: 1 | -1): RoadThreePoint[] =>
+        edgePoints.map((p, i) => {
+          const base = points[i]?.height ?? 0
+          const slope = crossSlope[i] ?? 0
+          const raw = base + slope * half * sign
+          const height = Math.min(base + maxRise, Math.max(base - maxTilt, raw))
+          return { lng: p.lng, lat: p.lat, height }
+        })
+      return {
+        left: make(laneOffsetPoints(centerline, half), 1),
+        right: make(laneOffsetPoints(centerline, -half), -1)
+      }
     }
 
     /** 外部高程模式：中心线左右偏移出边线，拼成 perPositionHeight 多边形 */
@@ -2980,6 +3194,7 @@ export function createRoadModule(): RoadConstructor {
       this._surfaceRefreshBounds = null
       this._surfaceRefreshIds.clear()
       this._bakedHeight.clear()
+      this._centerlineCache.clear()
       this._destroyHandler()
       this._destroyHandleHandler()
       this._destroyInsertHandler()

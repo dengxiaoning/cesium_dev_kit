@@ -485,6 +485,35 @@ function geoDistanceMeters(a: TerrainLngLat, b: TerrainLngLat): number {
 }
 
 /**
+ * 是否是「纯注记叠加层」—— 天地图 cia / cva / cta 这类只有文字、底图全透明的图层。
+ *
+ * 烘焙地表贴图时把这类图层一起拉进来是**纯亏**的：注记层在编辑区这种小范围里
+ * 绝大多数瓦片是全透明的（`tileKind` 判成 `empty`，画都不画），但请求一张不少 ——
+ * 瓦片量直接翻倍，而天地图单 key 大约 18 并发就回 429，最先被限流的正是它。
+ * 屏幕上底图照常显示、贴图里少几个地名，肉眼几乎无感（可选项
+ * `bakeAnnotationLayers` 能改回旧行为）。
+ *
+ * 判据只看 URL、不猜语义：`/cia_w/`、`/cva_w/`、`?layer=cia` 这类天地图注记路径。
+ * 识别不了的图层照旧参与烘焙 —— 宁可多请求，也不能把正经底图漏掉。
+ */
+const ANNOTATION_LAYER_RE = /\/c[ivt]a(_[wlc])?\/|[?&]layer=c[ivt]a([&#]|$)/i
+
+function imageryLayerUrl(layer: any): string {
+  const p = layer && (layer.imageryProvider || layer.provider || layer)
+  if (!p) return ''
+  const own = p._resource && (p._resource.url || p._resource._url)
+  if (own) return String(own)
+  const inner = p._tileProvider && p._tileProvider._resource
+  const innerUrl = inner && (inner.url || inner._url)
+  if (innerUrl) return String(innerUrl)
+  return String(p.url || p._url || '')
+}
+
+function isAnnotationImageryLayer(layer: any): boolean {
+  return ANNOTATION_LAYER_RE.test(imageryLayerUrl(layer))
+}
+
+/**
  * 载入一张材质贴图，统一成「可以直接 `drawImage`、也能直接当纹理源」的对象。
  *
  * 支持 URL / Blob / File / 图片 / 画布 / ImageBitmap / 已建好的 THREE.Texture。
@@ -1040,6 +1069,16 @@ export interface TerrainEditModuleOptions {
    * 超出的块自动保持顶点色。
    */
   staticViewTexture?: boolean
+  /**
+   * 烘焙地表贴图时是否也把**纯注记叠加层**（天地图 cia / cva / cta 这类）算进来，
+   * 默认 `false`（排除）。
+   *
+   * 注记层在编辑区这种小范围里绝大多数瓦片是全透明的，请求一张不少却几乎画不出
+   * 东西 —— 瓦片量直接翻倍，正是天地图 429 的主要来源（429 → 灰块 + 卡顿）。
+   * 排除后贴图里少几个地名，屏幕上底图照常显示，肉眼基本无感。
+   * 需要把地名也烘进贴图时再传 `true`（要配合更严的并发限制使用）。
+   */
+  bakeAnnotationLayers?: boolean
   /**
    * 编辑块整体下沉的距离（米），默认 `0`。
    *
@@ -1935,6 +1974,16 @@ export function createTerrainEditModule() {
     // 串行是怕多块并发把影像服务一起打到限流，最后全部超时退化成顶点色。
     this._bakeQueue = []
     this._bakeRunning = false
+    // 静态快档并发数：串行队列会让「第 5~9 个区域」逐个等前面的探测 / 重试，
+    // 现由全局 TileGate 统一限流，本地允许 2 路快档并行，谁先拿到图谁先脱灰。
+    this._staticBakeWorkers = 0
+    // 只读视图的高清升档队列：必须等所有快档和活动区贴图都空闲后再跑。
+    // 早先每块快档一落地就立刻串行冲 1024 瓦高清，和后面排队等快档的区域抢
+    // 全局瓦片槽，导致新加的区域长时间全是顶点色灰块。
+    this._staticUpgradeQueue = []
+    this._staticUpgradeRunning = false
+    this._staticUpgradeCurrent = null
+
     // 已贴图视图占掉的像素总数（长 × 宽求和），用来卡 `STATIC_VIEW_PIXEL_BUDGET`
     this._texturedPixels = 0
     // 只读视图的影像烘焙结果缓存（id → { key, result }）：非活动区域被笔刷改过之后
@@ -2322,6 +2371,9 @@ export function createTerrainEditModule() {
       }
       const prevId: string | null = this._regionId
       this._captureRegion(false)
+      // 旧活动区马上要变成只读视图：先把它的影像结果缓存下来，避免新增区域后
+      // 旧区退回顶点色灰块等后台重烘（`_regionId` 还是旧区时调用）
+      this._cacheActiveTexture()
       const record = this._regions.create({ mode })
       this._regions.setActive(record.id)
       this._regionId = record.id
@@ -2517,6 +2569,10 @@ export function createTerrainEditModule() {
     ) {
       if (!record) return this
       if (this._stroking) this._finishStroke()
+      // 离开活动区前先把已经烘好的影像记进只读视图缓存（此时 `_regionId` / `_grid`
+      // 还是旧活动区的，必须在切到目标记录之前存）：下一拍 `_syncStaticViews`
+      // 重建它的只读视图时能立刻复用，不会把整块影像丢掉退回顶点色灰块
+      this._cacheActiveTexture()
       this._regionId = record.id
       this._regions.setActive(record.id)
       const poly = Array.isArray(record.polygon) ? record.polygon : []
@@ -3746,11 +3802,32 @@ export function createTerrainEditModule() {
      * @private
      */
     async _sampleHeights(this: TerrainEditInstance & Record<string, any>, grid: TerrainGrid) {
+      // 采样范围 = 编辑多边形内 + 外沿 2 圈真实地形。
+      // 外沿 2 圈是给网格边界的「自然过渡圈」用的：编辑到区域边缘时，边界顶点
+      // 可以被抬得很高，如果网格到这里就截断，斜视角下会从裁剪洞侧面看到黑色
+      // 背景（虚空）。把外沿真实地形也采出来并渲染成一圈过渡面，就能让抬升面
+      // 自己落回原地形，不再需要难看的土色侧壁裙边。多采 2 圈给法线差分留邻居。
+      const sampleMask = new Uint8Array(grid.vertexCount)
+      const seg = grid.segments
+      const stride = grid.stride
+      for (let row = 0; row <= seg; row++) {
+        for (let col = 0; col <= seg; col++) {
+          const i = row * stride + col
+          if (!grid.inside[i]) continue
+          const r0 = Math.max(0, row - 2)
+          const r1 = Math.min(seg, row + 2)
+          const c0 = Math.max(0, col - 2)
+          const c1 = Math.min(seg, col + 2)
+          for (let r = r0; r <= r1; r++) {
+            for (let c = c0; c <= c1; c++) sampleMask[r * stride + c] = 1
+          }
+        }
+      }
       // 格网顶点数量固定，先全部标成 NaN（未采样），最后再统一补洞。
       // 不能像以前那样用 0 兜底：在海拔 1000m 的山上，一个没采到的点会被当成
       // 海平面，网格里就会垂下一整面「竖直幕布」，看起来和地图完全脱离。
       for (let i = 0; i < grid.vertexCount; i++) {
-        if (grid.inside[i]) grid.base[i] = NaN
+        if (sampleMask[i]) grid.base[i] = NaN
       }
 
       const insideCount = grid.inside.reduce((n, ok) => n + (ok ? 1 : 0), 0)
@@ -3784,7 +3861,7 @@ export function createTerrainEditModule() {
       const cartographics: any[] = []
       const indices: number[] = []
       for (let i = 0; i < grid.vertexCount; i++) {
-        if (!grid.inside[i]) continue
+        if (!sampleMask[i]) continue
         const { lng, lat } = gridLngLat(grid, i)
         cartographics.push(Cesium.Cartographic.fromDegrees(lng, lat))
         indices.push(i)
@@ -3865,8 +3942,8 @@ export function createTerrainEditModule() {
         }
       }
 
-      this._sanitizeHeights(grid)
-      this._fillMissingHeights(grid)
+      this._sanitizeHeights(grid, sampleMask)
+      this._fillMissingHeights(grid, sampleMask)
       // 采样「不报错」不等于「采得准」：provider 刚挂上时 availability 可能只覆盖到很粗的
       // 级别，`sampleTerrain` 会返回一整个粗 LOD 的插值面（900m 范围内几乎是常数）。
       // 判据用「起伏」而不是「绝对高度」：真实山地在粗 LOD 下绝对值本来就会差几十米，
@@ -3984,11 +4061,16 @@ export function createTerrainEditModule() {
      * 交给 `_fillMissingHeights` 用邻域补一个连续的值。
      * @private
      */
-    _sanitizeHeights(this: TerrainEditInstance & Record<string, any>, grid: TerrainGrid) {
+    _sanitizeHeights(
+      this: TerrainEditInstance & Record<string, any>,
+      grid: TerrainGrid,
+      mask?: Uint8Array | null
+    ) {
       const { stride, segments, inside, base } = grid
+      const region = mask || inside
       // 1) 绝对范围：地球陆地高度基本落在这个区间内
       for (let i = 0; i < grid.vertexCount; i++) {
-        if (!inside[i]) continue
+        if (!region[i]) continue
         const h = base[i]
         if (!Number.isFinite(h) || h > HEIGHT_ABS_MAX || h < HEIGHT_ABS_MIN) base[i] = NaN
       }
@@ -3999,7 +4081,7 @@ export function createTerrainEditModule() {
       for (let pass = 0; pass < 2; pass++) {
         const spikes: number[] = []
         for (let i = 0; i < grid.vertexCount; i++) {
-          if (!inside[i]) continue
+          if (!region[i]) continue
           const h = base[i]
           if (!Number.isFinite(h)) continue
           const row = Math.floor(i / stride)
@@ -4013,7 +4095,7 @@ export function createTerrainEditModule() {
               const c = col + dc
               if (c < 0 || c > segments) continue
               const j = r * stride + c
-              if (!inside[j]) continue
+              if (!region[j]) continue
               const v = base[j]
               if (Number.isFinite(v)) neighbors.push(v)
             }
@@ -4037,13 +4119,18 @@ export function createTerrainEditModule() {
      * 极端情况才退回整块平均值。
      * @private
      */
-    _fillMissingHeights(this: TerrainEditInstance & Record<string, any>, grid: TerrainGrid) {
+    _fillMissingHeights(
+      this: TerrainEditInstance & Record<string, any>,
+      grid: TerrainGrid,
+      mask?: Uint8Array | null
+    ) {
       const { stride, segments, inside, base } = grid
+      const region = mask || inside
       let missing: number[] = []
       let validSum = 0
       let validCount = 0
       for (let i = 0; i < grid.vertexCount; i++) {
-        if (!inside[i]) continue
+        if (!region[i]) continue
         if (Number.isFinite(base[i])) {
           validSum += base[i]
           validCount++
@@ -4070,7 +4157,7 @@ export function createTerrainEditModule() {
               const c = col + dc
               if (c < 0 || c > segments) continue
               const j = r * stride + c
-              if (!inside[j] || !Number.isFinite(base[j])) continue
+              if (!region[j] || !Number.isFinite(base[j])) continue
               sum += base[j]
               count++
             }
@@ -4516,7 +4603,9 @@ export function createTerrainEditModule() {
           const b = a + 1
           const c = a + stride
           const d = c + 1
-          if (!(grid.inside[a] && grid.inside[b] && grid.inside[c] && grid.inside[d])) continue
+          // 至少含一个编辑多边形内顶点的格都纳入：多边形边界格会带上外沿一圈真实
+          // 地形顶点，编辑到边界时这圈过渡面把抬升面接回地面，替代难看的裙边封口。
+          if (!(grid.inside[a] || grid.inside[b] || grid.inside[c] || grid.inside[d])) continue
           indices.push(a, c, b, b, c, d)
         }
       }
@@ -4695,9 +4784,12 @@ export function createTerrainEditModule() {
       root.visible = true
       const activeId: string | null = this._regionId
       const records: TerrainRegion[] = this._regions.list()
+      // 按 zIndex 从高到低重建：低层视图要读取「高层实际挖洞轮廓」来做重叠让位，
+      // 必须保证本轮里高层只读视图已经先建好（见 `_higherSuppressionPolys`）。
+      const ordered = records.slice().sort((a, b) => (b.zIndex || 0) - (a.zIndex || 0))
       const seen = new Set<string>()
       let changed = false
-      for (const record of records) {
+      for (const record of ordered) {
         if (!record.visible || record.id === activeId || !record.grid) continue
         seen.add(record.id)
         const view = this._views.get(record.id)
@@ -4774,6 +4866,75 @@ export function createTerrainEditModule() {
       return Math.max(1, Math.ceil(this._clipInsetMeters() / cellM))
     },
 
+    /**
+     * 高优先级区域「真正有网格覆盖」的重叠让位范围。
+     *
+     * 早先这里直接拿高层区域的整个多边形做让位：低层只读视图在高层多边形内
+     * 一律 alpha=0，但低层自己的裁剪环仍会把它底下的 Cesium 地形挖掉。高层
+     * 只要在重叠处还没刷过（活动网格掩膜为 0 / 只读视图根本没建），屏幕上
+     * 就出现一块「没有地形、也没有块面」的穿孔。
+     *
+     * 现在只取高层**实际编辑并挖洞的裁剪轮廓**：轮廓严格内缩在它自己的
+     * 不透明平台里，所以被让位掉的每一片区域一定有高层块面盖住；高层没动过
+     * 的地方（没有裁剪环）不再要求低层让位。
+     * @private
+     */
+    _higherSuppressionPolys(
+      this: TerrainEditInstance & Record<string, any>,
+      higher: TerrainRegion[]
+    ): TerrainLngLat[][] {
+      const out: TerrainLngLat[][] = []
+      if (!Array.isArray(higher) || !higher.length) return out
+      for (const r of higher) {
+        if (!r || !r.visible || !r.grid) continue
+        if (r.id === this._regionId) {
+          // 活动区域没有只读视图，裁剪环直接是经纬度坐标
+          if (
+            !this._surface ||
+            this._surface.visible === false ||
+            !this._root ||
+            this._disposed
+          ) {
+            continue
+          }
+          const rings: any = this._editClipRings
+          if (!Array.isArray(rings) || !rings.length) continue
+          for (const ring of rings) {
+            if (!Array.isArray(ring) || ring.length < 3) continue
+            const poly: TerrainLngLat[] = []
+            for (const p of ring) {
+              if (!p || p.length < 2) continue
+              const lng = Number(p[0])
+              const lat = Number(p[1])
+              if (Number.isFinite(lng) && Number.isFinite(lat)) poly.push({ lng, lat })
+            }
+            if (poly.length >= 3) out.push(poly)
+          }
+          continue
+        }
+        // 只读区域用已经建好的视图（本轮按 zIndex 降序重建，高层一定在前）
+        const view = this._views.get(r.id)
+        if (!view || view.version !== r.version) continue
+        if (!view.mesh || !view.mesh.parent || !view.mesh.visible) continue
+        const grid: any = view.grid || r.grid
+        const rings: any = view.clipRings
+        if (!grid || !grid.bounds || !Array.isArray(rings) || !rings.length) continue
+        const b = grid.bounds
+        for (const ring of rings) {
+          if (!Array.isArray(ring) || ring.length < 3) continue
+          const poly: TerrainLngLat[] = []
+          for (const pair of ring) {
+            if (!pair || pair.length < 2) continue
+            const lng = b.minLng + Number(pair[0]) * grid.dLng
+            const lat = b.minLat + Number(pair[1]) * grid.dLat
+            if (Number.isFinite(lng) && Number.isFinite(lat)) poly.push({ lng, lat })
+          }
+          if (poly.length >= 3) out.push(poly)
+        }
+      }
+      return out
+    },
+
     /** 一块区域的只读网格：顶点色（含 alpha 掩膜）+ 索引裁剪 @private */
     _buildStaticView(
       this: TerrainEditInstance & Record<string, any>,
@@ -4802,6 +4963,7 @@ export function createTerrainEditModule() {
       })
       // 一笔都没刷过的区域没有可看的东西：不建网格、也不挖洞
       if (!mask.active) return this
+      this._extendMaskAlphaToOuterRim(mask.alpha, grid)
 
       const seg = grid.segments
       const stride = grid.stride
@@ -4812,9 +4974,9 @@ export function createTerrainEditModule() {
       const stats = terrainStats(grid, record.polygon, grid.current)
       const span = Math.max(1, stats.maxHeight - stats.minHeight)
       const waterLevel = record.waterLevel
-      const higherPolys = higher
-        .map((r) => r.polygon)
-        .filter((poly: any) => Array.isArray(poly) && poly.length >= 3)
+      // 重叠让位只让给高层实际有网格覆盖的洞口范围，绝不让给高层整块多边形：
+      // 高层没编辑的地方低层必须照常显示，否则低层裁剪环挖掉地形后这里会透空
+      const higherPolys = this._higherSuppressionPolys(higher)
 
       const positions = new Float32Array(grid.vertexCount * 3)
       const colors = new Float32Array(grid.vertexCount * 4)
@@ -4831,8 +4993,9 @@ export function createTerrainEditModule() {
         const underwater = waterLevel != null && h < waterLevel
         const color = terrainVertexColor(ratio, hash2d(col, row), underwater)
         let alpha = mask.alpha[i]
-        // 重叠区让位：低 zIndex 的块在高 zIndex 的范围内完全不画，
-        // 否则两层不透明块面压在同一片地表上会 z-fighting（闪烁黑斑 + 双份描边）
+        // 重叠区让位：只在高 zIndex 区域实际有网格覆盖的洞口范围内不画，
+        // 否则两层不透明块面压在同一片地表上会 z-fighting（闪烁黑斑 + 双份描边）。
+        // 不能按高层整块多边形让位，否则高层未编辑处没有块面兜底，低层的洞会透空
         if (alpha > 0 && higherPolys.length) {
           for (const poly of higherPolys) {
             if (pointInPolygon(lng, lat, poly)) {
@@ -4856,6 +5019,9 @@ export function createTerrainEditModule() {
           const b = a + 1
           const c = a + stride
           const d = c + 1
+          // 与活动网格一样带上边界格的外沿真实地形顶点：外沿顶点的 alpha 由颜色
+          // 顶点 alpha 自然渐隐到 0，既把抬升面接回地面，又不会把外侧地面整片盖住
+          if (!(grid.inside[a] || grid.inside[b] || grid.inside[c] || grid.inside[d])) continue
           indices.push(a, c, b, b, c, d)
         }
       }
@@ -4895,13 +5061,8 @@ export function createTerrainEditModule() {
       // 被误判裁出视锥，屏幕上的洞就没东西盖着 —— 直接透出星空。
       mesh.frustumCulled = false
       root.add(mesh)
-      // 边上挂一圈下沉侧壁（土色）。
-      // 相邻两块各自是独立格网、顶点不共享，接缝处三角面永远对不齐——放大会看到
-      // 一条 1~2px 的黑缝（底下地形已被挖掉，透出来就是黑的）。裙边把这圈缝兜住，
-      // 和活动区域 `_buildSkirt` 是同一套思路，只是这里不需要跟随更新。
-      // 只读视图不再挂侧壁裙边（用户反馈「裙边太难看」）：它只在相邻块重叠的 1~2px
-// 接缝处有用，单独一块时却会沿编辑区外圈露出一整圈灰褐色土墙，非常扎眼。
-      // `_buildStaticSkirt` 保留实现，仅在需要时再启用。
+      // 不挂外部裙边（用户反馈一圈土色墙太难看）：边界用网格外沿的真实地形
+      // 采样圈自然过渡回地面，不再需要土体断面或显式 skirtDepth 裙边。
       const skirt: any = null
       if (skirt) {
         skirt.renderOrder = mesh.renderOrder
@@ -4941,6 +5102,26 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 烘焙要用的影像图层列表：所有可见图层，**默认跳过纯注记叠加层**。
+     *
+     * 四条烘焙链（活动区快档 / 活动区升清 / 只读快档 / 只读升清）都从这里取图层，
+     * 收在一处才能保证口径一致。注记层的取舍见 `bakeAnnotationLayers` 选项。
+     * @private
+     */
+    _bakeLayers(this: TerrainEditInstance & Record<string, any>): any[] {
+      const layers = this._viewer && this._viewer.imageryLayers
+      const skipAnnotation = this._options.bakeAnnotationLayers !== true
+      const list: any[] = []
+      for (let i = 0; layers && i < layers.length; i++) {
+        const layer = layers.get(i)
+        if (!layer || layer.show === false) continue
+        if (skipAnnotation && isAnnotationImageryLayer(layer)) continue
+        list.push(layer)
+      }
+      return list
+    },
+
+    /**
      * 排队为非活动区域烘一张影像贴图（全局串行，一次只烘一块）。
      *
      * 串行是刻意的：`buildImageryTexture` 一次要几十上百张瓦片，多块并发只会
@@ -4955,7 +5136,7 @@ export function createTerrainEditModule() {
       if (this._bakeQueue.indexOf(id) >= 0) return this
       // 不按「已贴图块数」限流：早先超过预算直接放弃排队，被放弃的区域就永远
       // 停在顶点色（用户反馈的「加到第三/第四个区域后旧区域变灰」）。显存由
-      // `STATIC_VIEW_PIXEL_BUDGET` 按档位降级兜底，队列只负责串行摊瓦片请求。
+      // `STATIC_VIEW_PIXEL_BUDGET` 按档位降级兜底，队列只负责任务调度。
       this._bakeQueue.push(id)
       void this._pumpStaticBakes()
       return this
@@ -4996,27 +5177,110 @@ export function createTerrainEditModule() {
       }
     },
 
-    /** 串行兑现烘焙队列 @private */
+    /** 是否还有高优先级的活动区 / 静态快档贴图任务（升档要让路） @private */
+    _hasPriorityTextureWork(this: TerrainEditInstance & Record<string, any>) {
+      return !!(
+        this._texturePending ||
+        this._bakeRunning ||
+        (this._staticBakeWorkers || 0) > 0 ||
+        (this._bakeQueue && this._bakeQueue.length)
+      )
+    },
+
+    /**
+     * 兑现静态快档队列（最多 2 路并行）。
+     *
+     * 早先是严格串行：第 5~9 块区域里只要前面某一块探针 / 重试慢一点，后面全部
+     * 排队停在顶点色灰块。实际瓦片并发由 terrainTexture 的全局 TileGate 统一限流，
+     * 本地并行 2 路只会把空闲等待叠起来，不会把影像服务打爆。
+     * @private
+     */
     async _pumpStaticBakes(this: TerrainEditInstance & Record<string, any>) {
-      if (this._bakeRunning || this._disposed) return this
-      this._bakeRunning = true
-      try {
-        while (this._bakeQueue.length && !this._disposed) {
-          const id = this._bakeQueue.shift()
-          const view = this._views.get(id)
-          if (!view) continue
+      if (this._disposed) return this
+      const maxWorkers = 2
+      while (
+        (this._staticBakeWorkers || 0) < maxWorkers &&
+        this._bakeQueue.length > 0 &&
+        !this._disposed
+      ) {
+        const id = this._bakeQueue.shift()
+        const view = this._views.get(id)
+        if (!view) continue
+        this._bakeRunning = true
+        this._staticBakeWorkers = (this._staticBakeWorkers || 0) + 1
+        void (async () => {
           try {
             await this._bakeStaticViewTexture(view)
           } catch (e) {
-            // 单块失败不影响后面的块：失败的那块保持顶点色
+            // 单块失败不影响后面的块：失败的那块会在内部重试，实在失败也保持可见网格
             console.warn('[terrain-edit] 区域贴图烘焙失败：', e)
           } finally {
             if (view) view.texturePending = false
+            this._staticBakeWorkers = Math.max(0, (this._staticBakeWorkers || 1) - 1)
+            if (this._staticBakeWorkers === 0) this._bakeRunning = false
+            if (this._bakeQueue.length) void this._pumpStaticBakes()
+            else if (this._staticBakeWorkers === 0) this._pumpStaticUpgrades()
           }
-        }
-      } finally {
-        this._bakeRunning = false
+        })()
       }
+      if (!this._bakeQueue.length && !(this._staticBakeWorkers || 0)) {
+        this._bakeRunning = false
+        this._pumpStaticUpgrades()
+      }
+      return this
+    },
+
+    /** 排队只读视图高清升档 @private */
+    _queueStaticUpgrade(this: TerrainEditInstance & Record<string, any>, id: string) {
+      if (!this._staticUpgradeQueue) this._staticUpgradeQueue = []
+      if (this._staticUpgradeCurrent === id) return this
+      if (this._staticUpgradeQueue.indexOf(id) < 0) this._staticUpgradeQueue.push(id)
+      this._pumpStaticUpgrades()
+      return this
+    },
+
+    /** 跑只读视图高清升档：所有快档 / 活动贴图空闲后才开始，一旦有新任务立刻让路 @private */
+    _pumpStaticUpgrades(this: TerrainEditInstance & Record<string, any>) {
+      if (this._disposed || this._staticUpgradeRunning) return this
+      if (!this._staticUpgradeQueue || !this._staticUpgradeQueue.length) return this
+      if (this._hasPriorityTextureWork()) return this
+      let view: any = null
+      let id: string | null = null
+      while (this._staticUpgradeQueue.length) {
+        const candidate = this._staticUpgradeQueue.shift()
+        const v = this._views.get(candidate)
+        if (!v || !v.mesh || !v.mesh.material || !v.mesh.material.map) continue
+        if (v._upgradeDone) continue
+        view = v
+        id = candidate
+        break
+      }
+      if (!view || !id) return this
+      this._staticUpgradeRunning = true
+      this._staticUpgradeCurrent = id
+      void (async () => {
+        let completed = true
+        try {
+          completed = await this._upgradeStaticViewTexture(
+            view,
+            () => this._hasPriorityTextureWork()
+          )
+        } catch (e) {
+          console.warn('[terrain-edit] 区域贴图升清失败：', e)
+          completed = true
+        } finally {
+          this._staticUpgradeRunning = false
+          this._staticUpgradeCurrent = null
+          if (this._views.get(id as string) === view) {
+            if (completed) view._upgradeDone = true
+            else if (!view._upgradeDone && this._staticUpgradeQueue) {
+              // 被新的活动贴图 / 快档打断：留到本轮高优先级任务全部完成后再升
+              this._staticUpgradeQueue.unshift(id as string)
+            }
+          }
+          this._pumpStaticUpgrades()
+        }
+      })()
       return this
     },
 
@@ -5025,12 +5289,7 @@ export function createTerrainEditModule() {
       const record = this._regions.get(view.id)
       const grid = view.grid
       if (!record || !grid || !record.visible) return this
-      const layers = this._viewer && this._viewer.imageryLayers
-      const list: any[] = []
-      for (let i = 0; layers && i < layers.length; i++) {
-        const layer = layers.get(i)
-        if (layer && layer.show !== false) list.push(layer)
-      }
+      const list = this._bakeLayers()
       if (!list.length) return this
       const b = grid.bounds
       const bounds = { minLng: b.minLng, minLat: b.minLat, maxLng: b.maxLng, maxLat: b.maxLat }
@@ -5045,11 +5304,16 @@ export function createTerrainEditModule() {
       }
       const alive = () =>
         !this._disposed && this._views.has(view.id) && this._views.get(view.id) === view
+      // 旧活动区的在飞快档已经落地并套上贴图：排队任务直接收工，别重复再烘一遍
+      if (view.textureSize > 0 && view.material && view.material.map) {
+        view.texturePending = false
+        return this
+      }
       view.texturePending = true
-      // 只有快档（512 / 4 瓦，10s 超时）挡在串行队列里。2400m 区域的高清档要几百张
-      // 瓦片、限流时一两分钟，放进队列会把后面每块区域都堵成灰块（用户反馈的
-      // 「新增第三/第四个区域后旧区域变灰」）。快档落地后立刻换下一区域，
-      // 中/高清由 `_staticUpgradeChain` 另起一条串行链在后台升。
+      // 只有快档挡在最多 2 路并行的快档队列里。2400~3360m 区域的高清档要几百上千张
+      // 瓦片、限流时一两分钟，和后面的快档抢全局瓦片槽会把第 5~10 块区域全堵成灰块。
+      // 快档落地后先把图套上，高清由 `_pumpStaticUpgrades()` 等所有快档 / 活动贴图
+      // 空闲后再在后台逐个升，新任务一来立即让路。
       // 快档直接对齐屏幕影像：复用 Cesium 影像缓存里正在显示的瓦片，几乎零耗时，
       // 和周围影像同层级、同色调（不再先用 512/12 级那张又糊又绿的旧图占位）。
       const got = await this._bakeStaticTier(view, list, bounds, {
@@ -5064,6 +5328,9 @@ export function createTerrainEditModule() {
       if (got) {
         view._bakeRetryCount = 0
         this._applyStaticViewTexture(view, got)
+        // 高清升档先排队，必须等所有快档 / 活动区贴图空闲后再跑；否则一块区域的
+        // 1024 瓦高清会长期占着全局槽位，把后面仍在等快档的区域堵成灰块。
+        this._queueStaticUpgrade(view.id)
       } else {
         // 快档失败（超时 / 限流 / 黑图质检拒收）不是终点：不重试就永远停在顶点色，
         // 屏幕上就是一块灰。退避后重新排队，最多 4 次；成功落地即清零。
@@ -5076,11 +5343,6 @@ export function createTerrainEditModule() {
           }, delay)
         }
       }
-      this._staticUpgradeChain = (this._staticUpgradeChain || Promise.resolve())
-        .then(() => this._upgradeStaticViewTexture(view))
-        .catch((e: unknown) => {
-          console.warn('[terrain-edit] 区域贴图升清失败：', e)
-        })
       return this
     },
 
@@ -5115,22 +5377,22 @@ export function createTerrainEditModule() {
     /**
      * 后台把一块只读视图从中清升到高清。
      *
-     * 独立串行链（`_staticUpgradeChain`）：升档要几百张瓦片、限流时一两分钟，
-     * 绝不能挡在 `_pumpStaticBakes` 的队列里 —— 挡住了后面每块区域都烘不上快档，
-     * 用户看到的就是「加一块新区，旧区全变灰」。升档期间旧档贴图一直留在网格上。
+     * 由 `_pumpStaticUpgrades` 调度：升档要几百张瓦片、限流时一两分钟，必须等所有
+     * 活动区 / 快档都空闲后再跑；一旦又有新的活动贴图或快档任务，立刻让路并把
+     * 自己放回队列，绝不让旧区域的高清把新区域堵在灰色顶点色。
+     * 返回 true 表示本轮完成，false 表示被高优先级任务打断。
      * @private
      */
-    async _upgradeStaticViewTexture(this: TerrainEditInstance & Record<string, any>, view: any) {
+    async _upgradeStaticViewTexture(
+      this: TerrainEditInstance & Record<string, any>,
+      view: any,
+      priorityPause?: () => boolean
+    ): Promise<boolean> {
       const record = this._regions.get(view.id)
       const grid = view.grid
-      if (!record || !grid || !record.visible) return this
-      const layers = this._viewer && this._viewer.imageryLayers
-      const list: any[] = []
-      for (let i = 0; layers && i < layers.length; i++) {
-        const layer = layers.get(i)
-        if (layer && layer.show !== false) list.push(layer)
-      }
-      if (!list.length) return this
+      if (!record || !grid || !record.visible) return true
+      const list = this._bakeLayers()
+      if (!list.length) return true
       const b = grid.bounds
       const bounds = { minLng: b.minLng, minLat: b.minLat, maxLng: b.maxLng, maxLat: b.maxLat }
       const usable = (r: any) => {
@@ -5142,6 +5404,8 @@ export function createTerrainEditModule() {
       }
       const alive = () =>
         !this._disposed && this._views.has(view.id) && this._views.get(view.id) === view
+      const paused = () => !!(priorityPause && priorityPause())
+      const canContinue = () => alive() && !paused()
       // 像素预算按「已用量」摊：预算见底也只降到 512 的兜底级，**不能跳过**——
       // 跳过就是一块纯灰的顶点色块（「旧区域变灰」就是这么来的）。
       const used = this._texturedPixels || 0
@@ -5155,9 +5419,19 @@ export function createTerrainEditModule() {
       // 已烘好的最好一档（快档结果）：升档只在更好时覆盖
       let result: any = (this._viewBakes.get(view.id) || {}).result || null
       for (const tier of tiers) {
-        if (!alive()) return this
-        const got = await this._bakeStaticTier(view, list, bounds, tier, 180000, usable, alive)
-        if (!alive()) return this
+        if (!alive()) return true
+        if (paused()) return false
+        const got = await this._bakeStaticTier(
+          view,
+          list,
+          bounds,
+          tier,
+          180000,
+          usable,
+          canContinue
+        )
+        if (!alive()) return true
+        if (paused()) return false
         if (!got) continue
         const gotTotal = (got.tiles || 0) + (got.missing || 0)
         const gotMiss = gotTotal > 0 ? (got.missing || 0) / gotTotal : 1
@@ -5175,7 +5449,7 @@ export function createTerrainEditModule() {
         result = got
         this._applyStaticViewTexture(view, got)
       }
-      return this
+      return true
     },
 
     /** 把烘好的画布套到某块只读视图上 @private */
@@ -5310,21 +5584,38 @@ export function createTerrainEditModule() {
       const seg = grid.segments
       const stride = grid.stride
       const cellM = grid.cellSize > 0 ? grid.cellSize : 1
-      const depth = Math.max(3, cellM * 1.5)
-      const inside = (r: number, c: number) =>
-        r >= 0 && c >= 0 && r < seg && c < seg && mask.cells[r * seg + c] === 1
+      // 底部按**原始地形高度**往下再压一点，而不是固定 1.5 格：抬升几十上百米到区域
+      // 边界时，固定薄裙边悬在半空，下面照样透出黑色裁剪洞（用户截图里的虚空）。
+      const pad = Math.max(4, cellM * 0.75)
+      const inside = (r: number, c: number) => {
+        if (r < 0 || c < 0 || r >= seg || c >= seg) return false
+        if (mask.cells[r * seg + c] !== 1) return false
+        const a = r * stride + c
+        return !!(
+          grid.inside[a] &&
+          grid.inside[a + 1] &&
+          grid.inside[a + stride] &&
+          grid.inside[a + stride + 1]
+        )
+      }
       const verts: number[] = []
       const idx: number[] = []
       // 一条边加两片三角（正反各一），省得为裙边单独开 DoubleSide 材质
       const addEdge = (i0: number, i1: number) => {
         const base = verts.length / 3
         const push = (i: number, down: boolean) => {
-          const h = down ? -depth : 0
-          verts.push(
-            positions[i * 3] + up.x * h,
-            positions[i * 3 + 1] + up.y * h,
-            positions[i * 3 + 2] + up.z * h
-          )
+          let x = positions[i * 3]
+          let y = positions[i * 3 + 1]
+          let z = positions[i * 3 + 2]
+          if (down) {
+            const topH = grid.current[i]
+            const baseH = Number.isFinite(grid.base[i]) ? grid.base[i] : topH
+            const drop = topH - (Math.min(topH, baseH) - pad)
+            x -= up.x * drop
+            y -= up.y * drop
+            z -= up.z * drop
+          }
+          verts.push(x, y, z)
         }
         push(i0, false)
         push(i1, false)
@@ -5413,12 +5704,17 @@ export function createTerrainEditModule() {
       this._views.delete(id)
       const queued = this._bakeQueue.indexOf(id)
       if (queued >= 0) this._bakeQueue.splice(queued, 1)
+      if (this._staticUpgradeQueue) {
+        const uq = this._staticUpgradeQueue.indexOf(id)
+        if (uq >= 0) this._staticUpgradeQueue.splice(uq, 1)
+      }
       return this
     },
 
     /** 清空全部静态视图（换场景 / 销毁时） @private */
     _disposeAllStaticViews(this: TerrainEditInstance & Record<string, any>) {
       this._bakeQueue.length = 0
+      if (this._staticUpgradeQueue) this._staticUpgradeQueue.length = 0
       for (const id of Array.from(this._views.keys())) this._disposeStaticView(id)
       this._texturedPixels = 0
       if (this._viewBakes) this._viewBakes.clear()
@@ -5493,6 +5789,48 @@ export function createTerrainEditModule() {
      * 不会再变成一整块矩形贴片。
      * @private
      */
+    /**
+     * 把紧贴编辑多边形内侧的掩膜 alpha 复制到外沿一圈顶点。
+     *
+     * 外沿一圈顶点已经采了真实地形高度；把 alpha 也带上去后，抬升到区域边界的
+     * 编辑块会形成一片**不透明、带影像贴图**的自然斜坡落回原地形，而不是透明渐隐
+     * 露出底下被裁剪挖空的黑色虚空，也不再需要难看的纯色裙边。
+     * @private
+     */
+    _extendMaskAlphaToOuterRim(
+      this: TerrainEditInstance & Record<string, any>,
+      alpha: Float32Array,
+      grid: TerrainGrid
+    ) {
+      if (!alpha || !grid) return this
+      const seg = grid.segments
+      const stride = grid.stride
+      // 先把多边形外所有顶点清零（增量掩膜可能留有旧值），只在贴边的外侧顶点写回
+      for (let i = 0; i < grid.vertexCount; i++) {
+        if (!grid.inside[i]) alpha[i] = 0
+      }
+      for (let r = 0; r <= seg; r++) {
+        for (let c = 0; c <= seg; c++) {
+          const i = r * stride + c
+          if (!grid.inside[i]) continue
+          const a = alpha[i]
+          if (!(a > 0)) continue
+          const r0 = Math.max(0, r - 1)
+          const r1 = Math.min(seg, r + 1)
+          const c0 = Math.max(0, c - 1)
+          const c1 = Math.min(seg, c + 1)
+          for (let rr = r0; rr <= r1; rr++) {
+            for (let cc = c0; cc <= c1; cc++) {
+              const j = rr * stride + cc
+              if (grid.inside[j]) continue
+              if (alpha[j] < a) alpha[j] = a
+            }
+          }
+        }
+      }
+      return this
+    },
+
     _refreshEditRegion(this: TerrainEditInstance & Record<string, any>, geometry?: any) {
       const grid: TerrainGrid | null = this._grid
       if (!grid) return this
@@ -5540,6 +5878,7 @@ export function createTerrainEditModule() {
         dirty: this._pendingRect || null
       })
       this._maskBuffers = mask.buffers
+      this._extendMaskAlphaToOuterRim(mask.alpha, grid)
       // 掩膜的缓冲是复用同一块 `Float32Array` 的（`reuse`），直接把引用接过来即可：
       // 早先这里再 `alpha.set(mask.alpha)` 拷贝一遍 36 万个 float，拖拽期每 90ms 白拷一次。
       this._editAlpha = mask.alpha
@@ -7524,6 +7863,24 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 把当前活动区域已经烘好的影像结果记进只读视图缓存。
+     *
+     * 活动区域和只读视图是两条材质 / 贴图管线：活动区的 `_texture` 在切区或新增
+     * 区域时会被 `_resetWorkingState` / `_applyRegionRecord` 释放；如果不先存进
+     * `_viewBakes`，原区域降级成只读视图时就只能退回顶点色色板，等后台重新烘完
+     * 才恢复影像 —— 用户看到的就是「新增一个编辑区域，前面编辑好的区域变灰」。
+     * @private
+     */
+    _cacheActiveTexture(this: TerrainEditInstance & Record<string, any>) {
+      if (!this._texture || !this._grid || !this._regionId || !this._viewBakes) return this
+      this._viewBakes.set(this._regionId, {
+        key: this._staticBakeKey(this._grid),
+        result: this._texture
+      })
+      return this
+    },
+
+    /**
      * 把烘好的地表贴图**原地**换到当前活动区域上。
      *
      * 贴图升级（快档 → 高清档）只换 `material.map` 与 UV，不重建几何体、材质和
@@ -7544,6 +7901,8 @@ export function createTerrainEditModule() {
       this._textureBounds = bounds
       this._pristineCanvas = null
       this._pristineSource = null
+      // 新贴图（快档 / 升清）一到就同步进只读缓存，后续切区 / 新增区域直接复用
+      this._cacheActiveTexture()
       const boundsKey = this._textureBoundsKey(bounds)
       try {
         const g: any = globalThis as any
@@ -7607,12 +7966,8 @@ export function createTerrainEditModule() {
      */
     async _requestTexture(this: TerrainEditInstance & Record<string, any>) {
       if (!this._grid || !this._useTexture) return this
-      const layers = this._viewer.imageryLayers
-      const list: any[] = []
-      for (let i = 0; i < layers.length; i++) {
-        const layer = layers.get(i)
-        if (layer && layer.show !== false) list.push(layer)
-      }
+      const list = this._bakeLayers()
+      if (!list.length) return this
       const b = this._grid.bounds
       const token = ++this._textureToken
       // 贴图没就绪前**不能把网格藏起来**：裁剪洞是 `_syncTerrainClip` 按掩膜挖的，
@@ -7686,6 +8041,7 @@ export function createTerrainEditModule() {
           [texPreset],
           token
         )
+        this._pumpStaticUpgrades()
         return this
       }
       // 先把这张低清同源影像铺上去，用户几秒后就能正常刷。
@@ -7732,6 +8088,7 @@ export function createTerrainEditModule() {
           this._pendingToken = 0
           this._texturePending = false
         }
+        this._pumpStaticUpgrades()
         return this
       }
       if (result) {
@@ -7749,6 +8106,7 @@ export function createTerrainEditModule() {
           [texPreset],
           token
         )
+        this._pumpStaticUpgrades()
       } else {
         // 连一张都取不到：保持顶点色，至少编辑功能还能用（网格不隐藏，不会透空）。
         this._texturePending = false
@@ -7762,6 +8120,7 @@ export function createTerrainEditModule() {
             void this._requestTexture()
           }, Math.min(20000, 3000 * retries))
         }
+        this._pumpStaticUpgrades()
       }
       return this
     },
@@ -8515,6 +8874,9 @@ export function createTerrainEditModule() {
     async refreshTexture(this: TerrainEditInstance & Record<string, any>) {
       // 这里不立刻释放旧纹理：新纹理还没到，当前地表材质仍在用它。
       // 等新画布到位后 `_ensureMapTexture()` 会按画布不同自动释放旧的。
+      // 主动刷新（切换影像图层）必须丢掉旧缓存，否则 `_requestTexture` 会直接
+      // 命中 `_viewBakes` 把刷新前的旧图又贴回来
+      if (this._regionId && this._viewBakes) this._viewBakes.delete(this._regionId)
       this._texture = null
       // 范围也随之作废：新画布的盒子要重新记，否则补烘判断会拿旧范围比对
       this._textureBounds = null

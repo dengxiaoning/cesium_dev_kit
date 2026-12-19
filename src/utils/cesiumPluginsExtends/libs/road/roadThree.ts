@@ -94,6 +94,20 @@ export interface RoadThreeOptions {
  */
 const ROAD_SURFACE_LIFT = 0.3
 
+/**
+ * 控制点手柄的绘制序号，必须**大于路面的 300**。
+ *
+ * 手柄材质一律 `depthTest: false`，而 WebGL 关掉深度测试时**连深度也不写**，所以
+ * 手柄对深度缓冲毫无贡献；路面 `renderOrder = 300` 又排在旧值 9 / 10 之后、还带
+ * `uDepthBias` 深度偏置 —— 两者重叠的像素一律由路面画上去，屏幕上就是
+ * 「控制点被路压住、沉到路下面」。
+ *
+ * 手柄是编辑用的 gizmo，永远压在路面之上；但仍排在等高线环（899 / 900）之前。
+ * 杆 / 箭头（旧 9）与圆点（旧 10）保持原有的先后关系。
+ */
+const HANDLE_ROD_ORDER = 400
+const HANDLE_DOT_ORDER = 401
+
 /** 路面绘制参数 */
 export interface RoadThreeSurface {  points: RoadThreePoint[]
   width: number
@@ -144,6 +158,8 @@ interface VehicleRuntime {
   clipObjects: any[]
   /** 首帧是否已有 mixer 时间推进（排障用） */
   mixerTime: number
+  /** 模型绑定姿态包围盒（root 局部空间），加载后测一次，用于把最低点贴到路面 */
+  localBox: { min: any; max: any } | null
 }
 
 const DEFAULT_TILE_METERS = 8
@@ -259,6 +275,18 @@ export class RoadThreeLayer {
       c.y - this.origin.y,
       c.z - this.origin.z
     )
+  }
+
+  /**
+   * 控制点 / 切线端点 → 渲染坐标，**落在路面所在的那个高程面上**。
+   *
+   * 路面几何整体抬了 `ROAD_SURFACE_LIFT`（避免与地形 z-fighting），手柄若按裸高程
+   * 摆就永远比路面低 30 cm —— 斜视角下肉眼就是「控制点钻到路下面去了」。
+   * 车辆模型 `placeVehicle` 已经是这么处理的，手柄必须一致。
+   */
+  private onRoadVec (lng: number, lat: number, height: number | undefined): any {
+    const h = typeof height === 'number' && Number.isFinite(height) ? height : 0
+    return this.toVec(lng, lat, h + ROAD_SURFACE_LIFT)
   }
 
   // ------------------------------------------------------------------ 路面
@@ -411,24 +439,35 @@ export class RoadThreeLayer {
       const roadUniforms = {
         uViewHW: { value: { x: 800, y: 600 } },
         uMinHalfPx: { value: 2.0 },
-        // 对数深度下 polygonOffset 无效，凹谷处地形网格的弦高会把 +0.35m 的路面埋掉
-        // （斜视断续虚线的第二根源）。在 logdepthbuf 里把路面片元深度往相机方向压
-        // uDepthBias 个视空间米：200m 处仅 ~4m 深度优势（几何上看不见），8km 处足够
-        // 盖过地形弦高，路面不被啃断。
-        uDepthBias: { value: 4.0 }
+        // 对数深度下 polygonOffset 无效，凹谷处地形网格的弦高会把路面埋掉
+        // （斜视断续虚线的第二根源）。在 logdepthbuf 里把路面片元深度往相机方向压。
+        // 注入点紧跟 logdepthbuf_vertex，此刻 vFragDepth = 1.0 + gl_Position.w。
+        //   uDepthBias    —— 相对量，实际压掉 uDepthBias·(1+w) 视空间米：
+        //                    40m 处 ~0.02m、200m 处 ~0.1m、2km 处 1m、8km 处 4m，
+        //                    跟它要对抗的地形 LOD 弦高 + 对数量化同量级增长。
+        //   uDepthBiasMin —— 绝对下限（视空间米）。近处相对量只剩几毫米，而有的页面
+        //                    路面只抬 0.3m，纯靠抬量盖不住弦高，这里补 0.3m 兜底。
+        // 旧实现是绝对 -4m：它要对抗的误差本来就随距离增长，近处 4m 纯属过杀 ——
+        // 路面上方 2~3m 内的物体（沿路行走的车）会被沥青整块盖掉，屏幕上就是
+        // 「车有一半陷在路里」。路面材质 transparent + depthWrite，排在不透明队列
+        // （模型）之后绘制，深度一赢就直接把车画没了。
+        // 被盖掉的模型高度 ≈ bias·sin(俯角)：旧 4m / 30° 是 2m，新 0.3m / 30° 是 0.15m。
+        uDepthBias: { value: 0.0005 },
+        uDepthBiasMin: { value: 0.3 }
       }
       material.onBeforeCompile = (shader: any) => {
         shader.uniforms.uViewHW = roadUniforms.uViewHW
         shader.uniforms.uMinHalfPx = roadUniforms.uMinHalfPx
         shader.uniforms.uDepthBias = roadUniforms.uDepthBias
+        shader.uniforms.uDepthBiasMin = roadUniforms.uDepthBiasMin
         shader.vertexShader = shader.vertexShader
           .replace(
             '#include <common>',
-            '#include <common>\nattribute vec3 aCenter;\nuniform vec2 uViewHW;\nuniform float uMinHalfPx;\nuniform float uDepthBias;'
+            '#include <common>\nattribute vec3 aCenter;\nuniform vec2 uViewHW;\nuniform float uMinHalfPx;\nuniform float uDepthBias;\nuniform float uDepthBiasMin;'
           )
           .replace(
             '#include <logdepthbuf_vertex>',
-            '#include <logdepthbuf_vertex>\n#ifdef USE_LOGDEPTHBUF\n\tvFragDepth = max( vFragDepth - uDepthBias, 1e-6 );\n#endif'
+            '#include <logdepthbuf_vertex>\n#ifdef USE_LOGDEPTHBUF\n\tvFragDepth = max( vFragDepth - max( uDepthBiasMin, uDepthBias * vFragDepth ), 1e-6 );\n#endif'
           )
           .replace(
             '#include <project_vertex>',
@@ -625,9 +664,9 @@ export class RoadThreeLayer {
     })
     for (const p of list) {
       const dot = new THREE.Mesh(dotGeometry, dotMaterial)
-      dot.position.copy(this.toVec(p.lng, p.lat, p.height ?? 0))
+      dot.position.copy(this.onRoadVec(p.lng, p.lat, p.height))
       dot.scale.setScalar(dotScale)
-      dot.renderOrder = 9
+      dot.renderOrder = HANDLE_DOT_ORDER
       dot.userData.__previewDot = true
       this.preview.add(dot)
     }
@@ -703,14 +742,15 @@ export class RoadThreeLayer {
     })
 
     points.forEach((p, index) => {
-      const center = this.toVec(p.lng, p.lat, p.height ?? 0)
+      // 落在路面高程面（+ROAD_SURFACE_LIFT），否则比路面低 30 cm
+      const center = this.onRoadVec(p.lng, p.lat, p.height)
       const s = this.handleScale(center)
       const basis = this.basisAt(p.lng, p.lat)
 
       const dot = new THREE.Mesh(sphere, pointMat)
       dot.position.copy(center)
       dot.scale.setScalar(s * 0.9)
-      dot.renderOrder = 10
+      dot.renderOrder = HANDLE_DOT_ORDER
       dot.userData.__handle = { roadId, index, kind: 'point' } as RoadThreeHandleHit
       this.handles.add(dot)
 
@@ -723,7 +763,7 @@ export class RoadThreeLayer {
           basis.north.clone().negate()
         ]
         for (const dir of dirs) {
-          this.addArrow(center, dir, 3.6 * s, 0.1 * s, 0.34 * s, crossMat, 9, {
+          this.addArrow(center, dir, 3.6 * s, 0.1 * s, 0.34 * s, crossMat, HANDLE_ROD_ORDER, {
             roadId,
             index,
             kind: 'point'
@@ -760,7 +800,7 @@ export class RoadThreeLayer {
     pickMaterial: any
   ): void {
     const THREE = this.THREE
-    const tip = this.toVec(target.lng, target.lat, target.height ?? 0)
+    const tip = this.onRoadVec(target.lng, target.lat, target.height)
     const dir = new THREE.Vector3().subVectors(tip, center)
     const len = dir.length()
     if (len < 1e-3) return
@@ -772,7 +812,7 @@ export class RoadThreeLayer {
     rod.position.copy(new THREE.Vector3().addVectors(center, tip).multiplyScalar(0.5))
     rod.scale.set(0.075 * s, len, 0.075 * s)
     rod.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), unit)
-    rod.renderOrder = 9
+    rod.renderOrder = HANDLE_ROD_ORDER
     rod.userData.__handle = meta
     this.handles.add(rod)
 
@@ -780,7 +820,7 @@ export class RoadThreeLayer {
     const knob = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), material)
     knob.position.copy(tip)
     knob.scale.setScalar(0.42 * s)
-    knob.renderOrder = 10
+    knob.renderOrder = HANDLE_DOT_ORDER
     knob.userData.__handle = meta
     this.handles.add(knob)
 
@@ -789,7 +829,7 @@ export class RoadThreeLayer {
     head.position.copy(tip).add(unit.clone().multiplyScalar(len > 0.001 ? 0.55 * s : 0))
     head.scale.set(0.3 * s, 0.9 * s, 0.3 * s)
     head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), unit)
-    head.renderOrder = 9
+    head.renderOrder = HANDLE_ROD_ORDER
     head.userData.__handle = meta
     this.handles.add(head)
 
@@ -1070,7 +1110,8 @@ export class RoadThreeLayer {
       clips: [],
       animationName: null,
       clipObjects: [],
-      mixerTime: 0
+      mixerTime: 0,
+      localBox: null
     }
     runtime.root.name = '__road-three-vehicle-' + options.id
     THREE.Object3D.prototype.add.call(this.scene, runtime.root)
@@ -1264,33 +1305,103 @@ export class RoadThreeLayer {
     }
   }
 
+  /**
+   * 模型在 root 局部空间的包围盒，取**绑定姿态**（geometry.boundingBox）。
+   * 不用 Box3.setFromObject：它对 SkinnedMesh 会读 object.boundingBox —— 那是按
+   * 骨骼姿态算的、且只在为 null 时算一次，加载那一刻骨架还没初始化，量出来的是
+   * 垃圾（实测 1.85m 的人量出 22m 的偏移）。几何包围盒与动画无关，测一次即可。
+   */
+  private measureRestLocalBox (runtime: VehicleRuntime): { min: any; max: any } | null {
+    const THREE = this.THREE
+    const root = runtime.root
+    if (!root || typeof root.updateMatrixWorld !== 'function') return null
+    root.updateMatrixWorld(true)
+    const inv = new THREE.Matrix4().copy(root.matrixWorld).invert()
+    const box = new THREE.Box3()
+    const scratch = new THREE.Matrix4()
+    let any = false
+    root.traverse((o: any) => {
+      const geo = o.geometry
+      if (!geo) return
+      if (!geo.boundingBox) geo.computeBoundingBox()
+      const gb = geo.boundingBox
+      if (!gb || !Number.isFinite(gb.min.y)) return
+      scratch.multiplyMatrices(inv, o.matrixWorld)
+      box.union(gb.clone().applyMatrix4(scratch))
+      any = true
+    })
+    // root 还没挂上模型（addVehicle 初始那次 placeVehicle）时量不到东西，返回 null 让下一帧重试
+    if (!any || !Number.isFinite(box.min.y)) return null
+    return { min: box.min.clone(), max: box.max.clone() }
+  }
+
+  /** 包围盒 8 个角在当前朝向（root 四元数 × root 缩放）下，沿铅垂 up 的最小投影 */
+  private minUpProjection (box: { min: any; max: any }, root: any, up: any): number {
+    const THREE = this.THREE
+    const scale = root.scale
+    const sx = scale ? scale.x : 1
+    const sy = scale ? scale.y : 1
+    const sz = scale ? scale.z : 1
+    const q = root.quaternion
+    const c = new THREE.Vector3()
+    let min = Infinity
+    for (let i = 0; i < 8; i++) {
+      c.set(
+        (i & 1) ? box.max.x : box.min.x,
+        (i & 2) ? box.max.y : box.min.y,
+        (i & 4) ? box.max.z : box.min.z
+      )
+      c.set(c.x * sx, c.y * sy, c.z * sz)
+      if (q) c.applyQuaternion(q)
+      const d = c.dot(up)
+      if (d < min) min = d
+    }
+    return Number.isFinite(min) ? min : 0
+  }
+
   /** 按里程摆位：位置 + 朝向（Y 上、Z 前，可通过 modelForward 切换） */
   private placeVehicle (runtime: VehicleRuntime): void {
     const THREE = this.THREE
     const p = sampleAt(runtime, runtime.distance)
-    // 与路面一致地抬 15 cm，否则模型脚底会陷进路面里
+    // 与路面一致地抬 ROAD_SURFACE_LIFT（0.3 m），否则模型脚底会陷进路面里
     const pos = this.toVec(p.lng, p.lat, p.height + ROAD_SURFACE_LIFT)
-    const ahead = sampleAt(runtime, Math.min(runtime.total, runtime.distance + 1.5))
-    const behind = sampleAt(runtime, Math.max(0, runtime.distance - 1.5))
+    // 视距取「半个车长」：只看 ±1.5m 的话，长车在拱顶 / 凹槽上前后轮会翘起或陷进去。
+    // 注意单位：runtime.size 是模型**原始单位**（卡车是 842 不是 6 米），要乘 modelScale
+    // 才是物理米；优先用已测好的 localBox（本身就是缩放后的物理米）。
+    const box = runtime.localBox
+    const bodyLen = box
+      ? Math.max(box.max.x - box.min.x, box.max.z - box.min.z)
+      : runtime.size && runtime.modelScale
+        ? Math.max(runtime.size.x, runtime.size.z) * runtime.modelScale
+        : 0
+    const half = bodyLen > 0.5 && bodyLen < 40 ? Math.min(8, bodyLen / 2) : 3
+    const ahead = sampleAt(runtime, Math.min(runtime.total, runtime.distance + half))
+    const behind = sampleAt(runtime, Math.max(0, runtime.distance - half))
     // 关键：顶点是「ECEF − 场景原点」的平移坐标，直接对 pos 归一化得到的是
     // 「相对场景原点」的方向，不是当地铅垂方向 —— 之前模型躺平就是这个原因。
     // 铅垂方向必须用完整的 ECEF 位置（pos + origin）归一化。
-    const up = pos
+    const upWorld = pos
       .clone()
       .add(new THREE.Vector3(this.origin.x, this.origin.y, this.origin.z))
       .normalize()
+    // 沿路面切线：**不压平**，保留纵向坡度。旧实现把 forward 投影回水平面，
+    // 车就永远保持世界竖直 —— 上坡车头翘起、下坡车尾翘起，另一头同时陷进路面。
     const forward = new THREE.Vector3().subVectors(
       this.toVec(ahead.lng, ahead.lat, ahead.height),
       this.toVec(behind.lng, behind.lat, behind.height)
     )
     if (forward.lengthSq() < 1e-8) forward.copy(new THREE.Vector3(1, 0, 0))
     forward.normalize()
-    forward.sub(up.clone().multiplyScalar(forward.dot(up)))
-    if (forward.lengthSq() < 1e-8) forward.set(1, 0, 0)
-    forward.normalize()
+    // 路面法向 = 世界铅垂里与切线垂直的那一份：纵向跟着坡度俯仰，横向保持水平
+    // （横向坡度 / 路拱不参与，避免车身侧倾）。切线正好竖直时退化回铅垂。
+    const up = upWorld
+      .clone()
+      .sub(forward.clone().multiplyScalar(upWorld.dot(forward)))
+    if (up.lengthSq() < 1e-8) up.copy(upWorld)
+    up.normalize()
     const right = new THREE.Vector3().crossVectors(up, forward).normalize()
 
-    // 基准：本地 +Y → 铅垂、+Z → 行进方向；再叠加三轴校准（偏航 / 俯仰 / 横滚），
+    // 基准：本地 +Y → 路面法向、+Z → 沿路面切线；再叠加三轴校准（偏航 / 俯仰 / 横滚），
     // 这样任何资产（车头朝 +X、车头朝后、导出时歪了）都能靠面板调正。
     const basis = new THREE.Matrix4().makeBasis(right, up, forward)
     const { yaw, pitch, roll } = runtime.orientation
@@ -1303,6 +1414,18 @@ export class RoadThreeLayer {
     }
     runtime.root.position.copy(pos)
     runtime.root.quaternion.setFromRotationMatrix(basis)
+    // glTF 原点常在车体中部 / 半身：root 被摆在路面顶，模型最低点就钻到路面底下，
+    // 屏幕上是「车有一半陷进沥青」。这里把最低点沿**路面法向**抬到路面顶 —— 与资产
+    // 无关，也不受三轴校准影响（投影时已过 root 四元数）。车体底面与路面平行时，
+    // 「最低点贴面」就等价于「四个轮子同时着地」，不会一头翘起一头陷进去。
+    if (!runtime.localBox) runtime.localBox = this.measureRestLocalBox(runtime)
+    if (runtime.localBox) {
+      const drop = this.minUpProjection(runtime.localBox, runtime.root, up)
+      if (Math.abs(drop) > 1e-4) {
+        pos.addScaledVector(up, -drop)
+        runtime.root.position.copy(pos)
+      }
+    }
   }
 
   destroy (): void {

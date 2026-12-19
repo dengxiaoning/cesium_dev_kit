@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { createTerrainEditModule } from '../src/utils/cesiumPluginsExtends/libs/TerrainEdit'
 import { buildTerrainGrid } from '../src/utils/cesiumPluginsExtends/libs/terrain/terrainGrid'
 
@@ -243,6 +243,97 @@ describe('M2 统一裁剪集合', () => {
   })
 })
 
+describe('M2 重叠让位只看高层实际网格覆盖（避免未编辑重叠区穿孔）', () => {
+  it('高层活动区域没刷过（无裁剪环）时不产生任何让位范围', () => {
+    const inst = makeTerrain()
+    const rec = inst._regions.upsert({
+      id: 'region-2',
+      polygon: POLY_A,
+      grid: makeGrid(POLY_A),
+      zIndex: 2
+    })
+    inst._regionId = rec.id
+    inst._editClipRings = null
+    // 早先按 polygon 让位：低层只读视图在高层整块多边形内 alpha=0，
+    // 但低层自己的裁剪环仍挖掉地形 → 重叠处「无地形、无块面」的穿孔。
+    expect(inst._higherSuppressionPolys([rec])).toHaveLength(0)
+  })
+
+  it('高层活动区域已编辑时只按裁剪环（而不是整块多边形）让位', () => {
+    const inst = makeTerrain()
+    const rec = inst._regions.upsert({
+      id: 'region-2',
+      polygon: POLY_A,
+      grid: makeGrid(POLY_A),
+      zIndex: 2
+    })
+    inst._regionId = rec.id
+    const ring: Array<[number, number]> = [
+      [117.105, 36.255],
+      [117.108, 36.255],
+      [117.108, 36.258]
+    ]
+    inst._editClipRings = [ring]
+    const polys = inst._higherSuppressionPolys([rec])
+    expect(polys).toHaveLength(1)
+    expect(polys[0]).toEqual(ring.map(([lng, lat]) => ({ lng, lat })))
+    // 裁剪环严格在区域多边形内部，而不是把整个 POLY_A 都算作让位区
+    expect(polys[0].length).toBeLessThan(rec.polygon.length + 3)
+    expect(polys[0][0]).toEqual({ lng: 117.105, lat: 36.255 })
+  })
+
+  it('高层只读区域的裁剪环按自己的格网换算成经纬度；版本过期 / 网格不在则不参与', () => {
+    const inst = makeTerrain()
+    const grid = makeGrid(POLY_A, 120)
+    const rec = inst._regions.upsert({
+      id: 'region-2',
+      polygon: POLY_A,
+      grid,
+      zIndex: 3,
+      version: 2
+    })
+    inst._regionId = 'region-1'
+    const ring: Array<[number, number]> = [
+      [1, 1],
+      [3, 1],
+      [3, 3],
+      [1, 3]
+    ]
+    const view = makeView('region-2', grid, [ring], 2)
+    view.clipRings = [ring]
+    inst._views.set('region-2', view)
+
+    const polys = inst._higherSuppressionPolys([rec])
+    expect(polys).toHaveLength(1)
+    const b = grid.bounds
+    expect(polys[0][0].lng).toBeCloseTo(b.minLng + 1 * grid.dLng, 9)
+    expect(polys[0][0].lat).toBeCloseTo(b.minLat + 1 * grid.dLat, 9)
+
+    // 视图版本落后：还没按最新高度场重建，不能拿去让位
+    inst._views.set('region-2', makeView('region-2', grid, [ring], 1))
+    expect(inst._higherSuppressionPolys([rec])).toHaveLength(0)
+
+    // 网格被摘掉：不参与让位
+    inst._views.set('region-2', makeView('region-2', grid, [ring], 2))
+    inst._views.get('region-2').mesh.parent = null
+    expect(inst._higherSuppressionPolys([rec])).toHaveLength(0)
+  })
+
+  it('隐藏的高层区域不让低层让位', () => {
+    const inst = makeTerrain()
+    const rec = inst._regions.upsert({
+      id: 'region-2',
+      polygon: POLY_A,
+      grid: makeGrid(POLY_A),
+      zIndex: 2,
+      visible: false
+    })
+    inst._regionId = 'region-2'
+    inst._editClipRings = [[[117.105, 36.255], [117.108, 36.255], [117.108, 36.258]]]
+    expect(inst._higherSuppressionPolys([rec])).toHaveLength(0)
+  })
+})
+
 describe('M2 相邻边界不羽化', () => {
   it('相邻两块渐隐压到 1 格，孤块保持默认 2 格', () => {
     const inst = makeTerrain()
@@ -272,6 +363,81 @@ describe('M2 相邻边界不羽化', () => {
     inst._regions.upsert({ id: 'region-2', polygon: POLY_FAR, grid: makeGrid(POLY_FAR) })
     expect(inst._touchesSibling(inst._regions.get('region-1'))).toBe(false)
     expect(inst._fadeCellsFor(inst._regions.get('region-1'))).toBe(2)
+  })
+})
+
+describe('活动区域转只读视图时复用已烘影像（避免新增区域后旧区变灰）', () => {
+  it('_cacheActiveTexture 按当前活动区域与格网范围写入只读缓存', () => {
+    const inst = makeTerrain()
+    const grid = makeGrid(POLY_A)
+    const tex: any = { canvas: { width: 16, height: 16 }, level: 16, tiles: 1, missing: 0 }
+    inst._regionId = 'region-1'
+    inst._grid = grid
+    inst._texture = tex
+    inst._cacheActiveTexture()
+    const cached = inst._viewBakes.get('region-1')
+    expect(cached).toBeTruthy()
+    expect(cached.result).toBe(tex)
+    expect(cached.key).toBe(inst._staticBakeKey(grid))
+  })
+
+  it('新增区域前把旧活动区的影像存进只读缓存，新区域不会继承旧图', async () => {
+    const inst = makeTerrain()
+    const grid1 = makeGrid(POLY_A)
+    const grid2 = makeGrid(POLY_ADJ)
+    inst._regions.upsert({ id: 'region-1', polygon: POLY_A, grid: grid1 })
+    inst._regionId = 'region-1'
+    inst._grid = grid1
+    inst._polygon = POLY_A.map((p) => ({ ...p }))
+    const tex: any = { canvas: { width: 32, height: 32 }, level: 17, tiles: 1, missing: 0 }
+    inst._texture = tex
+    inst._viewBakes.clear()
+    inst.setArea = async () => {
+      inst._grid = grid2
+      inst._polygon = POLY_ADJ.map((p) => ({ ...p }))
+      return inst
+    }
+    await inst.addArea({ lng: 117.13, lat: 36.26 })
+    expect(inst.getActiveRegion()).not.toBe('region-1')
+    const cached = inst._viewBakes.get('region-1')
+    expect(cached).toBeTruthy()
+    expect(cached.result).toBe(tex)
+    expect(cached.key).toBe(inst._staticBakeKey(grid1))
+    // 新活动区没有被旧区的贴图误缓存（关键：`_resetWorkingState` 时 `_regionId`
+    // 已经指向新区域，绝不能把旧区结果写到新区域 id 下）
+    expect(inst._viewBakes.get(inst.getActiveRegion())).toBeUndefined()
+  })
+
+  it('切换活动区域时先缓存旧区影像再清空当前贴图', () => {
+    const inst = makeTerrain()
+    const grid1 = makeGrid(POLY_A)
+    const grid2 = makeGrid(POLY_FAR)
+    inst._regions.upsert({ id: 'region-1', polygon: POLY_A, grid: grid1 })
+    inst._regions.upsert({ id: 'region-2', polygon: POLY_FAR, grid: grid2 })
+    inst._regionId = 'region-1'
+    inst._grid = grid1
+    inst._polygon = POLY_A.map((p) => ({ ...p }))
+    const tex: any = { canvas: { width: 64, height: 64 }, level: 16, tiles: 1, missing: 0 }
+    inst._texture = tex
+    inst._viewBakes.clear()
+    inst.setActiveRegion('region-2')
+    expect(inst._viewBakes.get('region-1').result).toBe(tex)
+    // 旧区贴图绝不能写到新活动区 id 下（否则新区域会套错经纬度范围的图）
+    expect(inst._viewBakes.get('region-2')).toBeUndefined()
+    expect(inst._texture).toBeNull()
+  })
+
+  it('refreshTexture 主动刷新时清掉当前区域的旧缓存，避免命中旧图', async () => {
+    const inst = makeTerrain()
+    const grid = makeGrid(POLY_A)
+    inst._regions.upsert({ id: 'region-1', polygon: POLY_A, grid })
+    inst._regionId = 'region-1'
+    inst._grid = grid
+    inst._texture = { canvas: { width: 8, height: 8 }, level: 16 }
+    inst._cacheActiveTexture()
+    expect(inst._viewBakes.has('region-1')).toBe(true)
+    await inst.refreshTexture()
+    expect(inst._viewBakes.has('region-1')).toBe(false)
   })
 })
 
@@ -322,5 +488,199 @@ describe('M2 区域显隐与层级开关', () => {
     expect(disposedAll).toBe(1)
     expect(inst._views.size).toBe(0)
     expect(inst.listRegions()).toHaveLength(0)
+  })
+})
+
+describe('区域外沿真实地形采样（自然过渡封口，不挂土色裙边）', () => {
+  it('_sampleHeights 会多采编辑多边形外沿两圈真实地形', async () => {
+    const calls: number[] = []
+    const cesiumMock = {
+      EllipsoidTerrainProvider: class EllipsoidTerrainProvider {},
+      Cartographic: {
+        fromDegrees: (lng: number, lat: number) => ({ lng, lat })
+      },
+      sampleTerrainMostDetailed: async (_provider: any, carts: any[]) => {
+        calls.push(carts.length)
+        return carts.map((c: any) => ({
+          height: 500 + (c.lng - 117.1) * 10000 + (c.lat - 36.25) * 10000
+        }))
+      }
+    }
+    const Ctor = createTerrainEditModule() as any
+    const inst: any = new Ctor(
+      { terrainProvider: { ready: true } },
+      cesiumMock,
+      null,
+      null,
+      {}
+    )
+    inst._sampleRenderedHeight = () => null
+    const grid = buildTerrainGrid(POLY_A, { segments: 8 })
+    const insideCount = grid.inside.reduce((n, ok) => n + (ok ? 1 : 0), 0)
+    await inst._sampleHeights(grid)
+    expect(calls.length).toBeGreaterThan(0)
+    expect(calls[0]).toBeGreaterThan(insideCount)
+
+    const stride = grid.stride
+    let rimChecked = 0
+    for (let r = 0; r <= grid.segments; r++) {
+      for (let c = 0; c <= grid.segments; c++) {
+        const i = r * stride + c
+        if (grid.inside[i]) continue
+        let near = false
+        for (let dr = -2; dr <= 2 && !near; dr++) {
+          for (let dc = -2; dc <= 2; dc++) {
+            const rr = r + dr
+            const cc = c + dc
+            if (rr < 0 || cc < 0 || rr > grid.segments || cc > grid.segments) continue
+            if (grid.inside[rr * stride + cc]) {
+              near = true
+              break
+            }
+          }
+        }
+        if (near) {
+          expect(Number.isFinite(grid.base[i])).toBe(true)
+          expect(grid.base[i]).toBeGreaterThan(400)
+          rimChecked++
+        }
+      }
+    }
+    expect(rimChecked).toBeGreaterThan(0)
+  })
+
+  it('编辑掩膜 alpha 会延伸到外沿一圈，外沿不再是透明缺口', () => {
+    const inst = makeTerrain()
+    const grid = buildTerrainGrid(POLY_A, { segments: 8 })
+    const stride = grid.stride
+    const alpha = new Float32Array(grid.vertexCount)
+    let insideIdx = -1
+    let outsideIdx = -1
+    let farOutside = -1
+    outer: for (let r = 0; r <= grid.segments; r++) {
+      for (let c = 0; c <= grid.segments; c++) {
+        const i = r * stride + c
+        if (grid.inside[i]) continue
+        // 找一个紧邻 inside 的外沿顶点，并记下它旁边的 inside 顶点
+        for (let dr = -1; dr <= 1; dr++) {
+          for (let dc = -1; dc <= 1; dc++) {
+            const rr = r + dr
+            const cc = c + dc
+            if (rr < 0 || cc < 0 || rr > grid.segments || cc > grid.segments) continue
+            const j = rr * stride + cc
+            if (grid.inside[j]) {
+              outsideIdx = i
+              insideIdx = j
+              break outer
+            }
+          }
+        }
+      }
+    }
+    const ir = Math.floor(insideIdx / stride)
+    const ic = insideIdx % stride
+    for (let i = 0; i < grid.vertexCount; i++) {
+      if (grid.inside[i] || i === outsideIdx) continue
+      const r = Math.floor(i / stride)
+      const c = i % stride
+      if (Math.abs(r - ir) <= 1 && Math.abs(c - ic) <= 1) continue
+      farOutside = i
+      break
+    }
+    expect(insideIdx).toBeGreaterThanOrEqual(0)
+    expect(outsideIdx).toBeGreaterThanOrEqual(0)
+    expect(farOutside).toBeGreaterThanOrEqual(0)
+    alpha[insideIdx] = 0.8
+    alpha[farOutside] = 0.5 // 模拟增量掩膜遗留脏值
+    inst._extendMaskAlphaToOuterRim(alpha, grid)
+    expect(alpha[insideIdx]).toBeCloseTo(0.8, 5)
+    expect(alpha[outsideIdx]).toBeCloseTo(0.8, 5)
+    expect(alpha[farOutside]).toBe(0)
+  })
+})
+
+describe('只读视图贴图调度（多区域快速添加时避免长时间灰块）', () => {
+  it('静态快档队列最多并行 2 路，不再整队串行等待单个区域的重试', async () => {
+    const inst = makeTerrain()
+    const views = ['region-1', 'region-2', 'region-3'].map((id) => ({
+      id,
+      grid: {},
+      mesh: { material: { map: {} } },
+      textureSize: 1024,
+      texturePending: false,
+      _upgradeDone: true
+    }))
+    for (const v of views) inst._views.set(v.id, v)
+    inst._bakeQueue.push('region-1', 'region-2', 'region-3')
+    let started = 0
+    const resolvers: Array<() => void> = []
+    inst._bakeStaticViewTexture = async () => {
+      started++
+      await new Promise<void>((resolve) => resolvers.push(resolve))
+      return inst
+    }
+    void inst._pumpStaticBakes()
+    expect(started).toBe(2)
+    expect(inst._bakeQueue).toEqual(['region-3'])
+    resolvers[0]()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(started).toBe(3)
+    for (const r of resolvers.slice(1)) r()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(inst._staticBakeWorkers).toBe(0)
+    expect(inst._bakeRunning).toBe(false)
+  })
+
+  it('高清升档要等活动贴图和快档队列都空闲后才开始', async () => {
+    const inst = makeTerrain()
+    const grid = makeGrid(POLY_A)
+    const view: any = {
+      id: 'region-1',
+      grid,
+      mesh: { material: { map: {} } },
+      textureSize: 1024,
+      texturePending: false
+    }
+    inst._views.set('region-1', view)
+    const upgrade = vi.fn(async () => true)
+    inst._upgradeStaticViewTexture = upgrade
+    inst._texturePending = true
+    inst._queueStaticUpgrade('region-1')
+    expect(upgrade).not.toHaveBeenCalled()
+    expect(inst._staticUpgradeQueue).toEqual(['region-1'])
+
+    inst._texturePending = false
+    inst._bakeQueue.push('region-2')
+    inst._pumpStaticUpgrades()
+    expect(upgrade).not.toHaveBeenCalled()
+
+    inst._bakeQueue.length = 0
+    inst._pumpStaticUpgrades()
+    expect(upgrade).toHaveBeenCalledTimes(1)
+    await new Promise((r) => setTimeout(r, 0))
+    expect(inst._staticUpgradeRunning).toBe(false)
+    expect(view._upgradeDone).toBe(true)
+  })
+
+  it('升档被新到的高优先级贴图任务打断时会放回队列，而不是继续抢占瓦片', async () => {
+    const inst = makeTerrain()
+    const view: any = {
+      id: 'region-1',
+      grid: makeGrid(POLY_A),
+      mesh: { material: { map: {} } },
+      textureSize: 1024,
+      texturePending: false
+    }
+    inst._views.set('region-1', view)
+    inst._upgradeStaticViewTexture = vi.fn(async () => {
+      // 模拟升档过程中新到活动区贴图任务 → 本轮让路返回 false
+      inst._texturePending = true
+      return false
+    })
+    inst._queueStaticUpgrade('region-1')
+    await new Promise((r) => setTimeout(r, 0))
+    expect(inst._staticUpgradeQueue).toEqual(['region-1'])
+    expect(view._upgradeDone).toBeFalsy()
+    inst._texturePending = false
   })
 })

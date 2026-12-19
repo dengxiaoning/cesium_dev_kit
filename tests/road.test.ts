@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import * as THREE from 'three'
 import { Road, createRoadAdapter } from '../src/utils/cesiumPluginsExtends/libs/Road'
 import {
   isValidLngLat,
@@ -1685,5 +1686,103 @@ describe('refreshSurface：地形改完重新贴地', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('three 后端中心线高程缓存（改路宽不再重采地形）', () => {
+  /** 给 RoadThreeLayer 用的 Cesium mock：Cartesian3 需要 x/y/z，Cartographic 需要 height */
+  function makeThreeCesium() {
+    const base = makeCesium()
+    return {
+      ...base,
+      Cartesian3: {
+        fromDegrees: (lng: number, lat: number, height: number) => ({
+          x: lng * 111000,
+          y: lat * 111000,
+          z: height,
+          lng,
+          lat,
+          height
+        })
+      },
+      Cartographic: {
+        fromCartesian: (c: any) => ({
+          longitude: c.lng ?? 0,
+          latitude: c.lat ?? 0,
+          height: c.height ?? 0
+        }),
+        fromDegrees: (lng: number, lat: number) => ({ longitude: lng, latitude: lat })
+      }
+    }
+  }
+
+  function attachThree(road: any) {
+    const scene = new THREE.Scene()
+    road.attachThreeRenderer({ three: THREE, scene })
+    return scene
+  }
+
+  it('setWidth 命中缓存：不再调用 heightProvider 重采中心线 / 边线', () => {
+    const road: any = new Road(makeViewer(), makeThreeCesium())
+    const provider = vi.fn((_lng: number, _lat: number) => 1000)
+    road.setHeightProvider(provider)
+    attachThree(road)
+    provider.mockClear()
+
+    road.applyState([VALID_ROAD])
+    const [state] = road.getAllRoads()
+    const afterRender = provider.mock.calls.length
+    expect(afterRender).toBeGreaterThan(0)
+
+    // 改宽只重建边线几何，中心线高程走缓存，不应再触发任何地形采样
+    provider.mockClear()
+    road.setWidth(state.id, 24)
+    expect(provider).not.toHaveBeenCalled()
+
+    // 材质变化同样不影响高程缓存
+    road.setSurface(state.id, { material: { kind: 'color', color: '#3f444c', opacity: 0.9 } })
+    expect(provider).not.toHaveBeenCalled()
+    road.destroy()
+  })
+
+  it('地形变化（setHeightProvider）或几何变化（moveRoad）后缓存失效并重新采样', () => {
+    const road: any = new Road(makeViewer(), makeThreeCesium())
+    const provider = vi.fn((_lng: number, _lat: number) => 1000)
+    road.setHeightProvider(provider)
+    attachThree(road)
+    road.applyState([VALID_ROAD])
+    const [state] = road.getAllRoads()
+
+    provider.mockClear()
+    road.moveRoad(state.id, 0.001, 0.001)
+    expect(provider.mock.calls.length).toBeGreaterThan(0)
+
+    const next = vi.fn((_lng: number, _lat: number) => 1200)
+    road.setHeightProvider(next)
+    expect(next.mock.calls.length).toBeGreaterThan(0)
+    road.destroy()
+  })
+
+  it('横向坡度会体现在左右边线高程上（横坡路面不是死平）', () => {
+    const road: any = new Road(makeViewer(), makeThreeCesium())
+    // 坡度只随纬度线性变化：横向探针能测出非零坡度
+    road.setHeightProvider((_lng: number, lat: number) => (lat - 30.67) * 100000)
+    attachThree(road)
+    road.applyState([VALID_ROAD])
+    const [state] = road.getAllRoads()
+    const edges = road._bandEdges.get(state.id)
+    expect(edges).toBeTruthy()
+    const n = edges.left.length
+    expect(n).toBeGreaterThan(2)
+    // 找一对非零横向坡度的点：左右边线高程应不同
+    let differs = false
+    for (let i = 0; i < n; i++) {
+      if (Math.abs(edges.left[i].height - edges.right[i].height) > 1e-6) {
+        differs = true
+        break
+      }
+    }
+    expect(differs).toBe(true)
+    road.destroy()
   })
 })

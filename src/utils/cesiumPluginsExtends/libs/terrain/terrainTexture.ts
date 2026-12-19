@@ -166,6 +166,154 @@ function clamp(value: number, min: number, max: number) {
   return value < min ? min : value > max ? max : value
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 瓦片请求的**全局限流闸门**（跨烘焙链共享）
+//
+// 烘焙一共有四条链：活动区快档、活动区升清、只读快档、只读升清。每条链内部各开
+// 8 个 worker，彼此互不认识 —— 最坏 32 并发打同一个影像服务，而天地图单 key
+// 大约 18 并发就开始回 429。429 又会被各链的失败重试继续放大（探针失败被当成
+// 黑瓦 → 整层降级重烘 ×3、8 次退避重试、重试不 memo），于是**越限流越重试、
+// 越重试越限流**，屏幕上就是「贴图变灰 + 一直卡着，过很久才自己恢复」。
+//
+// 这里把所有烘焙请求收进一个模块级的闸门：
+//   1. 全局同时在飞的瓦片 ≤ GLOBAL_TILE_SLOTS，单个影像服务 ≤ HOST_TILE_SLOTS；
+//   2. 撞到 429 / 503 就进入冷却（优先用服务端的 Retry-After），冷却期间谁也别发，
+//      冷却还剩很久时新烘焙直接快速失败，让各条链按自己的退避去重试。
+// 同时每个请求都带 `throttleByServer` 交给 Cesium 的 RequestScheduler 记账，
+// 与 Cesium 自己的底图请求共享同一份「单服务器并发」额度（默认 18/服务器）。
+// ─────────────────────────────────────────────────────────────────────────────
+/** 所有烘焙链合起来同时在飞的瓦片上限 */
+const GLOBAL_TILE_SLOTS = 8
+/** 单个影像服务（同一个 origin）同时在飞的瓦片上限 */
+const HOST_TILE_SLOTS = 6
+/** 撞限流后的默认冷却时长（服务端给了 Retry-After 时以它为准） */
+const RATE_LIMIT_COOLDOWN_MS = 8000
+/** 冷却剩余超过这个数就直接判失败让上层退避，别把整张烘焙耗在干等上 */
+const FAIL_FAST_COOLDOWN_MS = 4000
+
+type TileRelease = () => void
+
+/**
+ * 一个「并发槽位 + 冷却熔断」的闸门。
+ *
+ * `acquire()` 返回释放函数，冷却期间会一直排队等到冷却结束；`penalize()` 把闸门
+ * 按住一段时间，期间所有 `acquire()` 都拿不到槽位 —— 这就是限流窗口里的「集体让路」。
+ */
+class TileGate {
+  private active = 0
+  private waiters: Array<(release: TileRelease) => void> = []
+  private cooldownUntil = 0
+  private pumpTimer: ReturnType<typeof setTimeout> | null = null
+  private max: number
+
+  constructor(max: number) {
+    this.max = max
+  }
+
+  /** 熔断中还要等多久（毫秒），0 表示现在就能发 */
+  get coolingMs(): number {
+    return Math.max(0, this.cooldownUntil - Date.now())
+  }
+
+  /** 服务端限流了：按住闸门一段时间 */
+  penalize(ms: number): void {
+    const until = Date.now() + Math.min(60000, Math.max(500, ms))
+    if (until <= this.cooldownUntil) return
+    this.cooldownUntil = until
+    if (this.pumpTimer !== null) clearTimeout(this.pumpTimer)
+    this.pumpTimer = setTimeout(() => {
+      this.pumpTimer = null
+      this.pump()
+    }, until - Date.now())
+  }
+
+  /** 申请一个槽位，返回释放函数（重复调用无副作用） */
+  acquire(): Promise<TileRelease> {
+    return new Promise<TileRelease>((resolve) => {
+      this.waiters.push(resolve)
+      this.pump()
+    })
+  }
+
+  private pump(): void {
+    if (this.coolingMs > 0) return
+    while (this.active < this.max && this.waiters.length > 0) {
+      const resolve = this.waiters.shift() as (release: TileRelease) => void
+      this.active++
+      let released = false
+      resolve(() => {
+        if (released) return
+        released = true
+        this.active = Math.max(0, this.active - 1)
+        this.pump()
+      })
+    }
+  }
+}
+
+const globalTileGate = new TileGate(GLOBAL_TILE_SLOTS)
+const hostTileGates = new Map<string, TileGate>()
+function hostGateOf(origin: string): TileGate {
+  let gate = hostTileGates.get(origin)
+  if (!gate) {
+    gate = new TileGate(HOST_TILE_SLOTS)
+    hostTileGates.set(origin, gate)
+  }
+  return gate
+}
+
+/** 取瓦片的 origin（`https://t0.tianditu.gov.cn`），用来做按服务分组的限流 */
+function providerOrigin(provider: any): string {
+  const raw =
+    (provider && provider._resource && (provider._resource.url || provider._resource._url)) ||
+    (provider && provider._tileProvider && provider._tileProvider._resource &&
+      (provider._tileProvider._resource.url || provider._tileProvider._resource._url)) ||
+    (provider && (provider.url || provider._url)) ||
+    ''
+  const m = String(raw).match(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]+/i)
+  return m ? m[0].toLowerCase() : String(raw) || 'unknown'
+}
+
+function statusOf(err: any): number {
+  const s = err && (err.statusCode || (err.response && err.response.status))
+  return typeof s === 'number' ? s : 0
+}
+
+/** 服务端给过 `Retry-After` 就一定是限流类响应（哪怕状态码不是 429） */
+function retryAfterMs(err: any): number {
+  try {
+    const headers = err && err.responseHeaders
+    if (!headers) return 0
+    const raw = headers['retry-after'] != null ? headers['retry-after'] : headers['Retry-After']
+    if (raw == null) return 0
+    const secs = Number(raw)
+    if (Number.isFinite(secs)) return Math.min(60000, Math.max(1000, secs * 1000))
+    const at = Date.parse(String(raw))
+    if (!Number.isNaN(at)) return Math.min(60000, Math.max(1000, at - Date.now()))
+  } catch (e) {
+    /* 读头失败就按默认冷却走 */
+  }
+  return 0
+}
+
+function isRateLimitError(err: any): boolean {
+  const s = statusOf(err)
+  if (s === 429 || s === 503) return true
+  return retryAfterMs(err) > 0
+}
+
+/** 撞限流：把「全局」和「这个服务」两道闸门一起按住，四条烘焙链一起让路 */
+function penalizeRateLimit(provider: any, ms: number): void {
+  const wait = ms > 0 ? ms : RATE_LIMIT_COOLDOWN_MS
+  globalTileGate.penalize(wait)
+  hostGateOf(providerOrigin(provider)).penalize(wait)
+}
+
+/** 限流退避：指数 + 抖动。固定 120ms 的线性退避躲不开服务端的惩罚窗口 */
+function rateLimitBackoff(attempt: number): number {
+  return Math.min(8000, 600 * Math.pow(2, attempt)) + Math.floor(Math.random() * 400)
+}
+
 /**
  * 从影像图层取一块范围内的地表纹理。
  *
@@ -185,6 +333,10 @@ export async function buildImageryTexture(
   options: TerrainTextureOptions = {}
 ): Promise<TerrainTextureResult | null> {
   if (typeof document === 'undefined') return null
+  // 服务端正在限流（429 冷却窗口内）：立刻判失败，让各条烘焙链按自己的退避重试。
+  // 硬着头皮发下去只会把几十张瓦片一张张撞死在 429 上，把限流窗口越拖越长 ——
+  // 这正是「加到第四个区域后卡很久才恢复」的来源。
+  if (globalTileGate.coolingMs > FAIL_FAST_COOLDOWN_MS) return null
   // 支持传数组：按「自下而上」的顺序把每个可见影像图层都叠一遍，拼出**屏幕上看到的那张图**。
   // 只取第一个能取到瓦片的图层是错的：全局底图（Ion）在下面，业务底图（天地图）压在上面，
   // 取到最底层就会出现「刷的是路面、贴上来的却是草地」——两张图的成像本来就不一样。
@@ -306,15 +458,15 @@ export async function buildImageryTexture(
   ;(globalThis as any).__terrainTexDebug = { start: Date.now(), layers: debugLayers }
   const toDeg = (rad: number) => (rad * 180) / Math.PI
   // 并发必须限流：一次把几百张瓦片同时甩给天地图，服务端直接回 429，
-  // 失败的瓦片会留下画布底色（灰绿），拼出来就是一块发白发糊的补丁 ——
-  // 这正是「编辑区贴图和周围对不上」最直观的来源。
-  // 这里改成小并发 + 失败重试，宁可慢几百毫秒也要把瓦片拿全。
-  // 小并发 + 长退避：天地图对单 IP 的并发很敏感，10 并发会被整批 429，
-  // 失败的瓦片留底色，拼出来就是一块发灰的补丁。
+  // 失败的瓦片会留下画布底色（灰绿），拼出来就是一块发白发糊的补丁。
+  //
+  // 这里的 8 只是**单张烘焙内部**的 worker 数。四条烘焙链加起来的总并发由上面的
+  // 模块级闸门（globalTileGate / hostTileGates）统一收口 —— 没有它，最坏 32 并发
+  // 打同一个 key，天地图直接整段 429，谁也拿不到图。
+  //
   // 实测：Ion 单张瓦片常常要 5~8s（海外节点 + 限流），4 并发 × 4 次重试会把
-  // 一次烘焙拖到 1~4 分钟，编辑区在这段时间里只能退回顶点色 —— 屏幕上就是
-  // 一块与周围影像完全不同的矩形色板。这里把并发提到 8、重试压到 2 次，
-  // 宁可留一两张缺口（由低一级瓦片补），也要让贴图在十几秒内出现。
+  // 一次烘焙拖到 1~4 分钟，编辑区在这段时间里只能退回顶点色。这里保持 8 并发 +
+  // 2 次重试，宁可留一两张缺口（由低一级瓦片补），也要让贴图在十几秒内出现。
   const concurrency = 8
 
   const cachedImage = (cache: any, x: number, y: number, lv: number) => {
@@ -327,6 +479,108 @@ export async function buildImageryTexture(
   }
   const tileCount = (r: { x0: number; x1: number; y0: number; y1: number } | null) =>
     r ? (r.x1 - r.x0 + 1) * (r.y1 - r.y0 + 1) : 0
+
+  /**
+   * 取一张瓦片：先过**全局 / 单服务两道闸门**，再交给 Cesium 的 RequestScheduler
+   * 记账，最后带超时返回。
+   *
+   * 返回值约定（调用方必须区分清楚）：
+   * - 图片对象：取到了；
+   * - `'TILE_TIMEOUT'`：等超时了（请求可能还在飞，槽位会在它落定时才释放）；
+   * - `'RATE_LIMITED'`：服务端限流 / Cesium 单服务器额度用尽 —— **这不是黑瓦片**，
+   *   调用方要退避重试；当成黑瓦会触发「整层降级重烘」，把限流窗口越拖越长；
+   * - `'ERROR'`：其它错误。
+   */
+  const requestTileImage = async (
+    provider: any,
+    x: number,
+    y: number,
+    lv: number,
+    timeoutMs: number
+  ): Promise<any> => {
+    const host = providerOrigin(provider)
+    const hostGate = hostGateOf(host)
+    // 冷却还剩很久：直接让上层退避，别把槽位和时间预算都耗在排队上
+    if (
+      globalTileGate.coolingMs > FAIL_FAST_COOLDOWN_MS ||
+      hostGate.coolingMs > FAIL_FAST_COOLDOWN_MS
+    ) {
+      return 'RATE_LIMITED'
+    }
+    // 固定「先全局、后单机」的加锁顺序，两道闸门不会互相等死
+    const releaseGlobal = await globalTileGate.acquire()
+    let releaseHost: TileRelease | null = null
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      if (releaseHost) releaseHost()
+      releaseGlobal()
+    }
+    releaseHost = await hostGate.acquire()
+
+    // 从这里开始释放责任归 `release()`：要么请求落定触发，要么兜底定时器触发
+    let issued = false
+    let guard: ReturnType<typeof setTimeout> | null = null
+    try {
+      // throttleByServer：让烘焙请求和 Cesium 自己的底图共享同一份「单服务器并发」
+      // 额度（默认 18）；throttle:false 表示拿到额度**立刻发** —— 进 Cesium 的优先级
+      // 堆会被底图挤掉（堆长只有 20），而且要等渲染循环才真正发出。
+      //
+      // 但「服务器额度暂时被底图占满」时 RequestScheduler 会让 requestImage 直接返回
+      // undefined。这不是 429、也不是失败，只是本地并发槽暂时没空：早先这里立刻返回
+      // RATE_LIMITED，结果球面正在加载底图时 144 张瓦片里有上百张瞬间判失败（一次
+      // 烘焙缺 50+ 张），整张结果超过缺瓦阈值被丢弃 —— 编辑区就一直停在顶点色灰块。
+      // 正确做法是短暂等一下再试（不发网络请求，直到本张超时），把额度让给底图请求先落定。
+      const deadline = Date.now() + Math.max(50, timeoutMs)
+      let raw: any = null
+      for (;;) {
+        let request: any = null
+        try {
+          if (Cesium && typeof Cesium.Request === 'function') {
+            request = new Cesium.Request({ throttle: false, throttleByServer: true })
+          }
+        } catch (e) {
+          request = null
+        }
+        raw = request
+          ? provider.requestImage(x, y, lv, request)
+          : provider.requestImage(x, y, lv)
+        if (raw !== undefined && raw !== null) break
+        if (cancelled()) return 'ERROR'
+        const left = deadline - Date.now()
+        if (left <= 0) return 'TILE_TIMEOUT'
+        await new Promise((resolve) => setTimeout(resolve, Math.min(50, left)))
+      }
+      issued = true
+      // 槽位必须等**请求真正落定**才释放：超时只是调用方不等了，请求还在飞，
+      // 这时立刻补位会让实际并发一路涨上去，把限流打得更死。
+      Promise.resolve(raw).then(release, release)
+      guard = setTimeout(release, timeoutMs + 5000)
+      try {
+        return await Promise.race([
+          Promise.resolve(raw),
+          new Promise((resolve) => setTimeout(() => resolve('TILE_TIMEOUT'), timeoutMs))
+        ])
+      } catch (e) {
+        if (isRateLimitError(e)) {
+          penalizeRateLimit(provider, retryAfterMs(e))
+          return 'RATE_LIMITED'
+        }
+        return 'ERROR'
+      }
+    } catch (e) {
+      if (isRateLimitError(e)) {
+        penalizeRateLimit(provider, retryAfterMs(e))
+        return 'RATE_LIMITED'
+      }
+      return 'ERROR'
+    } finally {
+      // 请求还没落定就留着兜底定时器，稍后由它释放槽位；已落定则清掉
+      if (!issued) release()
+      else if (released && guard !== null) clearTimeout(guard)
+    }
+  }
 
   /**
    * 把某一层的瓦片叠到画布上；返回成功 / 失败张数与实际层级。
@@ -378,22 +632,37 @@ export async function buildImageryTexture(
         pts.map((pt) =>
           Promise.race([
             Promise.resolve()
-              .then(() => provider.requestImage(pt[0], pt[1], level))
+              .then(() => requestTileImage(provider, pt[0], pt[1], level, 1500))
               .catch(() => null),
             new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 1500))
           ])
         )
       )
-      const timeouts = results.filter((r) => r === 'TIMEOUT').length
-      const blacks = results.filter((r) => r !== 'TIMEOUT' && isBlankTile(r)).length
-      if (timeouts >= 3) {
-        // 探针都在超时（服务端排队/初始化慢）。底图按当前层级直接开烘，失败交给
-        // 单张超时与整层放弃兜底；上层注记层两次都超时就整层跳过，别耗光预算。
+      const timeouts = results.filter((r) => r === 'TIMEOUT' || r === 'TILE_TIMEOUT').length
+      const throttled = results.filter((r) => r === 'RATE_LIMITED').length
+      // null = 请求抛错；'ERROR' = 其它错误。两者都是「没拿到图」，**不是黑瓦片**
+      const failed = results.filter((r) => r === null || r === 'ERROR').length
+      const images = results.filter(
+        (r) =>
+          r &&
+          r !== 'TIMEOUT' &&
+          r !== 'TILE_TIMEOUT' &&
+          r !== 'RATE_LIMITED' &&
+          r !== 'ERROR'
+      )
+      const blacks = images.filter((r) => isBlankTile(r)).length
+      // 取不到图（超时 / 限流 / 报错）绝不能当成黑瓦片去降级：限流时探针全失败，
+      // 旧逻辑 `isBlankTile(null) === true` 会判成「这一级全是黑图」→ level-- 重探
+      // → 请求量 ×3 → 429 窗口越拖越长，屏幕上就是「灰块 + 卡很久才恢复」。
+      if (timeouts + throttled + failed >= 3) {
+        // 探针都在失败（服务端排队 / 限流 / 初始化慢）。底图按当前层级直接开烘，
+        // 失败交给单张超时与整层放弃兜底；上层注记层两次都失败就整层跳过。
         if (isBase) break
         probeTimeouts++
         if (probeTimeouts >= 2) return { ok: 0, bad: 0, level, skipped: true }
         continue
       }
+      // 只有**真的拿到了图、而且是黑图**才认定该层级超出影像可用范围
       if (blacks >= 3) {
         if (level <= minLv) break
         level--
@@ -430,7 +699,13 @@ export async function buildImageryTexture(
     }
     let ok = 0
     let bad = 0
-    const reasons: Record<string, number> = { timeout: 0, error: 0, black: 0, empty: 0 }
+    const reasons: Record<string, number> = {
+      timeout: 0,
+      error: 0,
+      black: 0,
+      empty: 0,
+      ratelimit: 0
+    }
     // 第一遍成功后重试仍失败的瓦片（留给第二遍小并发补漏）
     const pending: Array<(typeof tasks)[number]> = []
     let dead = false
@@ -462,34 +737,46 @@ export async function buildImageryTexture(
           lastReason = 'timeout'
           break
         }
-        try {
-          const image: any = await Promise.race([
-            Promise.resolve().then(() => provider.requestImage(task.x, task.y, level)),
-            new Promise((resolve) => setTimeout(() => resolve('TILE_TIMEOUT'), TILE_TIMEOUT))
-          ])
-          if (image === 'TILE_TIMEOUT') {
-            reasons.timeout++
-            lastReason = 'timeout'
-          } else {
-            const kind = tileKind(image)
-            if (kind === 'black') {
-              reasons.black++
-              lastReason = 'black'
-            } else if (paint(image, task)) {
-              if (kind === 'empty') reasons.empty++
-              ok++
-              return
-            }
-          }
-        } catch (e) {
+        // 服务端正在限流冷却：这一层直接收工，别再一张张往 429 上撞
+        if (globalTileGate.coolingMs > FAIL_FAST_COOLDOWN_MS) {
+          lastReason = 'ratelimit'
+          break
+        }
+        // 单张超时不能超过整张烘焙剩余预算：否则到点前最后几秒起的请求还要再等
+        // 一个完整 TILE_TIMEOUT，把 `_requestTexture` 的 20s 外层超时顶爆，明明 64 张
+        // 里已经拿到 63 张的结果也会被整张丢掉（区域一直灰着反复重烘）。
+        const remaining = Math.max(250, Math.min(TILE_TIMEOUT, deadline - Date.now()))
+        const image: any = await requestTileImage(provider, task.x, task.y, level, remaining)
+        if (image === 'RATE_LIMITED') {
+          // 限流退避：指数 + 抖动。固定 120ms 的线性退避躲不开服务端的惩罚窗口，
+          // 只会把重试继续灌进 429，让限流窗口越拖越长（「过很久才恢复」的来源）
+          reasons.ratelimit++
+          lastReason = 'ratelimit'
+          await new Promise((r) => setTimeout(r, rateLimitBackoff(attempt)))
+          continue
+        }
+        if (image === 'ERROR') {
           reasons.error++
           lastReason = 'error'
+        } else if (image === 'TILE_TIMEOUT') {
+          reasons.timeout++
+          lastReason = 'timeout'
+        } else {
+          const kind = tileKind(image)
+          if (kind === 'black') {
+            reasons.black++
+            lastReason = 'black'
+          } else if (paint(image, task)) {
+            if (kind === 'empty') reasons.empty++
+            ok++
+            return
+          }
         }
         // 整层已经确定取不到：不再重试，直接记失败。
         // 8 个 worker 同时起步，服务端限流时第一批可能全超时（ok=0 bad≥2），
         // 早先在 2 张失败时就杀掉整层，导致整张作废、区域切回来永远没贴图。
         if (ok === 0 && bad >= 6) break
-        // 退避：429 / 网络抖动都能靠这一下缓过来
+        // 普通抖动的退避
         await new Promise((r) => setTimeout(r, 120 * (attempt + 1)))
       }
       void lastReason
@@ -535,13 +822,66 @@ export async function buildImageryTexture(
       if (cancelled()) return { ok: 0, bad: 0, level, skipped: true }
       if (processed < retry.length) break
     }
+    // 还是补不上的缺口（典型是高层级黑瓦 / 个别超时）用低一级父瓦片的对应子块兜底：
+    // 底图任意一个缺块都会露出画布底色 `#6b6f5f`，在编辑后的地表上就是一块突兀的
+    // 灰绿补丁。宁可局部略糊一点，也不能留灰块。只处理底图；注记层缺失无伤大雅。
+    if (isBase && pending.length && !cancelled() && Date.now() < deadline) {
+      const holes = pending.splice(0, pending.length)
+      const fillDeadline = Math.min(deadline, Date.now() + 4000)
+      let holeCursor = 0
+      const fillHole = async (task: (typeof tasks)[number]) => {
+        for (let d = 1; d <= 4 && !cancelled() && Date.now() < fillDeadline; d++) {
+          const parentLevel = level - d
+          if (parentLevel < minLv) break
+          const div = 1 << d
+          const parentX = Math.floor(task.x / div)
+          const parentY = Math.floor(task.y / div)
+          const left = fillDeadline - Date.now()
+          if (left <= 0) break
+          const image: any = await requestTileImage(
+            provider,
+            parentX,
+            parentY,
+            parentLevel,
+            Math.min(2200, Math.max(200, left))
+          )
+          if (!image || typeof image === 'string') continue
+          const iw = image.width || image.naturalWidth
+          const ih = image.height || image.naturalHeight
+          if (!iw || !ih || tileKind(image) === 'black') continue
+          const sx = (task.x % div) * (iw / div)
+          const sy = (task.y % div) * (ih / div)
+          ctx.save()
+          ctx.globalAlpha = alpha
+          ctx.drawImage(image, sx, sy, iw / div, ih / div, task.px, task.py, task.pw, task.ph)
+          ctx.restore()
+          ok++
+          bad = Math.max(0, bad - 1)
+          return true
+        }
+        return false
+      }
+      const fillWorkers = Math.min(3, holes.length)
+      await Promise.all(
+        Array.from({ length: fillWorkers }, async () => {
+          while (holeCursor < holes.length && !cancelled() && Date.now() < fillDeadline) {
+            const task = holes[holeCursor++]
+            await fillHole(task)
+          }
+        })
+      )
+      if (cancelled()) return { ok: 0, bad: 0, level, skipped: true }
+    }
     dbg.ok = ok
     dbg.bad = bad
     dbg.reasons = reasons
-    // blackRatio：这一层「黑瓦片」占任务总数的比例。整层黑瓦片占比很高说明
-    // 这个层级已超出影像本身可用的最大级别（例如 Bing 在这片区域 z18 直接回黑图），
-    // 调用方据此降一级重烘，而不是留着几十张黑块缺口 / 灰底补丁。
-    return { ok, bad, level, blackRatio: tasks.length ? reasons.black / tasks.length : 0 }
+    // blackRatio：这一层「拿到的图里有多少是黑瓦」。分母用**真正拿到的图**
+    // （ok 含透明空瓦 + 正常画上的 + black），不用任务总数 —— 限流 / 超时会让大量
+    // 任务根本没发出去，拿任务总数当分母会把「只拿到 3 张、恰好 2 张黑」算成 67%
+    // 去整层降级重烘，请求量 ×3，把 429 窗口越拖越长。
+    // 样本不足 6 张时不下结论（返回 0）：几张图判不出「这一级超出影像可用范围」。
+    const fetched = ok + reasons.black
+    return { ok, bad, level, blackRatio: fetched >= 6 ? reasons.black / fetched : 0 }
   }
 
   let tiles = 0
