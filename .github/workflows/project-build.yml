@@ -30,15 +30,6 @@ jobs:
       - name: Unit tests
         run: npm test
 
-      # MCP server 是独立发布的包，有自己的依赖和 lockfile，根目录的 npm ci 不会装它。
-      # 它对外是「AI 能看到什么」的接口，schema 写错不会编译报错，只能靠这两个测试兜。
-      # 只在 22.x 上跑一次：它不涉及库的编译产物，没必要跟着三档 Node 重复。
-      - name: MCP server tests
-        if: matrix.node-version == '22.x'
-        run: |
-          npm --prefix mcp ci --no-audit --no-fund
-          npm --prefix mcp test
-
       - name: Type check
         run: npm run typecheck
 
@@ -67,3 +58,15 @@ jobs:
       # 文档构建失败不阻塞示例，但要在 PR 阶段暴露出来
       - name: Build API docs
         run: npm run docs
+
+      # MCP server 是独立发布的包，有自己的依赖和 lockfile，根目录的 npm ci 不会装它。
+      # 它对外是「AI 能看到什么」的接口，schema 写错不会编译报错，只能靠这两个测试兜。
+      # 必须放在 Build API docs 之后：用刚生成的 docs/api-index.json 作为内置快照，
+      # 才能校验新功能（水域绘制、多区域地形等）确实已进入 AI 可检索的索引。
+      - name: MCP server tests
+        if: matrix.node-version == '22.x'
+        run: |
+          mkdir -p mcp/assets
+          cp docs/api-index.json mcp/assets/api-index.json
+          npm --prefix mcp ci --no-audit --no-fund
+          npm --prefix mcp test

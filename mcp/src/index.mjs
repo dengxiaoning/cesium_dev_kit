@@ -21,7 +21,8 @@ import { buildTerrainPlan, pickTerrainPayload, readTerrainContext, terrainPlanMa
 
 const BASE_URL = 'https://dengxiaoning.github.io/cesium_dev_kit'
 const INDEX_URL = `${BASE_URL}/api-index.json`
-const SNAPSHOT = new URL('./assets/api-index.json', import.meta.url)
+// src/index.mjs -> 包根 assets/api-index.json（不是 src/assets）
+const SNAPSHOT = new URL('../assets/api-index.json', import.meta.url)
 
 let cached = null
 

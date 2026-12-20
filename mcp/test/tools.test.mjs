@@ -477,8 +477,25 @@ test('validateScene：多区域地形 version=2 缺 regions / regions 为空时�
   assert.match(issues, /多区域地形节点 terrain-empty 的 regions 为空/)
 })
 
+async function readLocalApiIndex() {
+  const candidates = [
+    process.env.CESIUM_DEV_KIT_API_INDEX,
+    new URL('../assets/api-index.json', import.meta.url),
+    new URL('../../docs/api-index.json', import.meta.url)
+  ].filter(Boolean)
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(await readFile(candidate, 'utf8'))
+    } catch {
+      // try next candidate
+    }
+  }
+  return null
+}
+
 test('API 索引包含 TerrainEdit 多区域方法（列表/切换/增删/路由/显隐叠放/v2 导出）', async () => {
-  const index = JSON.parse(await readFile(new URL('../assets/api-index.json', import.meta.url), 'utf8'))
+  const index = await readLocalApiIndex()
+  assert.ok(index, '缺少本地 api-index.json（请先运行 npm run docs 或设置 CESIUM_DEV_KIT_API_INDEX）')
   const terrainEdit = index.classes.find((item) => item.name === 'TerrainEdit')
   assert.ok(terrainEdit, '缺少 TerrainEdit 类文档')
   assert.match(terrainEdit.summary, /多区域编辑/)
@@ -505,7 +522,8 @@ test('API 索引包含 TerrainEdit 多区域方法（列表/切换/增删/路由
 })
 
 test('API 索引包含水域编辑类、方法及独立/组合示例，便于 AI 检索', async () => {
-  const index = JSON.parse(await readFile(new URL('../assets/api-index.json', import.meta.url), 'utf8'))
+  const index = await readLocalApiIndex()
+  assert.ok(index, '缺少本地 api-index.json（请先运行 npm run docs 或设置 CESIUM_DEV_KIT_API_INDEX）')
   const waterEdit = index.classes.find((item) => item.name === 'WaterEdit')
   const terrainWater = index.classes.find((item) => item.name === 'TerrainWater')
   assert.ok(waterEdit, '缺少 WaterEdit 类文档')
