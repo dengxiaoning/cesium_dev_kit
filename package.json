@@ -1,6 +1,6 @@
 {
   "name": "cesium_dev_kit",
-  "version": "1.13.2",
+  "version": "1.14.0",
   "description": "A Cesium development kit: plotting, measurement, analysis, custom materials/primitives, sensors, heatmap, effects and more.",
   "keywords": [
     "cesium",
@@ -280,6 +280,16 @@
         "default": "./dist/earthwork.cjs"
       }
     },
+    "./water-edit": {
+      "import": {
+        "types": "./dist/water-edit.d.mts",
+        "default": "./dist/water-edit.mjs"
+      },
+      "require": {
+        "types": "./dist/water-edit.d.ts",
+        "default": "./dist/water-edit.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "typesVersions": {
@@ -352,6 +362,9 @@
       ],
       "earthwork": [
         "dist/earthwork.d.ts"
+      ],
+      "water-edit": [
+        "dist/water-edit.d.ts"
       ]
     }
   },

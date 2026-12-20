@@ -10,7 +10,7 @@ import {
   validateTwinScene
 } from '../src/utils/cesiumPluginsExtends/libs/twinSceneCore'
 import type { TwinSceneDoc } from '../src/utils/cesiumPluginsExtends/libs/twinSceneCore'
-import { TwinScene } from '../src/utils/cesiumPluginsExtends/libs/TwinScene'
+import { TwinScene, createTerrainAdapter } from '../src/utils/cesiumPluginsExtends/libs/TwinScene'
 
 function makeDoc(overrides: Partial<TwinSceneDoc> = {}): TwinSceneDoc {
   return {
@@ -540,6 +540,27 @@ describe('TwinScene 模块', () => {
     expect(events).toContain('capture')
     expect(events).toContain('apply')
     expect(events.filter((type) => type === 'capture')).toHaveLength(1)
+  })
+
+  it('createTerrainAdapter 优先采集 exportAll v2 多区域快照，旧实例退回 exportData', () => {
+    const v2 = { kind: 'cesium-dev-kit:terrain-edit', version: 2, activeId: 'region-2', regions: [] }
+    const multi = createTerrainAdapter({
+      exportAll: () => v2,
+      exportData: () => ({ kind: 'cesium-dev-kit:terrain-edit', version: 1 })
+    })
+    const nodes = multi.capture()
+    expect(nodes).toHaveLength(1)
+    expect(nodes[0].kind).toBe('terrain')
+    expect(nodes[0].payload).toBe(v2)
+
+    // 多区域数据为空（exportAll 返回 null）时退回当前区域 v1
+    const v1 = { kind: 'cesium-dev-kit:terrain-edit', version: 1 }
+    const fallback = createTerrainAdapter({ exportAll: () => null, exportData: () => v1 })
+    expect(fallback.capture()[0].payload).toBe(v1)
+
+    // 无 exportAll 的旧实例仍可用
+    const legacy = createTerrainAdapter({ exportData: () => v1 })
+    expect(legacy.capture()[0].payload).toBe(v1)
   })
 
   it('destroy 后可安全重复调用', () => {

@@ -118,14 +118,28 @@ try {
 
   // 索引快照过期时最容易悄无声息：新模块查不到，但工具照常返回「找不到类」。
   // 这里挑 1.6 / 1.7 新增的 Tiles、Video 做守门。
-  for (const name of ['Tiles', 'Video', 'TwinScene', 'Road']) {
+  for (const name of ['Tiles', 'Video', 'TwinScene', 'Road', 'TerrainEdit', 'WaterEdit', 'TerrainWater']) {
     const doc = await callTool('get_class_doc', { name })
     assert.ok(!doc.text.includes('找不到类'), `API 索引缺 ${name} 类，快照可能过期`)
+  }
+  for (const name of ['water', 'terrainWater']) {
+    const ex = await callTool('get_example', { name })
+    assert.ok(!ex.text.includes('找不到示例'), `API 索引缺 ${name} 示例，快照可能过期`)
   }
   const videoSearch = await callTool('search', { query: '视频融合' })
   assert.ok(videoSearch.text.includes('Video'), 'search 搜不到视频融合，索引可能过期')
   // 1.8 起地形编辑补了贴地与材质替换：索引里搜不到说明快照没跟着源码更新
-  for (const api of ['placeOnSurface', 'pickSurface', 'setFloorMaterial', 'runPlan']) {
+  for (const api of [
+    'placeOnSurface',
+    'pickSurface',
+    'setFloorMaterial',
+    'runPlan',
+    'addPolygon',
+    'listRegions',
+    'setActiveRegion',
+    'regionsAt',
+    'setStrokeRoute'
+  ]) {
     const hit = await callTool('search', { query: api })
     assert.ok(hit.text.includes(api), `API 索引缺 ${api}，快照可能过期（跑 npm run docs:all）`)
   }
@@ -134,7 +148,12 @@ try {
     const hit = await callTool('search', { query: api })
     assert.ok(hit.text.includes(api), `API 索引缺 ${api}，快照可能过期（跑 npm run docs:all）`)
   }
-  console.log('✔ 索引新鲜度：Tiles / Video / TwinScene / 地形贴地与材质 / 道路绑定可查')
+  // 水域插件：湖泊/河流绘制、视觉热更新、导入导出、组合门面与草稿拾取点都要能被搜到
+  for (const api of ['addWater', 'setWaterPath', 'setVisualOptions', 'refreshHostScopes', 'getDraftPath', 'exportAll']) {
+    const hit = await callTool('search', { query: api })
+    assert.ok(hit.text.includes(api), `API 索引缺 ${api}，快照可能过期（跑 npm run docs:all）`)
+  }
+  console.log('✔ 索引新鲜度：Tiles / Video / TwinScene / 地形与水域 / 道路绑定可查')
 
   // 2.5 地形计划：不给范围也要能提示清楚，给了范围要产出可执行 JSON
   const planBad = await callTool('terrain_plan', {

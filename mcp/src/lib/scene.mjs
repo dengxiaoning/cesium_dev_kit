@@ -122,9 +122,85 @@ function customSummary(node) {
     if (payload.show === false) bits.push('隐藏')
     return bits.join(' · ')
   }
-  // terrain：TerrainEdit.exportData() 的快照。里面是几万个浮点的高度场，
+  // water：WaterEdit.exportAll() 的水域快照（多区域 scopes + 湖泊/河流等 bodies）
+  if (node.kind === 'water') {
+    const scopes = Array.isArray(payload.scopes) ? payload.scopes : []
+    const bodies = []
+    for (const scope of scopes) {
+      if (scope && Array.isArray(scope.bodies)) bodies.push(...scope.bodies)
+    }
+    bits.push(`${scopes.length} 个区域`)
+    if (bodies.length) {
+      const counts = {}
+      for (const body of bodies) {
+        const t = body && body.type ? String(body.type) : 'unknown'
+        counts[t] = (counts[t] || 0) + 1
+      }
+      const lakes =
+        (counts.lake || 0) + (counts.pond || 0) + (counts.legacy || 0)
+      const rivers = (counts.river || 0) + (counts.stream || 0)
+      const parts = []
+      if (lakes) parts.push(`湖泊 ${lakes}`)
+      if (rivers) parts.push(`河流 ${rivers}`)
+      const known = new Set(['lake', 'pond', 'legacy', 'river', 'stream'])
+      const others = Object.entries(counts)
+        .filter(([type]) => !known.has(type))
+        .map(([type, count]) => `${type} ${count}`)
+      parts.push(...others)
+      bits.push(`水体 ${bodies.length}${parts.length ? `（${parts.join(' / ')}）` : ''}`)
+    } else {
+      bits.push('无水体')
+    }
+    if (payload.activeScopeId) bits.push(`活动区 ${payload.activeScopeId}`)
+    return bits.join(' · ')
+  }
+  // terrain：TerrainEdit 快照。里面是几万个浮点的高度场，
   // 直接把 JSON 丢给模型等于让它数格子，这里只抽出能指挥下一步动作的那几项。
   if (node.kind === 'terrain') {
+    // 多区域快照（exportAll()，version: 2）：regions 数组，每块内含 v1 同构字段
+    if (Array.isArray(payload.regions)) {
+      const regions = payload.regions.filter((r) => r && typeof r === 'object')
+      bits.push(`${regions.length} 个区域`)
+      if (payload.activeId) bits.push(`活动 ${payload.activeId}`)
+      let minH = Infinity
+      let maxH = -Infinity
+      let cut = 0
+      let fill = 0
+      let hidden = 0
+      for (const region of regions) {
+        if (region.visible === false) hidden += 1
+        const s = region.stats
+        if (!s) continue
+        if (isFiniteNumber(s.minHeight)) minH = Math.min(minH, s.minHeight)
+        if (isFiniteNumber(s.maxHeight)) maxH = Math.max(maxH, s.maxHeight)
+        if (isFiniteNumber(s.cutVolume)) cut += s.cutVolume
+        if (isFiniteNumber(s.fillVolume)) fill += s.fillVolume
+      }
+      if (minH !== Infinity && maxH !== -Infinity) {
+        bits.push(`高程 ${Math.round(minH)}~${Math.round(maxH)}m（高差 ${Math.round(maxH - minH)}m）`)
+      }
+      if (cut) bits.push(`合计挖 ${wan(cut)} 万m³`)
+      if (fill) bits.push(`合计填 ${wan(fill)} 万m³`)
+      if (hidden) bits.push(`隐藏 ${hidden}`)
+      const details = regions.slice(0, 6).map((region) => {
+        const one = []
+        if (region.id) one.push(String(region.id))
+        if (region.visible === false) one.push('隐藏')
+        if (region.area && isFiniteNumber(region.area.size)) one.push(`${Math.round(region.area.size)}m`)
+        else if (Array.isArray(region.polygon) && region.polygon.length) one.push(`多边形 ${region.polygon.length} 点`)
+        if (region.stats && isFiniteNumber(region.stats.cutVolume) && region.stats.cutVolume) {
+          one.push(`挖 ${wan(region.stats.cutVolume)} 万m³`)
+        }
+        if (region.stats && isFiniteNumber(region.stats.fillVolume) && region.stats.fillVolume) {
+          one.push(`填 ${wan(region.stats.fillVolume)} 万m³`)
+        }
+        return one.join(' ')
+      })
+      if (details.length) {
+        bits.push(`明细：${details.join(' / ')}${regions.length > 6 ? ' / …' : ''}`)
+      }
+      return bits.join(' · ')
+    }
     const area = payload.area
     if (area && isFiniteNumber(area.size)) {
       bits.push(`范围 ${Math.round(area.size)}m`)
@@ -574,6 +650,14 @@ export function validateScene(input) {
         issues.push(`自定义节点 ${node.id} 缺少 payload，导入时会被跳过`)
       } else if (node.kind === 'video' && !payload.url) {
         issues.push(`视频节点 ${node.id} 没有 url，导入后不会重建（stream / element 源需业务侧重接）`)
+      } else if (node.kind === 'water' && !Array.isArray(payload.scopes)) {
+        issues.push(`水域节点 ${node.id} 缺少 scopes 数组，导入后无法恢复水体`)
+      } else if (node.kind === 'terrain') {
+        if (payload.version === 2 && !Array.isArray(payload.regions)) {
+          issues.push(`多区域地形节点 ${node.id}（version=2）缺少 regions 数组`)
+        } else if (Array.isArray(payload.regions) && payload.regions.length === 0) {
+          issues.push(`多区域地形节点 ${node.id} 的 regions 为空，导入后没有地形`)
+        }
       }
     }
   }

@@ -38,7 +38,8 @@ export default defineConfig({
     'twin-scene': 'src/utils/cesiumPluginsExtends/singleImport/TwinScene.ts',
     tiles: 'src/utils/cesiumPluginsExtends/singleImport/Tiles.ts',
     video: 'src/utils/cesiumPluginsExtends/singleImport/Video.ts',
-    earthwork: 'src/utils/cesiumPluginsExtends/singleImport/Earthwork.ts'
+    earthwork: 'src/utils/cesiumPluginsExtends/singleImport/Earthwork.ts',
+    'water-edit': 'src/utils/cesiumPluginsExtends/singleImport/WaterEdit.ts'
   },
   format: ['esm', 'cjs'],
   dts: true,

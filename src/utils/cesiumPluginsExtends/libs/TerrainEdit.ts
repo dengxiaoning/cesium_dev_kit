@@ -1043,6 +1043,47 @@ export interface TerrainSurfaceChangeEvent {
 
 export type TerrainSurfaceChangeHandler = (event: TerrainSurfaceChangeEvent) => void
 
+/** 高度脏矩形（行/列闭区间），与 TerrainEdit 的 `_pendingRect` 同构 */
+export interface TerrainHeightDirtyRect {
+  minRow: number
+  maxRow: number
+  minCol: number
+  maxCol: number
+}
+
+/**
+ * `heightdirty` 事件负载（只读通知，供水域等派生视图增量刷新）。
+ * `rect` 缺省表示整区失效；拖动中每帧发轻量矩形，最终态（收笔 / apply / undo / import）整区失效。
+ */
+export interface TerrainHeightDirtyEvent {
+  regionId: string
+  rect?: TerrainHeightDirtyRect
+}
+
+export type TerrainHeightDirtyHandler = (event: TerrainHeightDirtyEvent) => void
+
+/** `regionschange` 事件类型（`update` 对应现有区域被 setPolygon/setArea 替换了范围） */
+export type TerrainRegionsChangeType =
+  | 'create'
+  | 'update'
+  | 'remove'
+  | 'active'
+  | 'visible'
+  | 'zindex'
+  | 'clear'
+  | 'import'
+
+/** `regionschange` 事件负载（区域生命周期只读通知） */
+export interface TerrainRegionsChangeEvent {
+  type: TerrainRegionsChangeType
+  /** 受影响区域；全局 clear 时为 undefined */
+  regionId?: string
+  /** 当前活动区域 id；未建区时为 null */
+  activeId: string | null
+}
+
+export type TerrainRegionsChangeHandler = (event: TerrainRegionsChangeEvent) => void
+
 /** 创建地形编辑模块的参数 */
 export interface TerrainEditModuleOptions {
   /** 复用 kit 的 ThreeJs 实例（必填，且需先调用 initThree） */
@@ -1324,9 +1365,20 @@ export interface TerrainEditInstance {
    * })
    */
   on(type: 'surfacechange', handler: TerrainSurfaceChangeHandler): () => void
+  /**
+   * 订阅高度脏通知：地形高度发生变化时触发（笔刷拖动中带 `rect`，最终态整区）。
+   * 没有监听者时零开销、不构造负载；水域等派生视图用它做增量纹理刷新。
+   */
+  on(type: 'heightdirty', handler: TerrainHeightDirtyHandler): () => void
+  /** 订阅区域生命周期通知（新增 / 更新 / 删除 / 切区 / 显隐 / 层级 / 清空 / 导入） */
+  on(type: 'regionschange', handler: TerrainRegionsChangeHandler): () => void
 
   /** 取消订阅，参数与 `on()` 一致 */
   off(type: 'surfacechange', handler: TerrainSurfaceChangeHandler): TerrainEditInstance
+  /** 取消订阅 `heightdirty` */
+  off(type: 'heightdirty', handler: TerrainHeightDirtyHandler): TerrainEditInstance
+  /** 取消订阅 `regionschange` */
+  off(type: 'regionschange', handler: TerrainRegionsChangeHandler): TerrainEditInstance
 
   /**
    * 取当前 three 局部坐标原点（`scene.lngLat` 锁定的经纬度）。
@@ -1355,6 +1407,19 @@ export interface TerrainEditInstance {
 
   /** 当前活动区域 id；未建区时为 null */
   getActiveRegion(): string | null
+
+  /**
+   * 取某块区域高度格网的只读引用（O(1)，无订阅、无副作用）。
+   *
+   * 返回的 `current` 是内部 `Float32Array` 原引用，**禁止修改**，仅供渲染 / 分析派生视图读取。
+   * 区域不存在或尚未采样完成时返回 null。
+   */
+  getRegionGridRef(id: string): {
+    stride: number
+    segments: number
+    bounds: TerrainBounds
+    current: Float32Array
+  } | null
 
   /**
    * 切换活动区域（把画面上的地表换成另一块）。
@@ -1786,6 +1851,15 @@ export interface TerrainEditConstructor {
  *
  * 如果后续要把形变写回 Cesium 地形，可以基于同一份 `TerrainGrid` 生成
  * `CustomHeightmapTerrainProvider` 的高度图，形变算法不需要改。
+ *
+ * ## 多区域编辑
+ *
+ * - 多块编辑区共存：`addArea()` / `addPolygon()` 追加新区域（`setArea()` 仍替换当前区域），
+ *   `listRegions()` / `setActiveRegion()` / `removeRegion()` / `clearRegion()` /
+ *   `setRegionVisible()` / `setRegionZIndex()` / `regionsAt()` 管理区域列表、显隐与叠放顺序；
+ * - 笔刷路由：`setStrokeRoute('active' | 'top' | 'all')` 决定重叠区的一笔写入哪几块；
+ * - 导入导出：`exportAll()` 输出 `version: 2` 多区域快照，`importData()` 同时兼容 v1 / v2；
+ *   `exportData()` 仍只导出当前活动区域（`version: 1`），旧存档与恢复代码不受影响。
  *
  * @class
  * @param viewer - cesium viewer 实例
@@ -2313,6 +2387,34 @@ export function createTerrainEditModule() {
     },
 
     /**
+     * 取某块区域高度格网的只读引用（只读视图，禁止修改；仅渲染 / 分析用）。
+     *
+     * 直接返回内部 `grid.current` 引用，不复制、不订阅、无副作用（O(1)）。
+     * @param id - 区域 id
+     * @returns `{ stride, segments, bounds, current }`；找不到或没有格网时返回 null
+     */
+    getRegionGridRef(
+      this: TerrainEditInstance & Record<string, any>,
+      id: string
+    ): {
+      stride: number
+      segments: number
+      bounds: TerrainBounds
+      current: Float32Array
+    } | null {
+      const key = id || this._regionId || DEFAULT_REGION_ID
+      const record: TerrainRegion | null = this._regions.get(key)
+      const grid: TerrainGrid | null = (record && record.grid) || (key === (this._regionId || DEFAULT_REGION_ID) ? this._grid : null)
+      if (!grid || !grid.current) return null
+      return {
+        stride: grid.stride,
+        segments: grid.segments,
+        bounds: { ...grid.bounds },
+        current: grid.current
+      }
+    },
+
+    /**
      * 切换活动区域：把画面上那块地表换成另一块。
      *
      * 切换只影响「正在编辑 / 展示」的是哪一块，区域表里的其他块原样保留
@@ -2386,6 +2488,8 @@ export function createTerrainEditModule() {
         this._regionId = prevId
         const prev = this._regions.get(prevId)
         if (prev) this._applyRegionRecord(prev)
+        this._emitRegionChange('remove', record.id)
+        this._emitRegionChange('active', prevId || undefined)
         throw err
       }
       this._captureRegion(true)
@@ -2411,7 +2515,10 @@ export function createTerrainEditModule() {
           return this
         }
       }
-      this._emitSurfaceChange('region-remove', { bounds: record.grid && record.grid.bounds ? { ...record.grid.bounds } : null })
+      this._emitSurfaceChange('region-remove', {
+        bounds: record.grid && record.grid.bounds ? { ...record.grid.bounds } : null,
+        regionIds: [id]
+      })
       // 删掉的那块如果是只读视图，这里顺手释放；剩下的区域重新对一次裁剪环
       this._disposeStaticView(id)
       if (this._viewBakes) this._viewBakes.delete(id)
@@ -2439,8 +2546,13 @@ export function createTerrainEditModule() {
         this._updateSurface()
         this._refreshEditRegion(this._surface && this._surface.geometry)
         this._emitSurfaceChange('clear', {
-          bounds: grid.bounds ? { ...grid.bounds } : null
+          bounds: grid.bounds ? { ...grid.bounds } : null,
+          regionIds: [id]
         })
+      } else {
+        // 非活动区域不走 _updateSurface，这里直接通知派生视图整区失效
+        this._emitHeightDirty(id)
+        this._emitRegionChange('clear', id)
       }
       return this
     },
@@ -2458,6 +2570,7 @@ export function createTerrainEditModule() {
       // 活动区域走自己的 mesh；其他区域由只读视图同步
       if (id === this._regionId && this._surface) this._surface.visible = visible !== false
       this._syncStaticViews()
+      this._emitRegionChange('visible', id)
       return this
     },
 
@@ -2476,6 +2589,7 @@ export function createTerrainEditModule() {
       // zIndex 变了会让「谁给谁让位」整体翻转，所有只读视图都要重算
       for (const key of Array.from(this._views.keys())) this._disposeStaticView(key)
       this._syncStaticViews()
+      this._emitRegionChange('zindex', id)
       return this
     },
 
@@ -2776,12 +2890,12 @@ export function createTerrainEditModule() {
     on(
       this: TerrainEditInstance & Record<string, any>,
       type: string,
-      handler: TerrainSurfaceChangeHandler
+      handler: TerrainSurfaceChangeHandler | TerrainHeightDirtyHandler | TerrainRegionsChangeHandler
     ) {
       if (typeof handler !== 'function') {
         throw new CesiumDevKitError('INVALID_ARGUMENT', 'on() 需要传入回调函数')
       }
-      const listeners = this._ctx.listeners
+      const listeners = this._ctx.listeners as Map<string, Set<any>>
       let set = listeners.get(type)
       if (!set) {
         set = new Set()
@@ -2790,7 +2904,7 @@ export function createTerrainEditModule() {
       set.add(handler)
       return () => {
         // 直接删，绕开 `this.off()` 的窄类型（这里 type 是 string，对外是字面量）
-        const current: Set<TerrainSurfaceChangeHandler> | undefined = listeners.get(type)
+        const current: Set<any> | undefined = listeners.get(type)
         if (!current) return
         current.delete(handler)
         if (!current.size) listeners.delete(type)
@@ -2801,14 +2915,61 @@ export function createTerrainEditModule() {
     off(
       this: TerrainEditInstance & Record<string, any>,
       type: string,
-      handler: TerrainSurfaceChangeHandler
+      handler: TerrainSurfaceChangeHandler | TerrainHeightDirtyHandler | TerrainRegionsChangeHandler
     ) {
-      const set = this._ctx.listeners.get(type)
+      const set = (this._ctx.listeners as Map<string, Set<any>>).get(type)
       if (set) {
         set.delete(handler)
         if (!set.size) this._ctx.listeners.delete(type)
       }
       return this
+    },
+
+    /**
+     * 发出高度脏通知（只读通知）。
+     *
+     * 没有 `heightdirty` 监听者时直接返回：不分配对象、不遍历、零开销。
+     * @private
+     */
+    _emitHeightDirty(
+      this: TerrainEditInstance & Record<string, any>,
+      regionId: string,
+      rect?: TerrainHeightDirtyRect | null
+    ) {
+      const listeners = this._ctx.listeners as Map<string, Set<any>>
+      const set = listeners.get('heightdirty')
+      if (!set || !set.size) return
+      const event: TerrainHeightDirtyEvent = rect ? { regionId, rect: { ...rect } } : { regionId }
+      for (const handler of Array.from(set)) {
+        try {
+          handler(event)
+        } catch (err) {
+          reportError(err, { scope: 'TerrainEdit.heightdirty' })
+        }
+      }
+    },
+
+    /**
+     * 发出区域生命周期通知（只读通知）；无监听者零开销。
+     * @private
+     */
+    _emitRegionChange(
+      this: TerrainEditInstance & Record<string, any>,
+      type: TerrainRegionsChangeType,
+      regionId?: string
+    ) {
+      const listeners = this._ctx.listeners as Map<string, Set<any>>
+      const set = listeners.get('regionschange')
+      if (!set || !set.size) return
+      const event: TerrainRegionsChangeEvent = { type, activeId: this._regionId || null }
+      if (regionId) event.regionId = regionId
+      for (const handler of Array.from(set)) {
+        try {
+          handler(event)
+        } catch (err) {
+          reportError(err, { scope: 'TerrainEdit.regionschange' })
+        }
+      }
     },
 
     /**
@@ -2840,6 +3001,53 @@ export function createTerrainEditModule() {
         this._syncStaticViews()
       }
       ctx.surfaceVersion += 1
+      // —— 只读钩子（heightdirty / regionschange）：无监听者时零分配、零派发 ——
+      // 放在 surfacechange 早退之前，保证没人订阅 surfacechange 时钩子照样工作
+      const hookListeners = ctx.listeners as Map<string, Set<any>>
+      if ((hookListeners.get('heightdirty')?.size || 0) > 0 || (hookListeners.get('regionschange')?.size || 0) > 0) {
+        const hookOpts = options || {}
+        const hookOptRegion =
+          hookOpts.regionIds && hookOpts.regionIds.length ? hookOpts.regionIds[0] : undefined
+        const hookIds: string[] =
+          hookOpts.regionIds && hookOpts.regionIds.length
+            ? hookOpts.regionIds.slice()
+            : this._grid
+              ? [this._regionId || DEFAULT_REGION_ID]
+              : this._regionId
+                ? [this._regionId]
+                : []
+        switch (kind) {
+          case 'region-create':
+            this._emitRegionChange('create', hookOptRegion || hookIds[0])
+            break
+          case 'region-update':
+            this._emitRegionChange('update', hookOptRegion || hookIds[0])
+            break
+          case 'region-active':
+            this._emitRegionChange('active', this._regionId || undefined)
+            break
+          case 'region-remove':
+            this._emitRegionChange('remove', hookOptRegion || hookIds[0])
+            break
+          case 'clear':
+            this._emitRegionChange('clear', hookOptRegion)
+            break
+          case 'import':
+            this._emitRegionChange('import', this._regionId || undefined)
+            break
+          default:
+            break
+        }
+        // 高度脏通知：stroke 由拖动帧 / endStroke 带脏矩形精确发，这里跳过；其余最终态整区失效
+        if (
+          hookOpts.heightsChanged !== false &&
+          kind !== 'region-active' &&
+          kind !== 'region-remove' &&
+          kind !== 'stroke'
+        ) {
+          for (const id of hookIds) this._emitHeightDirty(id)
+        }
+      }
       const set = ctx.listeners.get('surfacechange') as
         | Set<TerrainSurfaceChangeHandler>
         | undefined
@@ -6666,6 +6874,8 @@ export function createTerrainEditModule() {
       // 高度场已经变了，贴地对象立刻重算：调用方 await apply() 之后就能拿到摆好的模型，
       // 不用等下一帧（overlay 模式下没有逐帧回调，等也等不到）
       if (this._surfaceBindings && this._surfaceBindings.size) this._refreshSurfaceBindings()
+      // 高度脏通知（只读钩子）：带本帧脏矩形，供水域等派生视图增量刷新高度纹理
+      this._emitHeightDirty(this._regionId || DEFAULT_REGION_ID, rect || undefined)
       this._pendingRect = null
       return this
     },
@@ -6697,6 +6907,8 @@ export function createTerrainEditModule() {
         // 编辑掩膜是全格网操作，按节拍重算即可；法线 / 明暗继续挂起，
         // 停顿或收笔后补算。
         this._updateSurfacePositions(this._pendingRect)
+        // 拖动期轻量路径不走 _updateSurface，这里补发带脏矩形的 heightdirty
+        if (this._pendingRect) this._emitHeightDirty(this._regionId || DEFAULT_REGION_ID, this._pendingRect)
         const now = nowMs()
         if (now - (this._lastMaskRefreshAt || 0) >= MASK_REFRESH_MS) {
           this._lastMaskRefreshAt = now
@@ -8805,6 +9017,8 @@ export function createTerrainEditModule() {
         record.version = (Number(record.version) || 0) + 1
         record.updatedAt = Date.now()
         inactiveChanged.push(state.id)
+        // 非活动区收笔落定：按这一笔的脏矩形通知派生视图
+        this._emitHeightDirty(state.id, rect || undefined)
       })
       this._strokeStates = new Map()
       // 收笔才算一次「地表变更」：拖拽途中每帧发事件会让道路之类的外部模块疯狂重烘。

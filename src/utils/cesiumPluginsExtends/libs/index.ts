@@ -22,6 +22,8 @@ import { Tiles, createTilesAdapter } from './Tiles'
 import { Video, createVideoAdapter } from './Video'
 import { Earthwork, createEarthworkAdapter } from './Earthwork'
 import { Road, createRoadAdapter } from './Road'
+import { WaterEdit, createWaterAdapter } from './WaterEdit'
+import { TerrainWater, createTerrainWaterModule } from './TerrainWater'
 
 
 export {
@@ -53,5 +55,9 @@ export {
   Earthwork,
   createEarthworkAdapter,
   Road,
-  createRoadAdapter
+  createRoadAdapter,
+  WaterEdit,
+  createWaterAdapter,
+  TerrainWater,
+  createTerrainWaterModule
 }

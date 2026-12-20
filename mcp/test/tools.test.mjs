@@ -1,7 +1,7 @@
 // 三个新工具的纯逻辑测试：不需要浏览器，也不需要起 MCP server。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -370,6 +370,170 @@ test('scene_get：地形节点读出范围、网格、方量与材质来源', ()
   assert.match(text, /手绘区域 1 块/)
   assert.match(text, /无影像（顶点着色）/)
   assert.match(text, /水位 800m/)
+})
+
+test('scene_get：水域节点读出区域数、湖泊/河流数量与活动区', () => {
+  const doc = makeScene()
+  doc.nodes.push({
+    type: 'custom',
+    id: 'water-edit',
+    kind: 'water',
+    payload: {
+      kind: 'cesium-dev-kit:water-edit',
+      version: 1,
+      activeScopeId: 'region-1',
+      scopes: [
+        {
+          id: 'region-1',
+          bodies: [
+            { id: 'w-1', type: 'lake', level: 12, radius: 60 },
+            { id: 'w-2', type: 'river', level: 10, path: [[117, 36, 10], [117.001, 36, 8]] }
+          ]
+        },
+        {
+          id: 'region-2',
+          bodies: [
+            { id: 'w-1', type: 'pond', level: 5 },
+            { id: 'w-2', type: 'stream', level: 4 }
+          ]
+        }
+      ]
+    }
+  })
+  const text = sceneMarkdown(doc)
+  assert.match(text, /2 个区域/)
+  assert.match(text, /水体 4（湖泊 2 \/ 河流 2）/)
+  assert.match(text, /活动区 region-1/)
+})
+
+test('validateScene：水域节点缺少 scopes 数组时提醒', () => {
+  const doc = makeScene()
+  doc.nodes.push({
+    type: 'custom',
+    id: 'water-edit',
+    kind: 'water',
+    payload: { kind: 'cesium-dev-kit:water-edit', version: 1 }
+  })
+  const issues = validateScene(doc).issues.join('\n')
+  assert.match(issues, /水域节点 water-edit 缺少 scopes 数组/)
+})
+
+test('scene_get：多区域地形 v2 节点读出区域数、活动区、明细与合计方量', () => {
+  const doc = makeScene()
+  doc.nodes.push({
+    type: 'custom',
+    id: 'terrain',
+    kind: 'terrain',
+    payload: {
+      kind: 'cesium-dev-kit:terrain-edit',
+      version: 2,
+      activeId: 'region-2',
+      regions: [
+        {
+          id: 'region-1',
+          name: '北区',
+          visible: true,
+          area: { size: 1200, segments: 80 },
+          polygon: [[117, 36], [117.01, 36], [117.01, 36.01], [117, 36.01]],
+          stats: { minHeight: 80, maxHeight: 120, cutVolume: 12000, fillVolume: 0 }
+        },
+        {
+          id: 'region-2',
+          name: '南区',
+          visible: false,
+          polygon: [[117.02, 36], [117.03, 36], [117.03, 36.01]],
+          stats: { minHeight: 50, maxHeight: 90, cutVolume: 0, fillVolume: 3000 }
+        }
+      ]
+    }
+  })
+  const text = sceneMarkdown(doc)
+  assert.match(text, /2 个区域/)
+  assert.match(text, /活动 region-2/)
+  assert.match(text, /高程 50~120m（高差 70m）/)
+  assert.match(text, /合计挖 1\.2 万m³/)
+  assert.match(text, /合计填 0\.3 万m³/)
+  assert.match(text, /隐藏 1/)
+  assert.match(text, /region-1 1200m 挖 1\.2 万m³/)
+  assert.match(text, /region-2 隐藏 多边形 3 点 填 0\.3 万m³/)
+})
+
+test('validateScene：多区域地形 version=2 缺 regions / regions 为空时提醒', () => {
+  const doc = makeScene()
+  doc.nodes.push({
+    type: 'custom',
+    id: 'terrain-bad',
+    kind: 'terrain',
+    payload: { kind: 'cesium-dev-kit:terrain-edit', version: 2, activeId: null }
+  })
+  doc.nodes.push({
+    type: 'custom',
+    id: 'terrain-empty',
+    kind: 'terrain',
+    payload: { kind: 'cesium-dev-kit:terrain-edit', version: 2, activeId: null, regions: [] }
+  })
+  const issues = validateScene(doc).issues.join('\n')
+  assert.match(issues, /多区域地形节点 terrain-bad（version=2）缺少 regions 数组/)
+  assert.match(issues, /多区域地形节点 terrain-empty 的 regions 为空/)
+})
+
+test('API 索引包含 TerrainEdit 多区域方法（列表/切换/增删/路由/显隐叠放/v2 导出）', async () => {
+  const index = JSON.parse(await readFile(new URL('../assets/api-index.json', import.meta.url), 'utf8'))
+  const terrainEdit = index.classes.find((item) => item.name === 'TerrainEdit')
+  assert.ok(terrainEdit, '缺少 TerrainEdit 类文档')
+  assert.match(terrainEdit.summary, /多区域编辑/)
+  const methods = new Set(terrainEdit.methods.map((m) => m.name))
+  for (const name of [
+    'addArea',
+    'addPolygon',
+    'listRegions',
+    'setActiveRegion',
+    'getActiveRegion',
+    'removeRegion',
+    'clearRegion',
+    'setRegionVisible',
+    'setRegionZIndex',
+    'regionsAt',
+    'setStrokeRoute',
+    'exportAll',
+    'importData'
+  ]) {
+    assert.ok(methods.has(name), `TerrainEdit 缺少多区域方法 ${name}`)
+  }
+  const exportAll = terrainEdit.methods.find((m) => m.name === 'exportAll')
+  assert.match(exportAll.summary, /version: 2|全部区域/)
+})
+
+test('API 索引包含水域编辑类、方法及独立/组合示例，便于 AI 检索', async () => {
+  const index = JSON.parse(await readFile(new URL('../assets/api-index.json', import.meta.url), 'utf8'))
+  const waterEdit = index.classes.find((item) => item.name === 'WaterEdit')
+  const terrainWater = index.classes.find((item) => item.name === 'TerrainWater')
+  assert.ok(waterEdit, '缺少 WaterEdit 类文档')
+  assert.ok(terrainWater, '缺少 TerrainWater 类文档')
+  assert.match(waterEdit.summary, /水域编辑/)
+  assert.match(terrainWater.summary, /地形 \+ 水域组合/)
+  const weMethods = new Set(waterEdit.methods.map((m) => m.name))
+  for (const name of [
+    'addWater',
+    'setWaterPath',
+    'setWaterLevel',
+    'setVisualOptions',
+    'exportData',
+    'importData',
+    'setTool',
+    'getDraftPath',
+    'finishDraftPath',
+    'refreshHostScopes'
+  ]) {
+    assert.ok(weMethods.has(name), `WaterEdit 缺少方法 ${name}`)
+  }
+  const twMethods = new Set(terrainWater.methods.map((m) => m.name))
+  for (const name of ['setTool', 'exportAll', 'exportData', 'importData', 'clearRegion', 'pickSurface']) {
+    assert.ok(twMethods.has(name), `TerrainWater 缺少方法 ${name}`)
+  }
+  const examples = new Set(index.examples.map((e) => e.name))
+  assert.ok(examples.has('water'), '缺少 water 示例')
+  assert.ok(examples.has('terrainWater'), '缺少 terrainWater 示例')
 })
 
 test('scene_apply：set-custom 浅合并视频参数，保留其余字段', () => {

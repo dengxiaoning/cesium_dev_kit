@@ -40,6 +40,9 @@ const IS_EN = process.env.DOC_LANG === 'en' || process.argv.includes('--en')
 const LIB_DIR = path.join(ROOT, 'src/utils/cesiumPluginsExtends/libs')
 const OUT_DIR = path.join(ROOT, 'src/utils/cesiumPluginsExtends/api')
 
+/** 类说明优先取文件头部模块 JSDoc（源码里的 class 注释只有泛泛的工厂说明） */
+const MODULE_DOC_CLASSES = new Set(['WaterEdit', 'TerrainWater'])
+
 /** 不参与文档生成的实现文件 */
 const SKIP_FILES = new Set([
   'index.ts',
@@ -249,6 +252,16 @@ function docOf(node, text) {
   let start = doc.pos
   while (start < doc.end && text[start] !== '/') start += 1
   return docFromRaw(text.slice(start, doc.end))
+}
+
+/** 读取源码文件开头（第 0 字符起）的 JSDoc 作为类说明 */
+function fileDocOf(text) {
+  const ranges = ts.getLeadingCommentRanges(text, 0) ?? []
+  for (const range of ranges) {
+    const raw = text.slice(range.pos, range.end)
+    if (raw.startsWith('/**')) return docFromRaw(raw, { dropParams: true })
+  }
+  return ''
 }
 
 /**
@@ -608,8 +621,13 @@ function buildStub(file, sub = '') {
     return null
   }
 
-  // 模块级说明：模块注释常与工厂注释并排书写，统一走 moduleDocOf
-  if (!classDoc) classDoc = moduleDocOf(sf, text)
+  // 模块级说明：模块注释常与工厂注释并排书写，统一走 moduleDocOf；
+// 这两个 Facade 工厂内部的 class 注释只有一句泛泛的「内部模块定义」，文档应使用源码文件头部的模块说明。
+  if (MODULE_DOC_CLASSES.has(className)) {
+    classDoc = fileDocOf(text) || moduleDocOf(sf, text) || classDoc
+  } else if (!classDoc) {
+    classDoc = moduleDocOf(sf, text)
+  }
 
   // 桩文件是生成的，链接不到真实实现；这里补一条源码位置，方便维护者跳转
   const sourcePath = path.relative(ROOT, file).split(path.sep).join('/')
@@ -792,6 +810,8 @@ const CATEGORIES_ZH = {
   PassEffect: '后处理特效',
   ThreeJs: 'Three.js 集成',
   TerrainEdit: '地形编辑',
+  TerrainWater: '地形与水域',
+  WaterEdit: '水域编辑',
   Plugin: '场景插件',
   Control: '图层与控制',
   DomUtil: 'DOM 与提示',
@@ -820,6 +840,8 @@ const CATEGORIES_EN = {
   PassEffect: 'Post-processing Effects',
   ThreeJs: 'Three.js Integration',
   TerrainEdit: 'Terrain Editing',
+  TerrainWater: 'Terrain & Water',
+  WaterEdit: 'Water Editing',
   Plugin: 'Scene Plugins',
   Control: 'Layers & Controls',
   DomUtil: 'DOM & Tooltips',
@@ -850,6 +872,8 @@ const CLASS_ORDER = [
   'PassEffect',
   'ThreeJs',
   'TerrainEdit',
+  'TerrainWater',
+  'WaterEdit',
   'Plugin',
   'Control',
   'DomUtil',

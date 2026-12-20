@@ -901,13 +901,18 @@ export const TwinScene = createScopedConstructor(createTwinSceneModule) as unkno
 /**
  * 把 TerrainEdit 接进场景文档的现成适配器。
  *
+ * 优先采集 `exportAll()`（`version: 2`，包含全部多区域地形与活动区域）；
+ * 只有旧版没有 `exportAll()` 时才退回 `exportData()`（单区域 `version: 1`）。
+ * `importData()` 同时兼容 v1 / v2，所以 restore 直接把 payload 交回去即可。
+ *
  * kit 内部已自动注册；单独引入 `TwinScene` 时可用它手动接入。
  */
 export function createTerrainAdapter(terrainEdit: any): TwinSceneAdapter {
   return {
     kind: 'terrain',
     capture: () => {
-      const payload = terrainEdit?.exportData?.()
+      const multi = typeof terrainEdit?.exportAll === 'function' ? terrainEdit.exportAll() : null
+      const payload = multi || terrainEdit?.exportData?.()
       if (!payload) return []
       return [
         {

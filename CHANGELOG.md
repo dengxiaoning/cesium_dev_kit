@@ -6,6 +6,141 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.14.0 - 2026-12-20
+
+### 新增 / 变更（Added / Changed）
+
+- feat(water): 水域契约与纯函数 — 新增 `libs/water/waterCore.ts`（洪泛盆地、marching squares 岸线、静态/河流统计、路径重采样/沿程水位/ribbon 构建、快照校验与视觉配置解析）；`TerrainEdit` 新增只读访问器 `getRegionGridRef(id)` 与 `heightdirty` / `regionschange` 只读通知钩子（无监听者零开销，不改任何既有 API 与行为）。
+- ### 水域绘制：独立静态水体 + `cesium_dev_kit/water-edit` 子路径 + 水体视觉全局配置
+  
+  - 新增 `WaterEdit` 插件（`libs/WaterEdit.ts`、`libs/water/waterCore.ts`、`waterShader.ts`、`waterLayer.ts`、`waterSampler.ts`）与独立子路径导出 `cesium_dev_kit/water-edit`（`singleImport/WaterEdit.ts`，支持 `new WaterEdit(viewer, Cesium, options)` 与单模块混合构造），并接入 `createKit()` 的 `kit.waterEdit` 与 TwinScene 适配器。
+  - 支持多编辑区（scope）：独立模式下按落点自动创建 scope（默认尺寸 = `radius × 2`，下限 200 m；可配置 `scopeSizeMin` / `defaultScopeSize`），支持切换活动 scope、显隐、层级，以及每 scope 内水体的增删改查（`addWater` / `setWaterLevel` / `setWaterArea` / `removeWater` / `listWaters`）。
+  - 水体视觉选项在 `WaterEdit` 选项内全局可配（`visual` / `defaultsByType` / `setVisualOptions` / `getVisualOptions`），优先级为 `body.params > defaultsByType > 用户显式全局 visual > 注册表类型默认 > 内置默认`；热更新视觉与水位调整只改材质 uniform / mesh 位置，不重建几何、不重传高度纹理。
+  - 新增基于高度场的水面着色：`ThreeWaterLayer` 每个 scope 维护一张高度纹理（WebGL2 + 浮点线性过滤时自动 `float/high`，否则回落 `rgba16/medium` 或 `uint8/low`），脏矩形合帧上传（`markDirty` / `flushNow`），无水体时零 draw call、零纹理；支持 `warmup()` 预编译材质变体。
+  - 新增独立快照导入导出：`exportData()` / `exportAll()` / `importData()`（含高度场 base64 编解码），以及非法快照在变更前校验拒绝、未知水体类型降级为 `pond` 并保留 `declaredType`。
+  - 新增示例页 `src/views/example/tools/water/index.vue`（放置湖泊、水位调整、视觉面板、导入导出与性能统计）。
+  - 新增测试 `tests/waterEdit.m1.test.ts`（15 项）与 M0 契约/钩子/依赖测试；`npm run typecheck`、`npm run build:lib`、`npm run check:exports` 均通过。
+- ### 水域绘制：河流 / 溪流（stream / river）全链路
+  
+  - `WaterEdit.addWater()` 支持 `type: 'stream' | 'river'` 的折线 `path`：独立模式自动按路径包围盒创建/复用 scope（`resolvePathScope`，沿程默认宽度 stream 4 m / river 16 m，可被 `defaultsByType` 覆盖，显式 `width` 最高优先）；host 模式写入活动区域。
+  - 沿程水位规则：缺省 level 的节点按 scope 高度场采样 + `bankFreeboard`（默认 0.5 m）并强制非递增；所有节点显式给 level 时必须非递增，倒坡在创建 scope / 修改状态前拒绝（`INVALID_ARGUMENT`）；`<2` 节点、超节点上限、`width ≤ 0` 同样在变更前拒绝且不产生任何副作用。
+  - 渲染层支持河流 ribbon：`buildWaterRibbon` 按步长重采样并封顶 ≤ 4096 顶点，`_buildRibbonGeometry` 写入 `aLevel`/`aParam`，材质走 `WATER_LEVEL_PATH` 变体；`setWaterLevel` 对河流整体平移所有节点只更新 `uLevelOffset` 与 `mesh.position`；`setVisualOptions` 只改 uniform，水位/视觉热更新均 0 几何重建、0 纹理上传；修复 ribbon 形状 key 与构建 key 不一致导致每次同步都重建的问题（`shapeKey` 统一为「路径|宽度|分段|scope bounds → 可视档位」）。
+  - `setWaterPath()` 支持更新河流中心线/宽度并校验非递增水位与宽度 > 0（非法在变更前拒绝、状态不变）；`setWaterArea()` 对河流类型拒绝并提示改用 `setWaterPath`。
+  - `drawPath` 交互草稿：`setTool({ mode: 'drawPath', type: 'stream'|'river' })` 自动补默认宽度，`getDraftPath` / `undoDraftPathNode` / `cancelDraftPath` / `finishDraftPath` 完整可用，完成时按地表采样 + freeboard 重建沿程水位；配套更新示例页 `src/views/example/tools/water/index.vue` 增加「手绘河流（右键结束）」与 Backspace 撤点、草稿计数。
+  - 新增 `tests/waterEdit.m2.test.ts`（13 项）：默认宽度与 `defaultsByType`、path 非法拒绝无副作用、`setWaterPath` 校验与增量重建、`setWaterLevel` 整体平移 0 重建、视觉热更新 0 重建、注册表默认视觉（stream maxDepth 3 / river 6、shoreWidth 0.2）、多区域路径自动建 scope、混合快照往返深等、ribbon 4096 顶点封顶、drawPath 草稿 API、非法快照 path 拒绝。
+- ### 水域绘制 M3：组合门面 TerrainWater（组合绑定、多区域、联合导入导出）
+  
+  - 新增 `libs/TerrainWater.ts`（`TerrainWater` / `TerrainWaterInstance`）：通过注入 `WaterHeightHost` 把 `TerrainEdit` 的多区域只读格网视图（`getRegionGridRef`）、`heightdirty` 脏矩形通知、`regionschange` 生命周期与 `pickSurface` 落笔拾取桥接到 `WaterEdit`；`scopeId === regionId` 1:1 同步（create/remove/active/visible/zindex/update/clear/import/全局 clear），水域侧不改 `TerrainEdit` 数据层与 `surfacechange` 语义。
+  - 工具仲裁：`setTool('terrain' | 'water' | 'none')` 互斥（进水域关闭地形笔刷、进地形关闭水域工具；无区域切地形保持 none 并抛错）；`setStrokeRoute` 透传地形笔刷路由；`clearRegion(id, { keepWaters })` 默认保留水体按新地形重切，`keepWaters: false` 同步清空该区水体。
+  - 遗留 `view.waterLevel` 迁移：组合模式下首次新增水体时自动把旧水面转为 `legacy` 水体（沿用旧水位）并调用 `terrainEdit.setWaterLevel(null)`，只迁移一次避免双层水面。
+  - 联合导入导出：`exportAll()`（组合信封 `cesium_dev_kit:terrain-water` v1：v2 地形 + 水域，scope 不含 grid）、`exportData()`（单活动区域：v1 地形 + 当前区域水域）、`importData()` 自动识别组合信封 / 旧地形 v1·v2（连字符与下划线 `kind` 均兼容，旧地形导入后水域清空）/ 纯水域快照；组合信封先全量校验（含 scope 引用 region 校验）再按「备份 → 导地形 → 刷新 host → 导水域」执行，任一失败回滚并抛出，校验失败不改原状态；未知 kind 拒绝。
+  - 聚合事件 `terrainWater.on('change')`（`source: 'terrain' | 'water'`、`regionId/regionIds`、`heightsChanged`、`watersChanged`），底层 `surfacechange` / `waterchange` 语义保持不变；`clear()` / `dispose()`（解绑 host，保留外部注入实例并支持重复调用幂等）。
+  - `createKit()` 挂载 `kit.terrainWater` 与 `ResModulesType.terrainWater`，销毁顺序调整为 `_terrainWater → _waterEdit → _terrainEdit → _threeJs`；`libs/index.ts`、`index.ts` 与单入口子路径 `cesium_dev_kit/water-edit`（`singleImport/WaterEdit.ts`）导出 `TerrainWater` 及类型。
+  - 新增示例页 `src/views/example/tools/terrain-water/index.vue`（地形 / 放湖 / 手绘河流工具互斥切换、多区域列表与按视野追加、保留或清空水体、组合信封导入导出、性能统计）。
+  - 新增 `tests/terrainWater.m3.test.ts`（15 项）：host 区域↔scope 映射与活动区同步、三种调用形态互不影响、heightdirty 脏区单区上传 0 几何重建、regionschange 全生命周期同步、pickSurface 注入、setTool 互斥、clearRegion 保留/清空策略、遗留 waterLevel 迁移仅一次、组合信封 exportAll/exportData 往返深等、旧 v1/v2（含下划线 kind）导入清空水域、非法信封/scope 引用不存在区域拒绝且原状态不变、纯水域快照导入与不匹配拒绝、聚合事件与 dispose 解绑、clear、子路径导出检查。
+- ### 水域绘制：性能降级、预热、基准验证与发布收尾
+  
+  - 低档降级（`visual.quality = 'low'`）：高度纹理编码 `uint8`、纹理边长封顶 `min(textureMaxSize, 256)`（WebGL1 仍补 2 的幂）、材质 `uDetail = 0`（关闭波纹/岸线细节分支）、平面细分与 ribbon 步长同步减半。
+  - 材质预热 `WaterEdit.warmup()` → `layer.warmup(false/true)`：编译 plane / path 两个材质变体，重复调用不重复编译、不残留 mesh 与 draw call。
+  - 多区域同 id 水体定位加固：`setWaterLevel` / `setWaterArea` / `setWaterPath` / `removeWater` 增加可选末位参数 `scopeId`，多 scope 下 `w-1` 重名时可精确定位；不传时保持原有「首个匹配」语义。示例页 `tools/water` 列表与操作已携带 `scopeId`。
+  - 新增 `tests/waterPerf.m4.test.ts`（8 项）：纹理能力探测 / 模式矩阵（webgl2 × floatLinear × quality × force）、低档 256² 与减面、warmup 两变体一次编译、水位拖拽 100 次与视觉热更新 50 次 0 几何重建 / 0 纹理上传、双 scope 脏矩形合并单区上传、river ribbon 与纯函数基准（顶点 ≤ 4096）、多区域同 id 定位、性能统计字段完整性。
+  - 回写 `research/2026-terrain-water.zh.md` 附录 B 实施记录与实测数据（含 headless 基准表与待真机采样项）。
+  - 回归结果：`npm run typecheck` 通过；`npm run build:lib` 通过；`npm run check:exports` 通过（104 个入口文件）；`npm test` 39 个文件 620 项全绿；子路径 `cesium_dev_kit/water-edit` 编译产物可导出 `WaterEdit` / `TerrainWater` / `createWaterAdapter` / `createTerrainWaterModule`。
+
+### 修复（Fixed）
+
+- # MCP 完善多区域地形编辑支持
+  
+  - `TerrainEdit.ts`
+    - 类文档补充「多区域编辑」章节：区域增删切换、笔刷路由、显隐/叠放、`exportAll()` v2 与 `importData()` v1/v2 兼容说明。
+  - `TwinScene.ts`
+    - `createTerrainAdapter().capture()` 优先调用 `exportAll()` 采集 `version: 2` 多区域快照，返回值空或旧实例时退回 `exportData()`；restore 仍由 `importData()` 兼容 v1/v2。
+  - MCP `scene.mjs`
+    - `scene_get` 支持多区域地形 v2 节点：输出区域数、活动区域、整体高程/高差、合计挖填方、隐藏区域数与各区域明细（id/范围/多边形点数/挖填方/显隐）。
+    - `validateScene` 对 `version: 2` 缺少 `regions` 或 `regions` 为空给出提醒。
+  - API 索引与文档
+    - 重新生成 `docs/api-index.json` 并同步到 `mcp/assets/api-index.json`，TerrainEdit 摘要已包含多区域说明；更新 `mcp/README.md`。
+  - 测试
+    - `tests/twinScene.test.ts` 新增适配器优先采集 v2 / 退回 v1 的测试；
+    - `mcp/test/tools.test.mjs` 新增多区域地形 `scene_get`、v2 校验与多区域方法索引断言；
+    - `mcp/test/smoke.mjs` 索引用例扩展多区域方法检索。
+- # MCP 纳入水域编辑与地形+水域能力
+  
+  - API 文档生成（`scripts/gen-api-stubs.mjs`）
+    - 为 `WaterEdit`、`TerrainWater` 补充中英文分类（水域编辑 / 地形与水域）与侧边栏排序；
+    - 两个 Facade 类改用源码文件头部 JSDoc 作为类说明，替换原先泛泛的工厂注释。
+  - API 索引
+    - 重新生成 `docs/api-index.json`、`docs/llms*` 与示例页，并将新索引同步到 `mcp/assets/api-index.json`；
+    - 现包含 `WaterEdit`（41 个方法）、`TerrainWater`（13 个方法）以及 `water` / `terrainWater` 示例，AI 可通过 MCP `search` / `get_class_doc` / `get_example` 检索水域绘制、多区域、视觉配置、导入导出、草稿拾取点与组合门面能力。
+  - MCP 场景工具（`mcp/src/lib/scene.mjs`）
+    - `scene_get` 支持 `kind: 'water'` 自定义节点：汇总区域数、湖泊/河流数量与活动区；
+    - `validateScene` 对水域节点缺少 `scopes` 数组给出提醒。
+  - MCP 工具描述与文档
+    - 更新 `search` / `get_class_doc` / `get_example` / `scene_get` 描述与 `mcp/README.md`，补充水域编辑、`TerrainWater`、示例与场景读取说明。
+  - 测试
+    - `mcp/test/tools.test.mjs` 新增水域节点摘要、缺失 `scopes` 校验、API 索引水域类/方法/示例断言；
+    - `mcp/test/smoke.mjs` 索引新鲜度守门扩展至 `WaterEdit`、`TerrainWater`、`water` / `terrainWater` 示例及水域核心方法。
+- ### 1. 水体数据模型新增可选半径 `radius`
+  - `waterCore.ts`
+    - `WaterBody` / `TerrainWaterBodySnapshot` 新增可选 `radius?: number`（湖泊/池塘平面半径，单位 m）。
+    - `validateWaterBody` 校验 `radius` 必须为正有限数；`bodyToSnapshot` / `bodyFromSnapshot` 完整往返保留。
+  - `WaterEdit.ts`
+    - 独立模式与组合模式的静态水体创建时，将 `options.radius ?? _tool.radius` 写入 `body.radius`。
+    - `cloneBody` 补齐 `radius` 拷贝，避免导入导出、列表返回丢失该字段。
+  
+  ### 2. 平缓地形湖泊按圆形渲染（真实坑塘保持盆地形状）
+  - `waterLayer.ts` `_syncBasinMask`
+    - 盆地 mask 缓存 key 增加 `radius` 与 `area` 长度。
+    - 当静态湖泊无手绘边界（无 `body.area`），且 `floodBasin` 连通盆地覆盖 scope ≥ 70% 格点（判定为平坦/无坑约束）时，在连通盆地 mask 上叠加圆形径向衰减（半径取 `body.radius`，缺省取 scope 短边 30%；72%~100% 半径区间 smoothstep 平滑收边），再走既有两次高斯平滑与纹理采样，得到圆润岸线。
+    - 组合模式真实地形坑塘（盆地占比 < 70%）仍严格沿连通盆地渲染，不被强制画圆。
+    - 水位拖拽热路径仍 0 mask 重算 / 0 纹理上传（key 不含水位）。
+  
+  ### 3. 湖泊水波增强
+  - `waterShader.ts`
+    - 湖泊分支在原有双层 fbm 漂移基础上，新增两组交叉方向行进涌浪（相位受噪声扰动）+ 波峰高光条纹；
+    - 调整波幅/高光增益并同步 alpha 起伏，水面可见持续流动的波纹与反光闪烁；河流分支同样受益于增强后的通用增益。
+  
+  ### 4. 测试
+  - `tests/waterVisual.wave.test.ts` 新增 2 项：
+    - 平缓地形带 `radius` 的湖泊 mask 为中心满值、四角裁掉、边缘存在平滑过渡灰度；
+    - `radius` 校验与快照往返。
+- ### 修复（Fixed）
+  
+  - 修复水域示例「没有视觉聚焦」：`tools/water` 与 `tools/terrain-water` 初始化后把相机聚焦到默认区域（`camera.lookAt` + `lookAtTransform(IDENTITY)` 交还自由视角），组合示例在 `terrainEdit.setArea` 完成后取景。
+  - 修复独立水域示例「放置湖泊 / 手绘河流无效」：`createKit` 的 `kit.terrainWater` 改为首次访问时才创建并绑定 host，`kit.waterEdit` 默认保持独立模式（之前急切构造 `TerrainWater` 会把共享的 `waterEdit` 预先绑成组合宿主，无地形区域时落笔被拒）；`TerrainWater` 构造后立即 `refreshHostScopes`，延迟创建也能同步已有区域。
+  - 修复真实浏览器中水面完全不可见：
+    - 水面 `ShaderMaterial` 补齐 `logdepthbuf` 顶点/片元 chunk，与 ThreeJs 固定开启的 `logarithmicDepthBuffer` 同量纲，避免被地形深度测试整片剔除；
+    - 高度纹理 UV 按 `(size - 1) / segments` 映射 texel，修复 WebGL1 2 的幂补齐 / 低档封顶时采样错位导致的整片 `discard`；
+    - 水域渲染根与 `RoadThreeLayer` 一致直挂场景根，顶点直接使用 `positionToWorldVector` 的 ECEF-原点坐标，避开 `childrenGroup` 旋转链；
+    - `WaterEdit` 落笔 `auto` 水位以落点地表 +0.5 m 为基准，保证落点处可见并向低处铺开；
+    - 渲染能力探测在 `initThree` 前不缓存保守档位，场景就绪后重新探测（不再永久停在 `medium/rgba16`）；`pickWaterGround` 去掉不必要的 `Cesium.SceneTransforms` 前置判断。
+  - 示例交互：水域独立示例定时刷新草稿节点数，手绘河流落点时面板实时反馈。
+  - 自测：`npx vitest run` 水域相关 6 文件 84 项通过；`npm test` 39 文件 620 项通过；`npm run typecheck`、`npm run build` 通过。
+- - 示例路由补充：`public/testMenu.json` 的 tools 菜单新增「水域绘制」（`tools/water` → `example/tools/water/index`）与「地形+水域」（`tools/terrainWater` → `example/tools/terrain-water/index`）。
+  - 修复两个示例页整页空白：根容器与地图/Three 容器改为 `height: 100vh`（与其它工具示例一致，原 `height: 100%` 在路由容器下高度为 0 且 `overflow: hidden` 裁掉面板与画布），并修正水域示例模板误用未定义计算属性 `selected` → `selectedWater`。
+- - 湖泊水深与体积感增强：`depth = 水位 - 坑底高度` 逐像素计算；在盆地 mask 同步时记录坑底最低点 `basinMinHeight`，按当前水位自适应生成 `uDepthRange = clamp((level - minH) × 0.45, 0.6, 120)`，使浅水→深水过渡铺满整个坑而不因坑深饱和成单一深色；
+  - 水位拖拽时仅更新 `uLevel` / `uDepthRange` uniform，不重算盆地 mask、不重传纹理；
+  - 浅水透明度降低（`opacityMin × 0.55`）并加 gamma 过渡，浅水区透出坑底与坑壁、深水区收深，呈现“水装在坑里”的层次感；
+  - 地形高度变化 `flushNow` 后同步重算 `basinMinHeight` / `uDepthRange`。
+  - 自测：`tests/waterVisual.wave.test.ts` 补充 `uDepthRange` 自适应断言；`npm test` 40 文件 625 项通过，`npm run typecheck`、`npm run build` 通过。
+- ### 手绘河流拾取点标记
+  
+  - `WaterEdit.ts`
+    - `WaterPathDraftNode` 新增可选 `height?: number`，手绘落点时记录拾取点地表高程。
+    - 新增 `_draftMarkers` 与 `_syncDraftMarkers()` / `_clearDraftMarkers()`：通过 Cesium `viewer.entities` 在每次落点处绘制 point 标记（普通点青蓝色、最后一个点琥珀色高亮，抬高 0.8m 且 `disableDepthTestDistance=Infinity` 保证地形上方清晰可见）。
+    - 落点后立即同步标记；撤销、取消、完成绘制（`finishDraftPath`）、切换 / 关闭工具（`setTool` / `enableTool(false)`）及 `dispose` 时全部移除。
+    - 草稿路径 ≥2 个点时额外绘制琥珀色 polyline 预览连线（`_draftLine`），展示当前河道走向；撤销到 1 点或完成 / 取消 / 关闭 / 销毁时与拾取点一并删除。
+  - `tests/waterEdit.m2.test.ts`
+    - 新增草稿拾取点测试，覆盖落点生成、位置/高亮、撤销、取消、绘制完成删除、关闭工具与销毁清理。
+- - `tools/terrain-water` 示例水位滑条改为动态范围：跟随选中水体实际水位生成 `min = floor(level - 80)` / `max = ceil(level + 120)`，支持坑底为负高程（如 -20.5 m）的湖泊；切换选中水体或新放湖时同步范围与水位值，`refresh` 时自动扩展范围避免拖动跳变。
+  - 湖泊岸线平滑：盆地 mask 编码前做两次可分离 `[1,2,1]` 高斯平滑（等效 5-tap）并按高度纹理尺寸双线性重采样，把网格阶梯边界变成连续过渡灰度；片元端再加细微噪声扰动岸线 + `smoothstep(0.10, 0.80)` 软阈值，消除第一次放湖时方方正正的边缘。
+  - 测试补充：`tests/waterVisual.wave.test.ts` 增加中间灰度断言（确认平滑过渡非二值方格）；`npm test` 40 文件 625 项通过，`npm run typecheck`、`npm run build` 通过。
+- - 湖泊边缘去方块 / 收进地形坑：为带 `seed` 的静态水体引入连通盆地 mask（复用 `floodBasin` 纯函数，仅与落点连通的洼地可渲染），片元采样 mask 软边渐隐；水位变化不重算 mask（拖拽热路径零重传），仅在地形高度变化（`updateGrid` / `flushNow`）时按新地形重算。最低可见水深提高到 2 cm + smoothstep 岸线渐隐，消除与等高/编辑平面贴合处的 z-fighting 方块。
+  - 河流流动效果：`uTime` 通过 `Mesh.onBeforeRender` 随真实帧推进（此前恒为 0）；河流着色改为沿 `aSide + vParam` 的滚动 fbm 流纹与高光条纹，河岸噪声扰动 + 软收边 + 首尾收口；`uFlowSpeed` 改用真实路径长度估算且保证平地河道有可见流速。ribbon/plane 几何补齐 `aSide` 属性。
+  - 湖泊水波：片元着色器增加两层不同方向漂移的 fbm 水波 + 高光闪烁（幅度由 `waveStrength` 控制），视觉热更新仍只改 uniform。
+  - 新增 `tests/waterVisual.wave.test.ts`（5 项）：logdepth chunk、盆地 mask 连通性 / 缓存、地形变化重算、`uTime` 帧推进、河流材质变体。
+  - 自测：`npm test` 40 文件 625 项通过；`npm run typecheck`、`npm run build` 通过。
+
 ## 1.13.2 - 2026-12-19
 
 ### 修复（Fixed）

@@ -328,5 +328,22 @@ export {
   Tiles,
   Video,
   Earthwork,
-  Road,
+  Road
 };
+
+export { WaterEdit } from './libs/WaterEdit'
+export { TerrainWater } from './libs/TerrainWater'
+export type { TerrainWaterInstance, TerrainWaterOptions, TerrainWaterChangeEvent } from './libs/TerrainWater'
+
+export type {
+  WaterBody,
+  WaterBodyType,
+  WaterVisualOptions,
+  WaterEditSnapshot,
+  WaterEditOptions,
+  WaterEditInstance,
+  WaterScopeMeta,
+  WaterPerfStats,
+  WaterGridRect,
+  TerrainWaterSnapshot
+} from './libs/WaterEdit'

@@ -26,8 +26,11 @@ API 索引来源（按优先级）：
 | `get_quickstart` | 安装命令 + 最小可运行示例 |
 
 索引覆盖主仓库全部子路径模块，含道路（`Road`：贴地绘制、切线杆改弧、车道侧、沿路模型行走与三轴朝向校准）、
-地形编辑（`TerrainEdit`）、3D Tiles（`Tiles`）、视频融合（`Video`）、
-场景文档（`TwinScene`）与性能体检（`Perf`）；`search` 也能搜到对应的在线示例（`terrainEdit` / `tiles` / `video` / `twinScene` / `road`）。
+地形编辑（`TerrainEdit`）、水域编辑（`WaterEdit`：多区域湖泊/河流绘制、水深与流动效果、视觉热更新、导入导出、
+手绘河流草稿拾取点与预览连线）、地形+水域组合门面（`TerrainWater`：工具仲裁、组合信封导入导出）、
+Earthwork、3D Tiles（`Tiles`）、视频融合（`Video`）、
+场景文档（`TwinScene`）与性能体检（`Perf`）；`search` 也能搜到对应的在线示例
+（`terrainEdit` / `water` / `terrainWater` / `tiles` / `video` / `twinScene` / `road`）。
 
 ### 生成代码时的硬性提醒：别把 kit / viewer 塞进响应式状态
 
@@ -58,7 +61,7 @@ undefined (reading 'rectangles')"
 | 工具 | 输入 | 输出 |
 | --- | --- | --- |
 | `perf_report` | `kit.perf.report()` + `kit.perf.prescribe()` 的 JSON | 指标表、症状与原因归因、按性价比排序的处方，每条带改法代码 |
-| `scene_get` | `kit.twinScene.exportScene()` 的 JSON | 场景摘要：相机 / 图层 / 标注 / 分析结果 / 自定义节点（视频机位与投影参数、tiles 样式与抬高、地形的挖填方与材质）+ 隐患清单 |
+| `scene_get` | `kit.twinScene.exportScene()` 的 JSON | 场景摘要：相机 / 图层 / 标注 / 分析结果 / 自定义节点（视频机位与投影参数、tiles 样式与抬高、地形的挖填方与材质、水域的区域与湖泊/河流数量）+ 隐患清单 |
 | `scene_apply` | 场景文档 + 一批结构化改动 | 改好的完整文档、逐条执行记录与差异，可直接 `importScene()` |
 | `terrain_plan` | 地形节点 payload（或整份场景文档）+ 区域 + 步骤 | 一份可执行的地形计划（`cesium-dev-kit/terrain-plan`）：步骤表、方量粗估、页面侧一行 `runPlan()` 的 JSON |
 
@@ -85,10 +88,18 @@ getStats() / exportData() 回到 AI 手里，下一步决策有据可依
 `scene_get` 会把视频的位姿、密度、遮挡、不透明度，以及 tiles 的 SSE、显存上限、抬高、有无样式逐项读出来；
 这两个适配器由 `createKit()` 自动注册，单独用 `TwinScene` 时才需要手动挂。
 
-地形编辑（`TerrainEdit`）也走同一个通道（`kind: 'terrain'`，payload 就是 `exportData()` 的快照）。
-快照里是几万个浮点的高度场，`scene_get` 不把它整套抛给模型，只抽能指挥下一步动作的几项：
-范围 / 网格、高程区间与高差、挖填方（万m³）、坑底与坑壁材质来源、手绘区域块数、有无影像、水位。
+地形编辑（`TerrainEdit`）也走同一个通道（`kind: 'terrain'`）。适配器优先采集 `exportAll()` 的
+`version: 2` 多区域快照（含全部区域与 `activeId`，`importData()` 可直接还原），没有多区域能力时才退回
+`exportData()` 的 v1 单区域快照。快照里是几万个浮点的高度场，`scene_get` 不把它整套抛给模型，只抽
+能指挥下一步动作的几项：
+单区域时读范围 / 网格；多区域时读区域数、活动区域、区域明细（各块范围/点位数/挖填方/显隐）、
+合计高程与高差、合计挖填方；此外还有坑底与坑壁材质来源、手绘区域块数、有无影像、水位。
 需要动高度场本身时，让页面侧 `importHeightField()` 或 `importData()` 落地 —— 与下面「它不做什么」一致。
+
+水域编辑（`WaterEdit` / `TerrainWater`）同样通过适配器写进场景文档（`kind: 'water'`，payload 为
+`waterEdit.exportAll()` 快照）。`scene_get` 会读出区域数、湖泊/河流数量、活动区，并检查是否缺少
+`scopes` 数组；需要修改时可用 `scene_apply` 的 `set-custom` 改 payload，再由页面侧
+`waterEdit.importData()` / `terrainWater.importData()` 落地。
 
 ## 它不做什么（重要）
 

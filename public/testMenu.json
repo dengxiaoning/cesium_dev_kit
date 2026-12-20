@@ -1120,6 +1120,38 @@
         }
       },
       {
+        "name": "water",
+        "path": "water",
+        "component": "example/tools/water/index",
+        "meta": {
+          "auth": [
+            "admin",
+            "test"
+          ],
+          "title": "水域绘制",
+          "icon": "mdi:waves",
+          "isAffix": false,
+          "isHide": false,
+          "isKeepAlive": true
+        }
+      },
+      {
+        "name": "terrainWater",
+        "path": "terrainWater",
+        "component": "example/tools/terrain-water/index",
+        "meta": {
+          "auth": [
+            "admin",
+            "test"
+          ],
+          "title": "地形+水域",
+          "icon": "mdi:water",
+          "isAffix": false,
+          "isHide": false,
+          "isKeepAlive": true
+        }
+      },
+      {
         "name": "drag",
         "path": "drag",
         "component": "example/tools/drag/index",

@@ -171,7 +171,7 @@ server.registerTool(
   {
     title: '搜索 API / 示例',
     description:
-      '按关键词搜索 cesium_dev_kit 的类、方法和示例。输入如「雷达扫描」「画多边形」「createPolygonGraphics」。',
+      '按关键词搜索 cesium_dev_kit 的类、方法和示例。输入如「雷达扫描」「画多边形」「createPolygonGraphics」「水域绘制」「手绘河流」「WaterEdit」「TerrainWater」。',
     inputSchema: {
       query: z.string().describe('搜索关键词'),
       limit: z.number().int().min(1).max(30).optional().describe('返回条数，默认 10')
@@ -195,9 +195,9 @@ server.registerTool(
   {
     title: '获取类文档',
     description:
-      '获取某个类的完整文档：方法签名、参数表、返回值和示例。类名如 Graphics、Analysis、Road、TerrainEdit、Tiles、Video、TwinScene、Perf。',
+      '获取某个类的完整文档：方法签名、参数表、返回值和示例。类名如 Graphics、Analysis、Road、TerrainEdit、WaterEdit、TerrainWater、Earthwork、Tiles、Video、TwinScene、Perf。',
     inputSchema: {
-      name: z.string().describe('类名，如 Graphics / Analysis / Road / TerrainEdit / Tiles / Video / TwinScene / Perf')
+      name: z.string().describe('类名，如 Graphics / Analysis / Road / TerrainEdit / WaterEdit / TerrainWater / Earthwork / Tiles / Video / TwinScene / Perf')
     }
   },
   async ({ name }) => {
@@ -217,7 +217,7 @@ server.registerTool(
     title: '获取示例',
     description: '获取某个在线示例的入口（源码、示例页、在线 Demo 链接）。',
     inputSchema: {
-      name: z.string().describe('示例 name，如 radarScan / floatingCone / road / terrainEdit / tiles / video / twinScene')
+      name: z.string().describe('示例 name，如 radarScan / floatingCone / road / terrainEdit / water / terrainWater / tiles / video / twinScene')
     }
   },
   async ({ name }) => {
@@ -320,7 +320,7 @@ server.registerTool(
   {
     title: '读取场景文档',
     description:
-      '解析 kit.twinScene.exportScene() 导出的场景 JSON，回答「这个场景里有什么」：相机、图层、标注、分析结果、自定义节点（视频融合的机位与投影参数、3D Tiles 的样式与抬高、地形编辑的范围与挖填方/材质来源），并指出重复 id、未知节点类型、点数不足、视频缺 url 等隐患。适合让 AI 先看懂现场再动手。',
+      '解析 kit.twinScene.exportScene() 导出的场景 JSON，回答「这个场景里有什么」：相机、图层、标注、分析结果、自定义节点（视频融合的机位与投影参数、3D Tiles 的样式与抬高、地形编辑的范围与挖填方/材质来源、水域编辑的区域与湖泊/河流数量），并指出重复 id、未知节点类型、点数不足、视频缺 url、水域缺 scopes 等隐患。适合让 AI 先看懂现场再动手。',
     inputSchema: {
       doc: jsonArg.describe('场景文档（kit.twinScene.exportScene() 的输出）'),
       path: z.string().optional().describe('也可以给一个 JSON 文件路径，代替 doc')

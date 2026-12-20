@@ -23,11 +23,14 @@ import {
   Video,
   Earthwork,
   Road,
+  WaterEdit,
+  TerrainWater,
   createTerrainAdapter,
   createTilesAdapter,
   createVideoAdapter,
   createEarthworkAdapter,
-  createRoadAdapter
+  createRoadAdapter,
+  createWaterAdapter
 } from './libs'
 import type { BaseInstance } from './libs/Base'
 import { disposeModule, resolveScopedConstructor, transferCleanups, disposeViewer } from './libs/Base'
@@ -54,6 +57,8 @@ import type { TilesInstance } from './libs/Tiles'
 import type { VideoInstance } from './libs/Video'
 import type { EarthworkInstance } from './libs/Earthwork'
 import type { RoadInstance } from './libs/Road'
+import type { WaterEditInstance } from './libs/WaterEdit'
+import type { TerrainWaterInstance } from './libs/TerrainWater'
 import { createContext, disposeContext } from './libs/context'
 import type { CesiumContext, CesiumContextOptions } from './libs/context'
 import { reportError } from './libs/errors'
@@ -152,6 +157,17 @@ export interface ResModulesType {
    * 并可绑定车辆 / 人物模型沿程行走、触发动画。
    */
   road: RoadInstance
+  /**
+   * 水域绘制模块（独立静态湖 / 河流溪流）：视觉全局可配、支持导入导出；
+   * 不绑定地形时是独立模式（自动按落笔尺寸建 scope 并采样地形），
+   * 组合模式由 `terrainWater` 桥接到 TerrainEdit 的多区域。
+   */
+  waterEdit: WaterEditInstance
+  /**
+   * 地形 + 水域组合门面：把 `terrainEdit` 的多区域只读格网与 `waterEdit` 绑定，
+   * 提供区域 ↔ scope 同步、工具互斥、联合导入导出（组合信封 + 兼容旧地形快照）。
+   */
+  terrainWater: TerrainWaterInstance
 }
 
 /**
@@ -308,6 +324,19 @@ export function createKit(options: CreateKitOptions): ResModulesType {
   // 土方：把设计面推给地形编辑模块预览，任务参数进入场景文档
   const _earthwork = new Earthwork(_viewer, cesiumGlobal)
   _earthwork.bindTerrainEdit(_terrainEdit)
+  // 水域：独立渲染层（SharedWaterLayer 挂 ThreeScene 独立根，不触碰 TerrainEdit._root）
+  const _waterEdit = new WaterEdit(_viewer, cesiumGlobal, { threeJs: _threeJs, three })
+  // 组合门面：延迟到首次访问 kit.terrainWater 时再创建并绑定 host。
+  // 原因：TerrainWater 构造即 waterEdit.bindHost(host)，若在 createKit 里急切创建，
+  // 只调用 kit.waterEdit（独立模式）也会处于「组合宿主模式」，没有地形区域时落笔会报
+  // 「组合模式下没有可用区域」——独立调用与组合调用必须互不干扰。
+  let _terrainWater: TerrainWaterInstance | null = null
+  const ensureTerrainWater = (): TerrainWaterInstance => {
+    if (!_terrainWater) {
+      _terrainWater = new TerrainWater({ terrainEdit: _terrainEdit, waterEdit: _waterEdit })
+    }
+    return _terrainWater
+  }
   // 道路：贴地绘制、材质与沿程行走（骨架阶段先接通模块与场景文档适配器）
   const _road = new Road(_viewer, cesiumGlobal)
   // 地形改完自动把道路重新贴地。
@@ -333,6 +362,7 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     _twinScene.registerAdapter(createVideoAdapter(_video))
     _twinScene.registerAdapter(createEarthworkAdapter(_earthwork))
     _twinScene.registerAdapter(createRoadAdapter(_road))
+    _twinScene.registerAdapter(createWaterAdapter(_waterEdit))
   } catch (err) {
     reportError(err, { scope: 'createKit.twinSceneAdapter' })
   }
@@ -345,6 +375,7 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     _road,
     _video,
     _tiles,
+    _waterEdit,
     _terrainEdit,
     _threeJs,
     _analysis,
@@ -377,6 +408,15 @@ export function createKit(options: CreateKitOptions): ResModulesType {
       }
       _terrainRoadOff = null
     }
+    // 组合门面若已创建，先于水域 / 地形销毁（解绑 host 与区域监听）
+    if (_terrainWater) {
+      try {
+        _terrainWater.dispose()
+      } catch (err) {
+        reportError(err, { scope: 'createKit.dispose' })
+      }
+      _terrainWater = null
+    }
     moduleInstances.forEach((mod) => {
       try {
         if (mod && typeof mod.destroy === 'function') {
@@ -396,7 +436,7 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     }
   }
 
-  return {
+  const kitResult: ResModulesType = {
     viewer: _viewer,
     context,
     material: _material,
@@ -422,7 +462,15 @@ export function createKit(options: CreateKitOptions): ResModulesType {
     video: _video,
     earthwork: _earthwork,
     road: _road,
+    waterEdit: _waterEdit,
+    terrainWater: undefined as unknown as TerrainWaterInstance,
     dispose,
     isDisposed: () => disposed
   }
+  Object.defineProperty(kitResult, 'terrainWater', {
+    enumerable: true,
+    configurable: false,
+    get: () => ensureTerrainWater()
+  })
+  return kitResult
 }
