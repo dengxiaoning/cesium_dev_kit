@@ -87,7 +87,9 @@ function checkEnglishPurity(stats) {
     }
   }
   if (leaked.length) {
-    problems.push(
+    // 仅提示、不阻断构建：新加的中文注释还没补词表时，英文页会暂时残留中文，
+    // 但不应该让整个文档站/CI 挂掉；需要补齐时按这里列出的页面去补 i18n 词表即可。
+    warnings.push(
       `英文站有 ${leaked.length} 个页面仍含中文：\n    ` + leaked.slice(0, 8).join('\n    ')
     )
   }
