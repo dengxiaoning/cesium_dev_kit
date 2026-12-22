@@ -51,17 +51,39 @@
       </div>
 
       <div class="slider">
-        <label>台阶落差 <b>{{ brush.maxDelta }} m</b></label>
-        <input type="range" min="0.5" max="20" step="0.5" v-model.number="brush.maxDelta" @input="syncBrush" />
-        <span class="hint">每刷一级的落差；按着不动会一级级往下挖，按着拖动则保持这一级深度沿轨迹刷出平底</span>
+        <label>
+          <span>台阶落差</span>
+          <span class="step-input">
+            <input type="number" min="0.01" max="50" step="0.01" :value="formatStep(brush.maxDelta)" @input="onMaxDeltaTyping" @change="onMaxDeltaInput" />
+            m
+          </span>
+        </label>
+        <input type="range" min="0.01" max="20" step="0.01" :value="brush.maxDelta" @input="onMaxDeltaRange" />
+        <span class="hint">下沉/抬升每级精确落差，最小 0.01 m；按住拖动保持同一深度，按住不动才逐级累加</span>
       </div>
 
-      <div class="slider" v-if="brush.mode === 'level'">
-        <label>目标高程 <b>{{ targetHeight == null ? '取落笔处' : targetHeight.toFixed(0) + ' m' }}</b></label>
-        <input type="range" min="0" max="2500" step="5" :value="targetHeight || 0" @input="onTarget" />
-        <span class="hint">整平到同一高程，适合先做作业平台</span>
+      <div class="slider" v-if="brush.mode === 'level' || brush.mode === 'lower'">
+        <label>
+          <span>目标高程</span>
+          <span class="step-input">
+            <input type="number" min="0" max="9000" step="0.1" :value="targetHeight == null ? '' : targetHeight" placeholder="自动" @input="onTargetTyping" />
+            m
+          </span>
+        </label>
+        <div class="target-row">
+          <span class="hint">{{ brush.mode === 'lower' ? '下沉到目标高程：圆内削成水平平台、外围形成陡坎，只削不填；自动 = 落笔处 - 台阶落差。在不同高程反复落笔即可刷出阶梯' : '整平整片笔刷范围：自动沿整条轨迹拟合成一个平缓的目标面（坡地顺坡、平地同高，忽略路径经过的坑洼 / 凸起），把范围内的凸起压下去，不把低于目标面的低处拉起来；填写目标高程则压到指定标高。拖动中只收集轨迹，鼠标停稳或松手后才统一执行整平' }}</span>
+          <button v-if="targetHeight != null" class="btn ghost mini" @click="clearTarget">自动</button>
+        </div>
       </div>
 
+      <label class="check" v-if="brush.mode === 'lower'">
+        <input type="checkbox" v-model="edgeFollow" @change="syncBrush" />
+        边缘跟随（关闭后边界直接硬切成陡坎，不弯曲贴靠周围台阶）
+      </label>
+      <label class="check" v-if="brush.mode === 'level'">
+        <input type="checkbox" v-model="cutVerticalFaces" @change="syncBrush" />
+        削切竖立面（关闭后保留原地形陡壁 / 坑壁，整平不越过立面刷到背后）
+      </label>
       <label class="check">
         <input type="checkbox" v-model="showContour" @change="toggleContour" />
         显示等高线
@@ -165,9 +187,33 @@ import {
   xyzToHeightField
 } from '@/utils/cesiumPluginsExtends/terrain'
 import { defaultStatic } from '../defaultStaticConf'
-
+import { provide } from 'vue'
+let customLoader = null
 /** 默认观察位置：泰山一带，地形起伏明显，适合演示开挖 */
 const DEFAULT_CENTER = [117.1, 36.25]
+
+const TDT_KEY = '65a5f62a964c1d5b23fa81bc34147973'
+const TDT_SUBDOMAINS = ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7']
+
+/**
+ * 天地图 WMTS 地址模板：路径里的 img_w / cia_w 只是服务名，LAYER 参数才是图层标识。
+ * 必须写 LAYER=img（写 img_w 会返回“该区域无影像”占位图）。
+ */
+function createTdtProvider (style) {
+  return new Cesium.WebMapTileServiceImageryProvider({
+    url:
+      `https://{s}.tianditu.gov.cn/${style}_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0` +
+      `&LAYER=${style}&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles` +
+      `&TILEMATRIX={TileMatrix}&TILEROW={TileRow}&TILECOL={TileCol}&tk=${TDT_KEY}`,
+    layer: style,
+    style: 'default',
+    format: 'tiles',
+    tileMatrixSetID: 'w',
+    subdomains: TDT_SUBDOMAINS,
+    minimumLevel: 0,
+    maximumLevel: 18
+  })
+}
 
 export default {
   data () {
@@ -181,6 +227,8 @@ export default {
       cutSurface: true,
       ridgeCleanup: true,
       targetHeight: null,
+      edgeFollow: true,
+      cutVerticalFaces: true,
       activeTemplate: null,
       brush: { mode: 'lower', radius: 10, maxDelta: 3 },
       stats: null,
@@ -226,6 +274,8 @@ export default {
           // 与 three 融合必须关闭默认渲染循环
           useDefaultRenderLoop: false,
           shouldAnimate: true,
+          // 底图由 addImageryProvider 手动添加（Cesium.Viewer 的 imageryProvider 构造参数已不生效）
+          baseLayer: false,
           infoBox: false,
           selectionIndicator: false,
           animation: false,
@@ -242,35 +292,20 @@ export default {
           depthTest: true,
           logo: false
         },
-        imageryProvider: {
-          type: 'WebMapTileServiceImageryProvider',
-          option: {
-            url: 'https://t0.tianditu.gov.cn/img_w/wmts?tk=65a5f62a964c1d5b23fa81bc34147973',
-            layer: 'img',
-            style: 'default',
-            tileMatrixSetID: 'w',
-            format: 'tiles',
-            maximumLevel: 18
-          }
-        },
-        MapImageryList: [
-          {
-            type: 'WebMapTileServiceImageryProvider',
-            option: {
-              url: 'https://t0.tianditu.gov.cn/cia_w/wmts?tk=65a5f62a964c1d5b23fa81bc34147973',
-              layer: 'cia',
-              style: 'default',
-              tileMatrixSetID: 'w',
-              format: 'tiles',
-              maximumLevel: 18
-            }
-          }
-        ],
         defaultStatic
       })
 
       this.kit = kit
       this.viewer = kit.viewer
+      // 底图不走 Viewer 构造参数，改用 addImageryProvider 显式挂载。
+      // 影像 img 在下、注记 cia 在上；不重建 provider，切换显隐只改 show 即可。
+      const imgLayer = this.viewer.imageryLayers.addImageryProvider(createTdtProvider('img'))
+      imgLayer.show = true
+      imgLayer.brightness = 1.0
+      imgLayer.contrast = 1.04
+      imgLayer.saturation = 1.08
+      const ciaLayer = this.viewer.imageryLayers.addImageryProvider(createTdtProvider('cia'))
+      ciaLayer.show = true
       // 关闭 canvas MSAA 才能把地形深度搬给 three，边缘锯齿交给 FXAA 补
       const stages = this.viewer.scene.postProcessStages
       if (stages && stages.fxaa) stages.fxaa.enabled = true
@@ -323,6 +358,20 @@ export default {
         duration: 0
       })
     },
+
+    /** 加载内网地形服务（quantized-mesh 目录），失败返回 null；单例，两个视口复用 */
+    loadCustomTerrain () {
+      if (!customLoader) {
+        customLoader = Cesium.CesiumTerrainProvider.fromUrl("/terrainData", {
+          requestVertexNormals: true,
+          requestWaterMask: true,
+        }).catch((err) => {
+          console.warn('[terrain] 内网地形服务加载失败，回退 Cesium World Terrain', err);
+          return null;
+        });
+      }
+      return customLoader;
+    },
     async addTerrain () {
       try {
         // 演示站点统一在 main.ts 里配置了 Ion token，这里直接用世界地形。
@@ -330,6 +379,7 @@ export default {
         const provider = await Promise.race([
           Cesium.CesiumTerrainProvider.fromIonAssetId(1),
           new Promise((resolve) => setTimeout(() => resolve(null), 12000))
+          // this.loadCustomTerrain().then(pro => pro ?? Cesium.CesiumTerrainProvider.fromIonAssetId(1))
         ])
         if (!provider) throw new Error('世界地形加载超时')
         this.viewer.terrainProvider = provider
@@ -364,7 +414,7 @@ export default {
         this.terrainEdit.enableBrush(true)
         this.painting = true
         this.updateStats()
-        this.tip = '按着不动逐级下挖，按着拖动保持同一深度刷平底；右键转视角，滚轮缩放'
+        this.tip = '按住拖动把坡面削成水平平台+陡坎；按住不动逐级下沉；在不同高程落笔叠加台阶；右键转视角，滚轮缩放'
       } catch (err) {
         this.error = '生成地形区域失败：' + (err && err.message ? err.message : err)
       } finally {
@@ -391,7 +441,7 @@ export default {
       if (this.painting && this.boxDragMode) this.setBoxDragMode(false)
       this.terrainEdit.enableBrush(this.painting)
       this.tip = this.painting
-        ? '按着不动逐级下挖，按着拖动保持同一深度刷平底；右键拖动转视角，滚轮缩放'
+        ? '按住拖动刷出水平平台和陡坎；按住不动逐级下沉；右键拖动转视角，滚轮缩放'
         : '笔刷已关闭：左键拖动可旋转地图、滚轮缩放，随时可以再开启'
       this.updateStats()
     },
@@ -400,16 +450,56 @@ export default {
       if (mode !== 'level') this.targetHeight = null
       this.syncBrush()
     },
-    onTarget (event) {
-      this.targetHeight = Number(event.target.value)
+    /** 目标高程输入：留空 = 自动（下沉取落笔处 - 台阶落差；整平取落笔处） */
+    onTargetTyping (event) {
+      const raw = String(event.target.value == null ? '' : event.target.value).trim()
+      if (raw === '') {
+        this.targetHeight = null
+      } else {
+        const n = Number(raw)
+        if (Number.isFinite(n)) this.targetHeight = n
+      }
       this.syncBrush()
+    },
+    clearTarget () {
+      this.targetHeight = null
+      this.syncBrush()
+    },
+    /** 台阶落差显示：去掉多余的尾零（3 → "3"，0.05 → "0.05"） */
+    formatStep (value) {
+      const n = Number(value)
+      if (!Number.isFinite(n)) return '3'
+      return String(Math.round(n * 100) / 100)
+    },
+    /** 把面板输入的台阶落差夹到 0.01~50m、保留两位小数后同步给插件 */
+    applyMaxDelta (value) {
+      const n = Number(value)
+      const next = Number.isFinite(n) ? Math.min(50, Math.max(0.01, Math.round(n * 100) / 100)) : 3
+      this.brush.maxDelta = next
+      this.syncBrush()
+    },
+    onMaxDeltaRange (event) {
+      this.applyMaxDelta(event.target.value)
+    },
+    /** 输入框打字时立刻同步插件：避免「输入 0.01 后直接去画布按住」时
+     *  mousedown 早于 blur/change，第一笔还用旧的 3m 落差削出深墙 */
+    onMaxDeltaTyping (event) {
+      const raw = Number(event.target.value)
+      if (!Number.isFinite(raw) || raw <= 0) return
+      this.brush.maxDelta = Math.min(50, Math.max(0.01, raw))
+      this.syncBrush()
+    },
+    onMaxDeltaInput (event) {
+      this.applyMaxDelta(event.target.value)
     },
     syncBrush () {
       this.terrainEdit.setBrush({
         mode: this.brush.mode,
         radius: this.brush.radius,
         maxDelta: this.brush.maxDelta,
-        targetHeight: this.brush.mode === 'level' ? this.targetHeight : null
+        targetHeight: this.brush.mode === 'level' || this.brush.mode === 'lower' ? this.targetHeight : null,
+        edgeFollow: this.edgeFollow,
+        cutVerticalFaces: this.cutVerticalFaces
       })
     },
     toggleContour () {
@@ -929,6 +1019,8 @@ export default {
         this.brush.mode = data.brush.mode || 'lower'
         this.brush.radius = data.brush.radius || 110
         this.brush.maxDelta = data.brush.maxDelta || 3
+        if (typeof data.brush.edgeFollow === 'boolean') this.edgeFollow = data.brush.edgeFollow
+        if (typeof data.brush.cutVerticalFaces === 'boolean') this.cutVerticalFaces = data.brush.cutVerticalFaces
       }
       if (this.brush.mode !== 'level') this.targetHeight = null
     },
@@ -1212,6 +1304,18 @@ export default {
 .modes {
   gap: 6px;
 }
+.target-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.target-row .hint {
+  flex: 1;
+}
+.target-row .btn.mini {
+  flex: none;
+  white-space: nowrap;
+}
 .chip {
   flex: 1;
   height: 26px;
@@ -1243,6 +1347,26 @@ export default {
 .slider label b {
   color: #8fe9ff;
   font-weight: 500;
+}
+.step-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #8fe9ff;
+}
+.step-input input[type='number'] {
+  width: 58px;
+  padding: 1px 4px;
+  border: 1px solid rgba(80, 160, 190, 0.45);
+  border-radius: 4px;
+  background: rgba(8, 24, 34, 0.85);
+  color: #8fe9ff;
+  font-size: 12px;
+  text-align: right;
+  outline: none;
+}
+.step-input input[type='number']:focus {
+  border-color: #6ee6ff;
 }
 .slider input[type='range'] {
   width: 100%;

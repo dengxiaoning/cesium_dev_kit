@@ -19,6 +19,22 @@ function makeGrid(height = 500) {
   return grid
 }
 
+/** 造一个东西向线性上升的斜坡格网，用于验证梯田的平盘与只削不填 */
+function makeSlopeGrid(segments = 40, slope = 0.6) {
+  const stride = segments + 1
+  const count = stride * stride
+  const bounds = { minLng: 0, minLat: 0, maxLng: 0.002, maxLat: 0.002 }
+  const dxM = ((bounds.maxLng - bounds.minLng) / segments) * 111319.49079327358
+  const base = new Float32Array(count)
+  for (let row = 0; row < stride; row++) {
+    for (let col = 0; col < stride; col++) {
+      // 坡面高度只随经度（col）变化，同一列的顶点高度完全相同
+      base[row * stride + col] = 500 + col * dxM * slope
+    }
+  }
+  return buildGridFromHeightField(segments, bounds, base, new Float32Array(base))
+}
+
 describe('地形模板', () => {
   it('pit：整体下沉到 基准 - depth', () => {
     const grid = makeGrid(500)
@@ -61,6 +77,46 @@ describe('地形模板', () => {
     const before = new Float32Array(grid.current)
     applyTerrainTemplate(grid, { type: 'pit', depth: 50 })
     expect(Array.from(grid.current)).toEqual(Array.from(before))
+  })
+
+  it('terrace：只削不填，并压出多个水平平台', () => {
+    const grid = makeSlopeGrid(40, 0.6)
+    const next = applyTerrainTemplate(grid, {
+      type: 'terrace',
+      stepHeight: 8,
+      benchWidth: 12,
+      slopeAngle: 60
+    })
+    const stride = grid.segments + 1
+    // 所有顶点都不高于原地形（梯田只削不填）
+    for (let i = 0; i < next.length; i++) {
+      expect(next[i]).toBeLessThanOrEqual(grid.current[i] + 1e-4)
+    }
+    // 同排相邻两列出现等高、但原地形不同的顶点 = 压出了水平平台
+    let flatPairs = 0
+    let cutVertices = 0
+    for (let row = 0; row <= grid.segments; row += 10) {
+      for (let col = 0; col < grid.segments; col++) {
+        const a = row * stride + col
+        const b = a + 1
+        if (Math.abs(grid.current[b] - grid.current[a]) < 1) continue
+        if (Math.abs(next[b] - next[a]) < 1e-4) flatPairs++
+        if (grid.current[a] - next[a] > 1) cutVertices++
+      }
+    }
+    expect(cutVertices).toBeGreaterThan(0)
+    expect(flatPairs).toBeGreaterThanOrEqual(5)
+  })
+
+  it('terrace：平地不产生形变', () => {
+    const grid = makeGrid(500)
+    const next = applyTerrainTemplate(grid, {
+      type: 'terrace',
+      stepHeight: 6,
+      benchWidth: 10,
+      slopeAngle: 60
+    })
+    expect(Array.from(next)).toEqual(Array.from(grid.current))
   })
 
   it('未知类型抛错', () => {

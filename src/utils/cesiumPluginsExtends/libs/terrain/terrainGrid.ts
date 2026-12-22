@@ -981,6 +981,26 @@ export interface TerrainBrushOptions {
    * 不给则按 `maxDelta` 自动取下一级。
    */
   targetHeight?: number
+  /**
+   * 边缘是否跟随周围地形收坡（默认 true）。
+   *
+   * 仅对下沉生效：
+   * - true：笔刷最外圈按窄过渡带线性收边，边界会贴回原地形；
+   * - false：关闭边缘跟随，圆内高于目标高程的地形全部硬切到同一平面，
+   *   直到笔刷外缘才突跳回原地形，形成垂直陡坎。贴靠已有台阶刷时不会把
+   *   新平台边缘弯下去 / 拉上去「贴」旧台阶，适合叠出台阶。
+   */
+  edgeFollow?: boolean
+  /**
+   * 本笔相对笔画起点地面**已经累计的升降量**（米，正数，按方向决定升降）。
+   *
+   * 传了它（`TerrainEdit` 的鼠标笔刷始终传）时，下沉 / 抬升不再是「整圈压到
+   * 某个绝对标高」，而是「以本笔开始时的地面为基准，整片最多平移 delta 米」：
+   * 0.01m 的台阶就只降 0.01m，斜坡上也只整体下压 0.01m，不会为了凑平目标平面
+   * 把高侧削出几米深的竖墙；同一笔里反复落笔幂等，按住静止才由调用方递增 delta。
+   * 不传时保持旧的「按 `targetHeight` 压平平台」语义（模板 / 直接调用兼容）。
+   */
+  targetDelta?: number
   /** 坡面安息角（度），默认 34：比这更陡的壁按塌方削成斜坡 */
   reposeDeg?: number
   /**
@@ -1204,9 +1224,11 @@ function relaxTalus(
  *
  * - `level`（整平）：核心圈压到目标标高，外面一圈薄薄的窄壁收边（`hardness` 决定
  *   核心占多大），一圈刷下去就是一块带硬边的平台。
- * - `lower`（下沉）：**等宽平底挖方**。笔刷圆内整片压到坑底，半径恒为 `radius`；
+ * - `lower`（下沉）：**等宽平底挖方，只削不填**。笔刷圆内高于目标标高的格子压到
+ *   目标标高，低于目标标高的格子（斜坡下坡侧、洼地）保持原样 —— 在斜坡上挖平台
+ *   只会把上坡侧削平，绝不会把下坡侧垫高成一圈围栏。平底半径恒为 `radius`；
  *   按住不动时由调用方一拍一拍地降目标标高，坑就一级一级往下走，直径不变、
- *   坑底始终水平。圈外一格不动，只有最外一格半是收边（`w` 从 1 到 0）。
+ *   被削到的部分始终水平。圈外一格不动，只有最外一格半是收边（`w` 从 1 到 0）。
  * - `raise`（抬升）：同整平，再用 `relaxTalus` 把坡脚按安息角摊成碎石坡
  *   （坡被 `maxDist` 夹在 `radius` 以内）。
  * - `smooth`（平滑）：整圆软衰减，向邻域均值靠拢。
@@ -1266,10 +1288,11 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
   }
   const targetHeight = target as number
 
-  /* ===== 下沉：整圈一起降一级，半径不变 =====
+  /* ===== 下沉：只削不填，整圈一起降一级，半径不变 =====
    *
-   * 模型只有一句话：**笔刷圆内整片压平到目标标高**，圆外一个字不动；只有最外一格半
-   * 收边回原地形（否则网格上是一刀切断的刀口，贴图会被拉成竖条）。
+   * 模型只有一句话：**笔刷圆内高于目标标高的部分削平到目标标高**，圆外一个字不动；
+   * 只有最外一格半收边回原地形（否则网格上是一刀切断的刀口，贴图会被拉成竖条）。
+   * 本来就低于目标标高的格子不动 —— 「压平」不等于「填平」，挖方不抬地。
    *
    * 「按住不放」= 目标标高每拍再降一级 = 整坑再深一级，直径永远是 2R、坑底永远是平面。
    *
@@ -1280,13 +1303,48 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
    * 等宽下压与「坑壁上有同心台阶」不可兼得：台阶只会出现在原地形本身有起伏的地方。
    */
   const isLower = mode === 'lower'
+  /** 下沉关闭「边缘跟随」：圆内全部硬切到目标平面，不留收边过渡带 */
+  const hardLowerEdge = isLower && options.edgeFollow === false
+  // 每拍精确升降 / 整平：TerrainEdit 传了累计位移 delta 时，按「本笔起点地面」
+  // 最多移动累计 delta 或朝目标整平，不再把 targetHeight 当绝对平面一步压到底。
+  // 否则斜坡/已有台阶上高侧会被削到目标标高，竖墙高度由原始高差决定，
+  // 0.01m 和 0.1m 看起来一样深（用户反馈的根因）；整平也会一次削出比台阶落差
+  // 深得多的墙。
+  // 下沉不走「整圈等量平移」：那样斜坡只是整体下沉 delta，坡度不变，刷不出水平台阶。
+  // 下沉改为视频里的 Level 刷法 —— 圆内高于目标高程的部分统一削到目标平面（只削不填），
+  // 边缘收成窄陡坎；用户用不同目标高程反复落笔，就能刷出层层台阶。
+  const hasStepDelta =
+    (mode === 'raise' || mode === 'level') &&
+    typeof options.targetDelta === 'number' &&
+    Number.isFinite(options.targetDelta)
+  const stepDelta = hasStepDelta ? Math.max(0, options.targetDelta as number) : 0
   /** 笔心原始地面：只用来报「这一笔累计挖了几级」，不参与形变 */
   const refC = isLower ? brushCenterHeight(grid, options.lng, options.lat, grid.base) : NaN
   /** 这一笔累计挖了几级（给 UI / 日志用） */
-  const sinkSteps =
-    isLower && Number.isFinite(refC) ? Math.max(1, Math.round((refC - targetHeight) / step)) : 0
-  /** 坑底标高就是目标标高：深度由调用方逐拍累减，这里不再夹 —— 夹了就是「按住不动」 */
-  const sinkFloor = targetHeight
+  const sinkSteps = isLower
+    ? hasStepDelta
+      ? Math.max(1, Math.round(stepDelta / step))
+      : Number.isFinite(refC)
+        ? Math.max(1, Math.round((refC - targetHeight) / step))
+        : 0
+    : 0
+  /** 坑底标高：精确位移时按本笔起点地面算，旧平台模型下就是目标标高 */
+  const strokeRefC = hasStepDelta
+    ? brushCenterHeight(grid, options.lng, options.lat, options.strokeBase || grid.base)
+    : NaN
+  /**
+   * 下沉的「按住累加」已经由 TerrainEdit 每拍把 targetHeight 整体降一级实现，
+   * 数据层不再做逐格等高量化：逐格 floor(ref / step) 会让每个顶点按各自微小的
+   * 高程差落到不同层级，在细格网 + 崎岖地表上刷完是一整片梳齿状小台阶
+   * （用户反馈「刷后全是阶梯」），而不是干净的整块平台。
+   * 现在同一拍内圆内统一削到同一个水平面 targetHeight（只削不填），
+   * 台阶只出现在整个平台与原地形的交界处，边缘陡坎高度 = 该处原始高差。
+   */
+  const sinkFloor = hasStepDelta
+    ? mode === 'raise'
+      ? strokeRefC + stepDelta
+      : targetHeight
+    : targetHeight
 
   const b = grid.bounds
   const radiusDegLng = radius / mLng
@@ -1360,8 +1418,12 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
     Math.max(relief / Math.tan((LEVEL_WALL_DEG * Math.PI) / 180), bandMin),
     Math.min(Math.max(radius * 0.2, bandMin), radius * 0.5)
   )
+  // 下沉的收边只占约 1.4 格：台阶立面越窄越硬朗，不再随台阶落差变宽拉成缓坡；
+  // 上限 0.18R 保证平底仍占绝大部分，粗格网下下限至少一格多。
   const skirt = isLower
-    ? Math.max(cellSpan, step * 1.5)
+    ? hardLowerEdge
+      ? 0
+      : Math.max(cellSpan, Math.min(radius * 0.18, cellM * 1.4))
     : isLevel
       ? levelSkirt
       : clamp(
@@ -1391,7 +1453,7 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
   const coreR = isSmooth
     ? 0
     : isLower
-      ? Math.max(0, radius - skirt)
+      ? (hardLowerEdge ? radius : Math.max(0, radius - skirt))
       : Math.min(radius * hardness, radius - skirt)
   const outerR = isSmooth || isLower ? radius : coreR + skirt
   /**
@@ -1427,7 +1489,7 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
       if (dist > hardRadius) continue
 
       let scale = 1
-      if (rough) {
+      if (rough && !hardLowerEdge) {
         // 采样用绝对经纬度换算的米，而不是「相对笔心的偏移」：
         // 前者图案固定在地图上，按住不动反复加深也不会抖；后者会跟着指针爬，看着像沸腾。
         const px = lng * mLng
@@ -1448,13 +1510,19 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
       // 外沿就是一圈高低交错的竖刺，平台本身也不再是同一个标高。
       // 带宽还要再夹一次「至少一格半」，防止噪声把带子缩得比网格还窄。
       const levelBand = Math.max(skirt * scale, Math.min(bandMin, skirt))
-      const outerK = Math.min(isLevel ? coreR + levelBand : outerR * scale, hardRadius)
+      const outerK = hardLowerEdge
+        ? hardRadius
+        : Math.min(isLevel ? coreR + levelBand : outerR * scale, hardRadius)
       if (dist > outerK) continue
       // 核心圈恒 1（压到绝对平），过渡带线性收边（直的立面）：
       // 不用 smoothstep —— 它在两端斜率为 0，坑底和坑沿都会被抹圆，坡折就没了。
-      const bandK = isLevel ? outerK - coreR : skirt * scale
+      const bandK = hardLowerEdge ? 1 : isLevel ? outerK - coreR : skirt * scale
       if (isLevel && !(bandK > 0)) continue
-      const w = isSmooth ? clamp(1 - dist / outerK, 0, 1) : clamp((outerK - dist) / bandK, 0, 1)
+      const w = hardLowerEdge
+        ? 1
+        : isSmooth
+          ? clamp(1 - dist / outerK, 0, 1)
+          : clamp((outerK - dist) / bandK, 0, 1)
       if (w <= 0) continue
 
       const h = grid.current[index]
@@ -1463,8 +1531,64 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
         // 平滑：向 3x3 邻域均值靠拢，权重太大会直接把细节抹平，这里额外压一下
         const avg = neighborAverage(grid, row, col)
         next = h + (avg - h) * clamp(w * 1.4, 0, 1)
+      } else if (hasStepDelta && isLevel) {
+        // 整平也按台阶落差限深：单级朝目标标高最多移动 delta 米，而不是一步把
+        // 高于/低于目标的山体全削/全填成几米深的竖墙。核心区每格移动方向指向
+        // 本笔整平目标，移动量 = min(|目标 - 起始地面|, delta)；过渡带再乘 w。
+        // delta 不够时多次落笔 / 按住不动逐级累加，最终仍能整平到目标标高；
+        // 同一 delta 内重复落笔幂等，已经更接近目标的格子不会被弱笔画拉回去。
+        const ref = strokeBaseArr ? strokeBaseArr[index] : grid.base[index]
+        const diff = targetHeight - (Number.isFinite(ref) ? ref : h)
+        const move = Math.sign(diff) * Math.min(Math.abs(diff), stepDelta)
+        const shaped = (Number.isFinite(ref) ? ref : h) + move * w
+        next = h + (shaped - h) * strength
+        if (Math.abs(shaped - targetHeight) >= Math.abs(h - targetHeight)) next = h
+        if (w >= 1) {
+          const d = Math.abs(shaped - next)
+          if (d > gap) gap = d
+        }
+      } else if (hasStepDelta) {
+        // 精确台阶位移（抬升）：以本笔开始时的地面 `strokeBase` 为基准，核心圈按累计
+        // 位移 delta 整体上移，过渡带按 w 线性收边；每格最多只动 delta 米。
+        // 重复落同一位置幂等，max 只允许朝上移动、不会往下压。
+        const ref = strokeBaseArr ? strokeBaseArr[index] : grid.base[index]
+        const shaped = Number.isFinite(ref) ? ref + stepDelta * w : h + stepDelta * w
+        next = Math.max(h, h + (shaped - h) * strength)
+        // 核心圈距离「本拍应到位移」的剩余量，意义同旧路径的 gap
+        if (w >= 1) {
+          const d = Math.abs(shaped - next)
+          if (d > gap) gap = d
+        }
+      } else if (isLower) {
+        // 下沉 **只削不填**：这一格比目标标高高，才往目标标高削；本来就低于目标
+        // 标高的格子（斜坡的下坡侧、原地的洼地）保持原样，绝不被抬起来。
+        //
+        // 以前下沉和整平共用同一个式子，低于目标标高的格子会被「压平」到目标标高 ——
+        // 在斜坡上刷一道台阶，下坡那半圈被整圈垫高，坑变成了四周一圈高台，
+        // 用户想要的平台阶反倒成了围栏。挖方在物理上也只能削不能填。
+        //
+        // 参考系取**这一笔开始时**的地面 `strokeBase`（一次性调用退回 `base`）：
+        // `w = 1` 削到目标标高，过渡带按 `w` 比例只削掉高出目标的那一段，
+        // `w = 0` 保持原地面。锚在固定快照上，同一笔里沿路径反复落笔幂等，
+        // 过渡带不会一笔比一笔窄。
+        const ref = strokeBaseArr ? strokeBaseArr[index] : grid.base[index]
+        if (Number.isFinite(ref) && ref > sinkFloor) {
+          // 统一水平目标面：这一拍所有高于目标面的格子都削向同一个 sinkFloor，
+          // 核心区（w=1, strength=1）严格落在同一高度；不再按每格 floor 分桶。
+          // 这样细格网崎岖地表上不会出现梳齿小台阶，平台内部是完整平面，
+          // 只有平台与原地形交界的一圈是陡坎（edgeFollow 控制是否收边）。
+          const shaped = ref + (sinkFloor - ref) * w
+          next = Math.min(h, h + (shaped - h) * strength)
+        } else {
+          next = h
+        }
+        // 核心圈里「本该压到目标平面」的距离，就是这一拍还剩多少没削平
+        if (w >= 1) {
+          const d = next > sinkFloor ? next - sinkFloor : 0
+          if (d > gap) gap = d
+        }
       } else {
-        // 朝目标标高推进，整片压平（斜坡上也压成水平面）。
+        // 整平 / 抬升：朝目标标高推进，整片压平（斜坡上也压成水平面）。
         //
         // 这里的参考系是**原始地面** `base`，不是当前高度 `h`，这一点很关键：
         //
@@ -1479,13 +1603,12 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
         //   重复落笔是幂等的，`w` 定义的渐隐永久保留，圈内永远是碗状曲面，
         //   圈沿与自然地面严丝合缝地接上。
         //
-        // 每笔降一级的手感由 `target` 自己保证（`benchHeight(当前 - maxDelta)`），
-        // 所以换参考系不影响「按住持续下沉」。
+        // 每笔降一级的手感由 `target` 自己保证，所以换参考系不影响逐级施加。
         const base = grid.base[index]
         const aim = sinkFloor
         // 参考系分两种：
         //
-        // - 下沉 / 抬升锚在**原始地面** `base`：`w = 1` 落到目标标高、`w = 0` 保持原地形，
+        // - 抬升锚在**原始地面** `base`：`w = 1` 落到目标标高、`w = 0` 保持原地形，
         //   不动点就是这条最终形状。重复落笔幂等，`w` 定义的渐隐永久保留，
         //   圈沿与自然地面严丝合缝地接上（换成锚 `h` 会把渐隐吃掉、边缘塌成断崖）。
         // - 平整锚在**当前地面** `h`：整平是「把这一圈压到某个标高」，它的活儿就是
@@ -1497,10 +1620,6 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
         //   而动点仍是 `target` 这一点无需担心「越刷越不平」：方向永远朝着目标，
         //   已压平的平台 `h === aim` 原地不动（见下面的 `isLevel` 分支）。
         const from = isLevel ? h : base
-        // 下沉与整平同一个式子：`w = 1` 落到目标标高、`w = 0` 保持基准面。
-        // 下沉的坑底是**一个平面**：原地形本来就低于坑底的地方也一起压到坑底（填起来），
-        // 否则坑底会留下原地的洼坑，看着像「坑里凸起一块」。抬得太高的格子由下面的
-        // `padLimit` 拦掉，不会凭空长台子。收边宽度固定、不随深度变，所以平底半径恒定。
         const shaped = Number.isFinite(from) ? from + (aim - from) * w : aim
         // 别把「要抬多远」交给下面，先拦一道，理由见 `padLimit`：
         // 一圈里既有山顶又有谷底时，把谷底抬到标高上会凭空长出一块悬空台子。
@@ -1521,34 +1640,17 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
           // 弱笔画不许回推，反复落笔幂等，平台永远是同一个标高。
           if (Math.abs(shaped - aim) >= Math.abs(h - aim)) next = h
         } else {
-          // 关键的一钳：挖的地方只会更浅、填的地方只会更高，且都不越过 `shaped`。
+          // 抬升：填的地方只会更高，且不越过 `shaped`。
           //
-          // 少了这一钳，一笔 `h + (shaped - h) * strength` 会让「最后落的一笔」
-          // 说了算：拖过一段轨迹时，那些被前面的笔已经压到坑底的格子，会被后面
-          // 那一笔较小的 `w` 反推回 `shaped`（更浅），沟底就成了一道道横楞。
-          // 而若换回 `h + (target - h) * w`，不动点又变成 `target`，反复落笔会把
-          // 渐隐彻底吃掉，边缘塌成断崖（竖直幕布）。
-          //
-          // 这一钳同时满足两边：`shaped` 是每格的地板（挖）/ 天花板（填），
-          // 单调推进又保证重叠区域取「最深处」，沟底平、坑沿缓。
-          //
-          // 方向的参考系必须是**这一笔开始时的高度**，不能用原始地面 `grid.base`。
-          // `base` 是几十笔之前的地面，和当前高度 `h` 可以落在目标标高的同一侧：
-          // 下沉 24m 之后再抬升，目标（原始地面 -18m）依然低于 `base`，于是被当成
-          // 「继续挖」，`Math.min(h, …)` 把抬起来的量整个吃掉 —— 抬升完全没反应；
-          // 反过来先抬升再下沉，`Math.max(h, …)` 同样让下沉失效。
-          // 换成 `strokeBase`（`beginStroke` 时的高度快照）之后：
-          // - 这一笔把格子刷过目标了一点点，方向仍然是「这一笔开始时相对目标在哪边」，
-          //   所以同一笔里重叠的两遍不会互相回推，沟底不会长横楞；
-          // - 下一笔开始时参考系跟着地面更新，抬升 / 下沉随时可以换向。
-          // 没传 `strokeBase`（直接调 applyBrush 的单元测试、一次性调用）时退回归 `base`，
-          // 行为与之前一致：第一次落笔本来就有 `strokeBase === base`。
+          // 方向的参考系必须是**这一笔开始时的高度**，不能用原始地面 `grid.base`：
+          // `base` 是几十笔之前的地面，和当前高度 `h` 可以落在目标标高的同一侧。
+          // 换成 `strokeBase`（`beginStroke` 时的高度快照）之后，下一笔开始时参考系
+          // 跟着地面更新，抬升随时可以接着抬。
+          // 没传 `strokeBase`（直接调 applyBrush 的单元测试、一次性调用）时退回归 `base`。
           const ref = strokeBaseArr ? strokeBaseArr[index] : base
-          next = aim <= ref
-            ? Math.min(h, Math.max(next, shaped))
-            : Math.max(h, Math.min(next, shaped))
+          next = Math.max(h, Math.min(next, shaped))
         }
-        // 核心圈的高度差就是「这一级压平了没有」，调用方据此逐级下沉。
+        // 核心圈的高度差就是「这一级压平了没有」，调用方据此逐级施加。
         if (w >= 1) {
           const d = Math.abs(next - aim)
           if (d > gap) gap = d
@@ -1642,6 +1744,999 @@ export function applyBrush(grid: TerrainGrid, options: TerrainBrushOptions): Ter
     steps: isLower ? sinkSteps : 0
   }
 
+}
+
+/** 下沉拖拽笔段参数（沿起点 → 终点连续扫掠，目标面随路径高程线性变化） */
+export interface TerrainLowerStrokeOptions {
+  /** 笔段终点经度 */
+  lng: number
+  /** 笔段终点纬度 */
+  lat: number
+  /** 笔段起点经度 */
+  fromLng: number
+  /** 笔段起点纬度 */
+  fromLat: number
+  /** 笔刷半径（米） */
+  radius: number
+  /** 该笔累计下沉深度（米，通常等于台阶落差；按住累加时包含多级） */
+  depth: number
+  /** 向目标面推进比例 0~1，默认 1 */
+  strength?: number
+  /** 边缘是否跟随（false 时边界直接硬切） */
+  edgeFollow?: boolean
+  /** 显式目标标高（米）。给了则沿整段压到同一绝对标高；不给则按路径处原地面 - depth */
+  targetHeight?: number | null
+  /** 本笔开始时的格网高度快照 */
+  strokeBase?: Float32Array | null
+}
+
+/**
+ * 下沉拖拽：把「起点→终点」当作一条连续扫掠带（去掉前后圆帽的胶囊）一次算完，
+ * 而不是沿途每个采样点各盖一个圆章。
+ *
+ * 逐点盖圆章会产生两个问题（用户截图反馈的「半圆锯齿」和「深度与台阶落差无关」）：
+ * 1) 目标标高如果锁在落笔处，沿坡往上拖时每一段都朝同一个低平面削，越拖越深；
+ * 2) 每个圆章的圆形轮廓在路径侧边叠出半圆扇贝边。
+ *
+ * 这里对扫掠带内每个顶点，先投影到笔段上得到 t∈[0,1]，再在「本笔开始时的地面」
+ * 上取中心线上 C(t) 的双线性高程，目标面 = 该处地面 - depth：
+ * - 沿着路径任意两点之间都是连续线性变化（含中间采样点），不会突然跳深；
+ * - 侧向边界是两条平行直边 + 平滑路径拐角，不再有一串半圆锯齿；
+ * - 只削不填，低于目标面的下坡侧保持不动；depth 直接来自台阶落差 / 累计下沉量。
+ */
+export function applyLowerStrokeSegment(
+  grid: TerrainGrid,
+  options: TerrainLowerStrokeOptions
+): TerrainBrushImpact | null {
+  const radius = Math.max(0.5, options.radius)
+  const strength = clamp(options.strength ?? DEFAULT_BRUSH_RATE, 0.01, 1)
+  const depth = Math.max(0.01, options.depth)
+  const hardEdge = options.edgeFollow === false
+  const mLng = metersPerDegLng(options.lat)
+  const mLat = METERS_PER_DEG_LAT
+  const b = grid.bounds
+  const cellM = Math.max(grid.dLat * mLat, Math.abs(grid.dLng) * mLng) || 1
+  const cellSpan = Math.max(1, cellM * 1.2)
+  const skirt = hardEdge ? 0 : Math.max(cellSpan, Math.min(radius * 0.18, cellM * 1.4))
+  const coreR = hardEdge ? radius : Math.max(0, radius - skirt)
+  const baseArr = options.strokeBase || grid.base
+  const manualTarget =
+    options.targetHeight != null && Number.isFinite(Number(options.targetHeight))
+      ? Number(options.targetHeight)
+      : null
+
+  const ax = options.fromLng
+  const ay = options.fromLat
+  const bx = (options.lng - ax) * mLng
+  const by = (options.lat - ay) * mLat
+  const len2 = bx * bx + by * by
+
+  const minLng = Math.min(ax, options.lng) - radius / mLng
+  const maxLng = Math.max(ax, options.lng) + radius / mLng
+  const minLat = Math.min(ay, options.lat) - radius / mLat
+  const maxLat = Math.max(ay, options.lat) + radius / mLat
+  if (maxLng < b.minLng || minLng > b.maxLng || maxLat < b.minLat || minLat > b.maxLat) {
+    return null
+  }
+  const col0 = Math.max(0, Math.floor((minLng - b.minLng) / grid.dLng))
+  const col1 = Math.min(grid.stride - 1, Math.ceil((maxLng - b.minLng) / grid.dLng))
+  const row0 = Math.max(0, Math.floor((minLat - b.minLat) / grid.dLat))
+  const row1 = Math.min(grid.stride - 1, Math.ceil((maxLat - b.minLat) / grid.dLat))
+
+  let changed = 0
+  let gap = 0
+  let minRow = row1
+  let maxRow = row0
+  let minCol = col1
+  let maxCol = col0
+  const bandWidth = Math.max(1e-6, radius - coreR)
+
+  for (let row = row0; row <= row1; row++) {
+    const lat = b.minLat + row * grid.dLat
+    const vy = (lat - ay) * mLat
+    for (let col = col0; col <= col1; col++) {
+      const index = row * grid.stride + col
+      if (!grid.inside[index]) continue
+      const lng = b.minLng + col * grid.dLng
+      const vx = (lng - ax) * mLng
+      let t = 0
+      let dist = Math.hypot(vx, vy)
+      if (len2 > 1e-10) {
+        const rawT = (vx * bx + vy * by) / len2
+        // 端点处用垂直截面硬收口：不向前/向后多切一个圆帽，否则上坡拖拽时
+        // 前一个采样点会提前把前方地面切到较低标高，留下一串半圆凹坑。
+        // 允许极小容差，让相邻笔段在分界线上都能无缝衔接。
+        const tol = 1e-4
+        if (rawT < -tol || rawT > 1 + tol) continue
+        t = rawT < 0 ? 0 : rawT > 1 ? 1 : rawT
+        const px = vx - bx * t
+        const py = vy - by * t
+        dist = Math.hypot(px, py)
+      }
+      if (dist > radius) continue
+      const w = hardEdge ? 1 : clamp((radius - dist) / bandWidth, 0, 1)
+      if (w <= 0) continue
+
+      let target: number
+      if (manualTarget != null) {
+        target = manualTarget
+      } else {
+        const clng = ax + (options.lng - ax) * t
+        const clat = ay + (options.lat - ay) * t
+        const ground = sampleGridHeight(grid, clng, clat, { height: baseArr })
+        if (ground == null) continue
+        target = ground - depth
+      }
+      const ref = baseArr[index]
+      if (!Number.isFinite(ref) || ref <= target) continue
+      const h = grid.current[index]
+      const shaped = ref + (target - ref) * w
+      const next = Math.min(h, h + (shaped - h) * strength)
+      if (next === h) continue
+      grid.current[index] = next
+      changed++
+      if (row < minRow) minRow = row
+      if (row > maxRow) maxRow = row
+      if (col < minCol) minCol = col
+      if (col > maxCol) maxCol = col
+      if (w >= 1) {
+        const d = next > target ? next - target : 0
+        if (d > gap) gap = d
+      }
+    }
+  }
+
+  if (!changed) {
+    return {
+      minRow: row0,
+      maxRow: row0,
+      minCol: col0,
+      maxCol: col0,
+      changed: 0,
+      target: manualTarget ?? 0,
+      gap: 0,
+      floor: manualTarget ?? 0,
+      steps: 1
+    }
+  }
+  let endTarget: number
+  if (manualTarget != null) {
+    endTarget = manualTarget
+  } else {
+    const ground = sampleGridHeight(grid, options.lng, options.lat, { height: baseArr })
+    endTarget = (ground ?? 0) - depth
+  }
+  return {
+    minRow,
+    maxRow,
+    minCol,
+    maxCol,
+    changed,
+    target: endTarget,
+    gap,
+    floor: endTarget,
+    steps: 1
+  }
+}
+
+/** 整平拖拽参数（整条路径扫掠范围内统一压到一个平面） */
+export interface TerrainLevelStrokeOptions {
+  /** 本笔经过的路径点（起点 -> 中间点 -> 当前终点） */
+  points: Array<{ lng: number; lat: number }>
+  /** 笔刷半径（米） */
+  radius: number
+  /** 推进比例 0~1，默认 1 */
+  strength?: number
+  /**
+   * 显式目标标高（米）。给了就压到该绝对标高（可上可下）；
+   * 不给则自动取笔刷中心沿路径各点的原地面高度（线性插值）作为局部目标面，只下压不抬升。
+   */
+  targetHeight?: number | null
+  /**
+   * 是否削切竖立面（陡壁），默认 `true`。
+   * 设为 `false` 时保留原地面上的近垂直陡壁：落在陡壁上的格子跳过整平，
+   * 且整平只作用于落笔点所在、未被立面隔断的连通区，不会越过立面刷到背后。
+   */
+  cutVerticalFaces?: boolean
+  /** 本笔开始时的格网高度快照 */
+  strokeBase?: Float32Array | null
+}
+
+/**
+ * 整平拖拽：把「起点 → 中间点 → 终点」整条路径覆盖到的笔刷范围（胶囊/圆盘）
+ * 一次性压到同一个水平面，不再受台阶落差逐级限深、也不再逐点叠圆章。
+ *
+ * - 自动目标：取笔刷中心沿路径各点的原地面高度，并在路径段内线性插值；
+ *   笔刷范围里高于该局部平面的地形压下去，低于平面的保持原样（只削不填）；
+ * - 手动目标：整片压到指定目标标高；
+ * - 每次鼠标移动都基于本笔开始时的 `strokeBase` 从原地面重算，路径某处经过更低地形
+ *   只影响该处附近的局部平面，不会把前面已经刷过的区域一起重新压到新的低点；
+ *   同一位置反复整平目标不变，不会越刷越深。
+ */
+export function applyLevelStrokePath(
+  grid: TerrainGrid,
+  options: TerrainLevelStrokeOptions
+): TerrainBrushImpact | null {
+  const pts = options.points
+  if (!pts || !pts.length) return null
+  const radius = Math.max(0.5, options.radius)
+  const strength = clamp(options.strength ?? DEFAULT_BRUSH_RATE, 0.01, 1)
+  const mLng = metersPerDegLng(options.points[0].lat)
+  const mLat = METERS_PER_DEG_LAT
+  const b = grid.bounds
+  const baseArr = options.strokeBase || grid.base
+  const manual =
+    options.targetHeight != null && Number.isFinite(Number(options.targetHeight))
+      ? Number(options.targetHeight)
+      : null
+
+  const originLng = pts[0].lng
+  const originLat = pts[0].lat
+  const px: number[] = new Array(pts.length)
+  const py: number[] = new Array(pts.length)
+  let minLng = Infinity
+  let maxLng = -Infinity
+  let minLat = Infinity
+  let maxLat = -Infinity
+  for (let i = 0; i < pts.length; i++) {
+    const x = (pts[i].lng - originLng) * mLng
+    const y = (pts[i].lat - originLat) * mLat
+    px[i] = x
+    py[i] = y
+    if (pts[i].lng < minLng) minLng = pts[i].lng
+    if (pts[i].lng > maxLng) maxLng = pts[i].lng
+    if (pts[i].lat < minLat) minLat = pts[i].lat
+    if (pts[i].lat > maxLat) maxLat = pts[i].lat
+  }
+  minLng -= radius / mLng
+  maxLng += radius / mLng
+  minLat -= radius / mLat
+  maxLat += radius / mLat
+  if (maxLng < b.minLng || minLng > b.maxLng || maxLat < b.minLat || minLat > b.maxLat) {
+    return null
+  }
+  const col0 = Math.max(0, Math.floor((minLng - b.minLng) / grid.dLng))
+  const col1 = Math.min(grid.stride - 1, Math.ceil((maxLng - b.minLng) / grid.dLng))
+  const row0 = Math.max(0, Math.floor((minLat - b.minLat) / grid.dLat))
+  const row1 = Math.min(grid.stride - 1, Math.ceil((maxLat - b.minLat) / grid.dLat))
+  const radiusSq = radius * radius
+  const insideIdx: number[] = []
+  let minRow = row1
+  let maxRow = row0
+  let minCol = col1
+  let maxCol = col0
+
+  const distSqToPath = (vx: number, vy: number): number => {
+    let best = radiusSq + 1
+    if (px.length === 1) {
+      const dx = vx - px[0]
+      const dy = vy - py[0]
+      return dx * dx + dy * dy
+    }
+    for (let i = 0; i < px.length - 1; i++) {
+      const ax = px[i]
+      const ay = py[i]
+      const bx = px[i + 1]
+      const by = py[i + 1]
+      const dx = bx - ax
+      const dy = by - ay
+      const len2 = dx * dx + dy * dy
+      let t = len2 > 1e-10 ? ((vx - ax) * dx + (vy - ay) * dy) / len2 : 0
+      if (t < 0) t = 0
+      else if (t > 1) t = 1
+      const qx = ax + dx * t - vx
+      const qy = ay + dy * t - vy
+      const dsq = qx * qx + qy * qy
+      if (dsq < best) {
+        best = dsq
+        if (best <= 1e-12) break
+      }
+    }
+    return best
+  }
+
+  // 路径累计里程：目标面沿路径拟合 / 插值用
+  const pathDist: number[] = new Array(px.length)
+  pathDist[0] = 0
+  for (let i = 1; i < px.length; i++) {
+    pathDist[i] = pathDist[i - 1] + Math.hypot(px[i] - px[i - 1], py[i] - py[i - 1])
+  }
+
+  // 自动目标面：沿整条路径对本笔起始地面高度做最小二乘线性拟合（里程 → 高度），
+  // 只保留整体走势（坡地顺坡、平地带水平），抹掉路径经过的坑洼 / 残脊等局部起伏。
+  // 旧实现逐点采当前地面高度再分段插值：路径每经过一处低洼，目标面就被拉低一截，
+  // 笔刷范围被削出一道顺轨迹的沟，反复拖动叠加就「越压越不平、越压越低」。
+  // 手动目标高程直接用常量面。
+  let fitA = 0
+  let fitB = 0
+  let fitValid = manual != null
+  const pointTargets: number[] = new Array(px.length)
+  if (manual != null) {
+    fitA = manual
+    for (let i = 0; i < px.length; i++) pointTargets[i] = manual
+  } else {
+    const heights: number[] = new Array(px.length)
+    let count = 0
+    for (let i = 0; i < px.length; i++) {
+      const h = sampleGridHeight(grid, pts[i].lng, pts[i].lat, { height: baseArr })
+      const hv = h == null ? NaN : h
+      heights[i] = hv
+      if (Number.isFinite(hv)) count++
+    }
+    if (count > 0) {
+      // 拟合趋势线后迭代剔除路径上的局部低洼 / 凸起（残差异常点），再重新拟合：
+      // 路径穿过一个坑时，不会因为采样点掉进坑里就把整条目标面压低、把两边平台削成沟；
+      // 坡地各点本来就贴着同一条直线，残差≈0，不会被剔除。
+      const active: number[] = []
+      for (let i = 0; i < px.length; i++) if (Number.isFinite(heights[i])) active.push(i)
+      const fitLine = (indices: number[]) => {
+        let st = 0
+        let sh = 0
+        for (const i of indices) {
+          st += pathDist[i]
+          sh += heights[i]
+        }
+        const mt = st / indices.length
+        const mh = sh / indices.length
+        let num = 0
+        let den = 0
+        for (const i of indices) {
+          const dt = pathDist[i] - mt
+          num += dt * (heights[i] - mh)
+          den += dt * dt
+        }
+        const b = den > 1e-9 ? num / den : 0
+        return { a: mh - b * mt, b }
+      }
+      let fit = fitLine(active)
+      if (active.length >= 3) {
+        let hMin = Infinity
+        let hMax = -Infinity
+        for (const i of active) {
+          if (heights[i] < hMin) hMin = heights[i]
+          if (heights[i] > hMax) hMax = heights[i]
+        }
+        // 阈值逐轮减半：先剔掉深坑 / 高包，再收紧把残余的小洼地也剥掉，拟合线收敛到
+        // 路径上的「主地面」；坡地各点都贴着直线，残差为 0，不会触发剔除。
+        let thr = Math.max(1, (hMax - hMin) * 0.1)
+        for (let round = 0; round < 10 && thr >= 0.05; round++) {
+          const kept = active.filter(
+            (i) => Math.abs(heights[i] - (fit.a + fit.b * pathDist[i])) <= thr
+          )
+          if (kept.length === active.length || kept.length < 2) break
+          active.length = 0
+          for (const i of kept) active.push(i)
+          fit = fitLine(active)
+          thr *= 0.5
+        }
+      }
+      fitA = fit.a
+      fitB = fit.b
+      fitValid = true
+      for (let i = 0; i < px.length; i++) pointTargets[i] = fitA + fitB * pathDist[i]
+    } else {
+      for (let i = 0; i < px.length; i++) pointTargets[i] = NaN
+    }
+  }
+
+// 第一遍：找出整个扫掠范围内的顶点
+for (let row = row0; row <= row1; row++) {
+  const lat = b.minLat + row * grid.dLat
+  const vy = (lat - originLat) * mLat
+  for (let col = col0; col <= col1; col++) {
+    const index = row * grid.stride + col
+    if (!grid.inside[index]) continue
+    const lng = b.minLng + col * grid.dLng
+    const vx = (lng - originLng) * mLng
+    if (distSqToPath(vx, vy) > radiusSq) continue
+    insideIdx.push(index)
+  }
+}
+if (!insideIdx.length) return null
+
+// 第二遍：范围内每个顶点按到路径的最近投影里程取拟合目标面高度。
+// 目标面沿整条路径是平滑直线（或常量），不随路径附近的坑洼起伏；
+// 低洼处只削不填的规则保持不变，坑本身保留，但不会再把周围平台削出沟。
+const nearestPathT = (vx: number, vy: number): number => {
+  if (px.length === 1) return 0
+  let best = Infinity
+  let bestT = 0
+  for (let i = 0; i < px.length - 1; i++) {
+    const ax = px[i]
+    const ay = py[i]
+    const bx = px[i + 1]
+    const by = py[i + 1]
+    const dx = bx - ax
+    const dy = by - ay
+    const len2 = dx * dx + dy * dy
+    let t = len2 > 1e-10 ? ((vx - ax) * dx + (vy - ay) * dy) / len2 : 0
+    if (t < 0) t = 0
+    else if (t > 1) t = 1
+    const qx = ax + dx * t - vx
+    const qy = ay + dy * t - vy
+    const dsq = qx * qx + qy * qy
+    if (dsq < best) {
+      best = dsq
+      bestT = pathDist[i] + t * (pathDist[i + 1] - pathDist[i])
+      if (best <= 1e-12) break
+    }
+  }
+  return bestT
+}
+
+  // 默认削切竖立面；关闭时保住原地面上的整面陡壁 / 梯田坎 / 坑壁，
+  // 且整平不许越过立面去刷「立面背后」的地形。
+  // 「原地形」取 grid.base：整平 / 下沉自己刷出来的残壁、半圆收边不算原地形立面，
+  // 否则前一笔的笔迹边缘会被下一笔当成屏障把平台切成碎块（越压越不平、刷不动）。
+  const protectVertical = options.cutVerticalFaces === false
+  let verticalMask: Uint8Array | null = null
+  let barrierMask: Uint8Array | null = null
+  let reachableMask: Uint8Array | null = null
+  let crossesBarrier: ((r0: number, c0: number, r1: number, c1: number) => boolean) | null = null
+  let anchorRow = 0
+  let anchorCol = 0
+  let vRow0 = 0
+  let vCol0 = 0
+  let vRows = 0
+  let vCols = 0
+  if (protectVertical) {
+    const wallArr = grid.base
+    const cellX = Math.max(1e-6, Math.abs(grid.dLng) * mLng)
+    const cellY = Math.max(1e-6, grid.dLat * mLat)
+    const cellSize = (cellX + cellY) * 0.5
+    // 世界地形瓦片会把陡壁 / 梯田坎插值摊到若干格子上，单格 75° 判据会整片漏检；
+    // 但若直接用「绝对坡度 ≥ 45°」当判据，整片陡坡山体都会被当成竖立面，
+    // 平地刷不动、只在少数漏网格子上切出零散窄条。竖立面的本质是**坡折**：
+    // 壁顶 / 壁脚一侧陡、一侧缓，局部坡度突变；用二阶差分抓坡折核心，
+    // 沿陡坡把壁顶壁脚连成不透水的屏障，再向外扩约 5m 覆盖整条壁面与肩部。
+    // 均匀陡坡没有坡折，不会生成核心，照常整片整平。
+    const verticalSlope = Math.tan((45 * Math.PI) / 180)
+    const minCurvature = 0.7
+    const minDrop = 2
+    const reach = Math.max(1, Math.min(6, Math.round(4 / cellSize)))
+    const dilate = Math.max(1, Math.min(8, Math.ceil(5 / cellSize)))
+    const pad = reach + dilate + Math.ceil(6 / cellSize) + Math.ceil(40 / cellSize)
+    vRow0 = Math.max(0, row0 - pad)
+    const vRow1 = Math.min(grid.segments, row1 + pad)
+    vCol0 = Math.max(0, col0 - pad)
+    const vCol1 = Math.min(grid.segments, col1 + pad)
+    vRows = vRow1 - vRow0 + 1
+    vCols = vCol1 - vCol0 + 1
+    const inV = (row: number, col: number) =>
+      row >= vRow0 && row <= vRow1 && col >= vCol0 && col <= vCol1
+    const vIndex = (row: number, col: number) => (row - vRow0) * vCols + (col - vCol0)
+    const core = new Uint8Array(vRows * vCols)
+    const axes: Array<[number, number]> = [[1, 0], [0, 1], [1, 1], [1, -1]]
+    const isWallBreak = (row: number, col: number): boolean => {
+      const h0 = wallArr[row * grid.stride + col]
+      if (!Number.isFinite(h0)) return false
+      for (const [dr, dc] of axes) {
+        const rA = row - dr * reach
+        const cA = col - dc * reach
+        const rB = row + dr * reach
+        const cB = col + dc * reach
+        if (rA < 0 || rA > grid.segments || cA < 0 || cA > grid.segments) continue
+        if (rB < 0 || rB > grid.segments || cB < 0 || cB > grid.segments) continue
+        const hA = wallArr[rA * grid.stride + cA]
+        const hB = wallArr[rB * grid.stride + cB]
+        if (!Number.isFinite(hA) || !Number.isFinite(hB)) continue
+        const dist = Math.hypot(dc * reach * cellX, dr * reach * cellY)
+        const dropA = Math.abs(h0 - hA)
+        const dropB = Math.abs(hB - h0)
+        const localSlope = Math.max(dropA, dropB) / dist
+        const curvature = Math.abs(hA - 2 * h0 + hB) / dist
+        if (
+          Math.max(dropA, dropB) >= minDrop &&
+          localSlope >= verticalSlope &&
+          curvature >= minCurvature
+        ) {
+          return true
+        }
+      }
+      return false
+    }
+    for (let row = vRow0; row <= vRow1; row++) {
+      for (let col = vCol0; col <= vCol1; col++) {
+        if (isWallBreak(row, col)) core[vIndex(row, col)] = 1
+      }
+    }
+
+    // 坡折判据只落在壁顶 / 壁脚，壁面被 DEM 插值摊宽后中间可能漏检，给整平留下
+    // 一条穿过立面刷到背后的缝隙。从核心沿陡坡做四邻域生长，把整条壁面补齐；
+    // 单格最多长 maxGrow 步，避免顺着天然长陡坡一路蔓延把整座山都保护掉。
+    const wallSlope = verticalSlope * 0.6
+    const maxGrow = Math.max(6, Math.ceil(40 / cellSize))
+    const growDepth = new Int16Array(core.length)
+    const growQueue = new Int32Array(core.length)
+    let gHead = 0
+    let gTail = 0
+    for (let i = 0; i < core.length; i++) {
+      if (core[i]) {
+        growQueue[gTail++] = i
+        growDepth[i] = 0
+      }
+    }
+    const neighbors: Array<[number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+    while (gHead < gTail) {
+      const ci = growQueue[gHead++]
+      const depth = growDepth[ci]
+      if (depth >= maxGrow) continue
+      const cr = (ci / vCols) | 0
+      const cc = ci - cr * vCols
+      const row = vRow0 + cr
+      const col = vCol0 + cc
+      const h0 = wallArr[row * grid.stride + col]
+      if (!Number.isFinite(h0)) continue
+      for (const [dr, dc] of neighbors) {
+        const nr = row + dr
+        const nc = col + dc
+        if (!inV(nr, nc)) continue
+        const ni = vIndex(nr, nc)
+        if (core[ni]) continue
+        const h1 = wallArr[nr * grid.stride + nc]
+        if (!Number.isFinite(h1)) continue
+        const dist = Math.hypot(dc * cellX, dr * cellY)
+        if (Math.abs(h1 - h0) >= 0.5 && Math.abs(h1 - h0) / dist >= wallSlope) {
+          core[ni] = 1
+          growDepth[ni] = depth + 1
+          growQueue[gTail++] = ni
+        }
+      }
+    }
+
+    // 屏障只取壁面核心外扩 1 格：足以封住四邻域连通路径，又不会把壁顶 / 壁脚
+    // 旁边本该整平的平地一并划到「立面背后」。
+    const barrier = new Uint8Array(core.length)
+    const barrierPad = 1
+    for (let row = vRow0; row <= vRow1; row++) {
+      for (let col = vCol0; col <= vCol1; col++) {
+        if (!core[vIndex(row, col)]) continue
+        for (let dr = -barrierPad; dr <= barrierPad; dr++) {
+          const rr = row + dr
+          if (rr < vRow0 || rr > vRow1) continue
+          for (let dc = -barrierPad; dc <= barrierPad; dc++) {
+            const cc = col + dc
+            if (cc < vCol0 || cc > vCol1) continue
+            barrier[vIndex(rr, cc)] = 1
+          }
+        }
+      }
+    }
+    barrierMask = barrier
+    verticalMask = new Uint8Array(core.length)
+    for (let row = vRow0; row <= vRow1; row++) {
+      for (let col = vCol0; col <= vCol1; col++) {
+        if (!core[vIndex(row, col)]) continue
+        for (let dr = -dilate; dr <= dilate; dr++) {
+          const rr = row + dr
+          if (rr < vRow0 || rr > vRow1) continue
+          for (let dc = -dilate; dc <= dilate; dc++) {
+            const cc = col + dc
+            if (cc < vCol0 || cc > vCol1) continue
+            verticalMask[vIndex(rr, cc)] = 1
+          }
+        }
+      }
+    }
+
+    // 连通域约束：整平只能改「落笔点所在、未被立面隔断」的那一侧。
+    // 四邻域洪水填充遇到 barrier（立面壁面）即止，立面背后整片保持原地形。
+    reachableMask = new Uint8Array(verticalMask.length)
+    const sCol = Math.round((pts[0].lng - b.minLng) / grid.dLng)
+    const sRow = Math.round((pts[0].lat - b.minLat) / grid.dLat)
+    let seed = -1
+    anchorRow = sRow
+    anchorCol = sCol
+    const startIdx =
+      sRow >= 0 && sRow <= grid.segments && sCol >= 0 && sCol <= grid.segments
+        ? sRow * grid.stride + sCol
+        : -1
+    if (
+      startIdx >= 0 &&
+      grid.inside[startIdx] &&
+      inV(sRow, sCol) &&
+      !barrier[vIndex(sRow, sCol)]
+    ) {
+      // 落笔点本身可用就直接当种子，避免壁顶附近按「最近格」挑到另一侧
+      seed = vIndex(sRow, sCol)
+    } else {
+      let seedDist = Infinity
+      for (let k = 0; k < insideIdx.length; k++) {
+        const index = insideIdx[k]
+        const row = (index / grid.stride) | 0
+        const col = index - row * grid.stride
+        if (!inV(row, col) || barrier[vIndex(row, col)]) continue
+        const d2 = (row - sRow) * (row - sRow) + (col - sCol) * (col - sCol)
+        if (d2 < seedDist) {
+          seedDist = d2
+          seed = vIndex(row, col)
+        }
+      }
+    }
+    if (seed >= 0) {
+      const sr = vRow0 + ((seed / vCols) | 0)
+      const sc = vCol0 + (seed - ((seed / vCols) | 0) * vCols)
+      anchorRow = sr
+      anchorCol = sc
+      const bfsQueue = new Int32Array(reachableMask.length)
+      let bHead = 0
+      let bTail = 0
+      reachableMask[seed] = 1
+      bfsQueue[bTail++] = seed
+      while (bHead < bTail) {
+        const ci = bfsQueue[bHead++]
+        const cr = (ci / vCols) | 0
+        const cc = ci - cr * vCols
+        const row = vRow0 + cr
+        const col = vCol0 + cc
+        for (const [dr, dc] of neighbors) {
+          const nr = row + dr
+          const nc = col + dc
+          if (!inV(nr, nc)) continue
+          const ni = vIndex(nr, nc)
+          if (reachableMask[ni] || barrier[ni]) continue
+          const index = nr * grid.stride + nc
+          if (!grid.inside[index]) continue
+          reachableMask[ni] = 1
+          bfsQueue[bTail++] = ni
+        }
+      }
+    }
+
+    // 「立面背后」兜底：即使连通域因壁端 / 矩形边界能绕过去，只要落笔点到该格的
+    // 直线段穿过壁面屏障，就一律不刷 —— 不依赖屏障必须封闭成环。
+    crossesBarrier = (r0: number, c0: number, r1: number, c1: number): boolean => {
+      const dr = r1 - r0
+      const dc = c1 - c0
+      const span = Math.hypot(dr, dc)
+      if (span < 0.5) return false
+      const steps = Math.max(2, Math.ceil(span * 2))
+      for (let s = 1; s < steps; s++) {
+        const t = s / steps
+        const rr = Math.round(r0 + dr * t)
+        const cc = Math.round(c0 + dc * t)
+        if (rr < vRow0 || rr > vRow1 || cc < vCol0 || cc > vCol1) continue
+        if (barrierMask![vIndex(rr, cc)]) return true
+      }
+      return false
+    }
+  }
+
+  let changed = 0
+for (let k = 0; k < insideIdx.length; k++) {
+  const index = insideIdx[k]
+  const base = baseArr[index]
+  if (!Number.isFinite(base)) continue
+  const row = (index / grid.stride) | 0
+  const col = index - row * grid.stride
+  if (verticalMask) {
+    const vr = row - vRow0
+    const vc = col - vCol0
+    if (
+      vr >= 0 &&
+      vr < vRows &&
+      vc >= 0 &&
+      vc < vCols &&
+      (verticalMask[vr * vCols + vc] ||
+        !reachableMask ||
+        !reachableMask[vr * vCols + vc] ||
+        (crossesBarrier && crossesBarrier(anchorRow, anchorCol, row, col)))
+    ) {
+      continue
+    }
+  }
+  const lng = b.minLng + col * grid.dLng
+  const lat = b.minLat + row * grid.dLat
+  const vx = (lng - originLng) * mLng
+  const vy = (lat - originLat) * mLat
+  const targetHere = fitValid ? fitA + fitB * nearestPathT(vx, vy) : NaN
+  if (!Number.isFinite(targetHere)) continue
+  let shaped: number
+  if (manual == null) {
+    // 自动整平只削不填：高于该处局部中心平面的地形压下去，低于平面的保持原样，
+    // 不会把低台阶拉起来，也不会把其他区域拖到更低。
+    shaped = base + (Math.min(targetHere, base) - base) * strength
+  } else {
+    shaped = base + (targetHere - base) * strength
+  }
+  const h = grid.current[index]
+  if (Math.abs(shaped - h) > 1e-7) {
+    grid.current[index] = shaped
+    changed++
+    if (row < minRow) minRow = row
+    if (row > maxRow) maxRow = row
+    if (col < minCol) minCol = col
+    if (col > maxCol) maxCol = col
+  }
+}
+
+const lastTarget = pointTargets[pointTargets.length - 1]
+// 目标面用于 UI / 日志展示：取当前终点对应的局部平面
+const displayTarget = Number.isFinite(lastTarget)
+  ? lastTarget
+  : (pointTargets.find((v) => Number.isFinite(v)) ?? 0)
+
+  if (!changed) {
+    // 目标没变时也返回范围，但 changed=0 不会触发脏刷新
+    for (let k = 0; k < insideIdx.length; k++) {
+      const index = insideIdx[k]
+      const row = (index / grid.stride) | 0
+      const col = index - row * grid.stride
+      if (row < minRow) minRow = row
+      if (row > maxRow) maxRow = row
+      if (col < minCol) minCol = col
+      if (col > maxCol) maxCol = col
+    }
+  }
+  return {
+    minRow,
+    maxRow,
+    minCol,
+    maxCol,
+    changed,
+    target: displayTarget,
+    gap: 0,
+    floor: displayTarget,
+    steps: 0
+  }
+}
+
+/** 下沉拖拽路径参数（圆盘沿路径连续扫掠 = 平滑胶囊，允许拖动中累计按下加深） */
+export interface TerrainLowerStrokePathOptions {
+  /** 本笔路径点（起点 -> 中间点 -> 当前终点） */
+  points: Array<{ lng: number; lat: number }>
+  /** 笔刷半径（米） */
+  radius: number
+  /** 该笔累计下沉深度（米，自动模式 = 路径中心原地面 - depth） */
+  depth: number
+  /** 推进比例 0~1，默认 1 */
+  strength?: number
+  /** 边缘是否跟随 */
+  edgeFollow?: boolean
+  /** 显式目标标高（米），不给则按路径处原地面 - depth */
+  targetHeight?: number | null
+  /** 本笔开始时的格网高度快照 */
+  strokeBase?: Float32Array | null
+}
+
+/**
+ * 下沉整笔路径重算：把笔刷圆沿「起点 -> 中间点 -> 终点」连续扫过的区域
+ * （真正的圆角胶囊 / 圆盘，而不是一节节矩形条）统一算一遍。
+ *
+ * - 每个顶点取到整条路径的最近投影点判断在不在扫掠范围内；
+ * - 整笔（从落笔到抬笔）锁定同一个目标水平面：自动 = 落笔处原地面 - 累计深度，手动 = 指定目标高程；
+ *   范围内所有高于该平面的地形统一削到该平面，低于平面的保持不动，坑底不会随原地面起伏；
+ * - 侧向按到路径的距离做圆边收口：边缘跟随时外圈线性收成窄坡，关闭时直接硬切；
+ * - 每次鼠标移动都基于本笔起始快照重算，前面走过的圆不会残留矩形缺口 / 半圆锯齿，
+ *   也不会因为路径前进被重复多挖。
+ */
+export function applyLowerStrokePath(
+  grid: TerrainGrid,
+  options: TerrainLowerStrokePathOptions
+): TerrainBrushImpact | null {
+  const pts = options.points
+  if (!pts || !pts.length) return null
+  const radius = Math.max(0.5, options.radius)
+  const strength = clamp(options.strength ?? DEFAULT_BRUSH_RATE, 0.01, 1)
+  const depth = Math.max(0.01, options.depth)
+  const hardEdge = options.edgeFollow === false
+  const mLng = metersPerDegLng(pts[0].lat)
+  const mLat = METERS_PER_DEG_LAT
+  const b = grid.bounds
+  const baseArr = options.strokeBase || grid.base
+  const manual =
+    options.targetHeight != null && Number.isFinite(Number(options.targetHeight))
+      ? Number(options.targetHeight)
+      : null
+  const cellM = Math.max(grid.dLat * mLat, Math.abs(grid.dLng) * mLng) || 1
+  const cellSpan = Math.max(1, cellM * 1.2)
+  const skirt = hardEdge ? 0 : Math.max(cellSpan, Math.min(radius * 0.18, cellM * 1.4))
+  const coreR = hardEdge ? radius : Math.max(0, radius - skirt)
+  const bandWidth = Math.max(1e-6, radius - coreR)
+  const radiusSq = radius * radius
+
+  const originLng = pts[0].lng
+  const originLat = pts[0].lat
+  const px: number[] = new Array(pts.length)
+  const py: number[] = new Array(pts.length)
+  let minLng = Infinity
+  let maxLng = -Infinity
+  let minLat = Infinity
+  let maxLat = -Infinity
+  for (let i = 0; i < pts.length; i++) {
+    px[i] = (pts[i].lng - originLng) * mLng
+    py[i] = (pts[i].lat - originLat) * mLat
+    if (pts[i].lng < minLng) minLng = pts[i].lng
+    if (pts[i].lng > maxLng) maxLng = pts[i].lng
+    if (pts[i].lat < minLat) minLat = pts[i].lat
+    if (pts[i].lat > maxLat) maxLat = pts[i].lat
+  }
+  // 路径累计弧长与每一段的长度，用来把「起点 - 中点 - 终点」的线性目标面映射到路径上
+  const cum: number[] = new Array(pts.length)
+  const segLen: number[] = new Array(Math.max(0, pts.length - 1))
+  cum[0] = 0
+  for (let i = 0; i < pts.length - 1; i++) {
+    const len = Math.hypot(px[i + 1] - px[i], py[i + 1] - py[i])
+    segLen[i] = len
+    cum[i + 1] = cum[i] + len
+  }
+  const totalLen = cum[cum.length - 1]
+  const pointAtArc = (s: number): { lng: number; lat: number } => {
+    if (pts.length === 1 || totalLen <= 1e-6) return pts[0]
+    const target = clamp(s, 0, totalLen)
+    let i = 0
+    while (i < segLen.length - 1 && cum[i + 1] < target) i++
+    const len = segLen[i] || 0
+    const t = len > 1e-6 ? clamp((target - cum[i]) / len, 0, 1) : 0
+    return {
+      lng: pts[i].lng + (pts[i + 1].lng - pts[i].lng) * t,
+      lat: pts[i].lat + (pts[i + 1].lat - pts[i].lat) * t
+    }
+  }
+  // 自动目标：取路径「起点 / 中点 / 终点」三处原地面高度，沿路径弧长做分段线性插值，
+  // 整条轨迹形成一面平滑的倾斜平面，再减去累计深度。
+  // 不取每个投影点的局部原地面（原地面一有台阶/坑洼，坑底会原样复印出凹凸），
+  // 也不锁死起点一个绝对平面（长斜坡拖动会越拖越深挖成深墙）。
+  // 整笔锁定同一个水平目标面：自动模式取「落笔处原地面高度 - 累计深度」。
+  // 不能按路径上每个投影点的原地面分别减深度——原地面一路有起伏时，坑底会跟着
+  // 原地面一起起伏，刷出来坑底凹凸不平；路径绕回 / 重叠时还会高低错位。
+  let planeTarget: number | null = manual
+  let anchorStart = 0
+  let anchorMid = 0
+  let anchorEnd = 0
+  let hasAnchors = false
+  if (planeTarget == null) {
+    const midPt = pointAtArc(totalLen * 0.5)
+    const h0 = sampleGridHeight(grid, pts[0].lng, pts[0].lat, { height: baseArr })
+    const hm = sampleGridHeight(grid, midPt.lng, midPt.lat, { height: baseArr })
+    const h1 = sampleGridHeight(
+      grid,
+      pts[pts.length - 1].lng,
+      pts[pts.length - 1].lat,
+      { height: baseArr }
+    )
+    if (h0 != null && hm != null && h1 != null) {
+      anchorStart = h0
+      anchorMid = hm
+      anchorEnd = h1
+      hasAnchors = true
+    } else if (h0 != null) {
+      anchorStart = anchorMid = anchorEnd = h0
+      hasAnchors = true
+    }
+  }
+  const autoTargetAtArc = (s: number): number => {
+    if (totalLen <= 1e-6) return anchorStart - depth
+    const u = clamp(s / totalLen, 0, 1)
+    const h =
+      u <= 0.5
+        ? anchorStart + (anchorMid - anchorStart) * (u * 2)
+        : anchorMid + (anchorEnd - anchorMid) * ((u - 0.5) * 2)
+    return h - depth
+  }
+  minLng -= radius / mLng
+  maxLng += radius / mLng
+  minLat -= radius / mLat
+  maxLat += radius / mLat
+  if (maxLng < b.minLng || minLng > b.maxLng || maxLat < b.minLat || minLat > b.maxLat) {
+    return null
+  }
+  const col0 = Math.max(0, Math.floor((minLng - b.minLng) / grid.dLng))
+  const col1 = Math.min(grid.stride - 1, Math.ceil((maxLng - b.minLng) / grid.dLng))
+  const row0 = Math.max(0, Math.floor((minLat - b.minLat) / grid.dLat))
+  const row1 = Math.min(grid.stride - 1, Math.ceil((maxLat - b.minLat) / grid.dLat))
+
+  let changed = 0
+  let gap = 0
+  let rimDepth = 0
+  let minRow = row1
+  let maxRow = row0
+  let minCol = col1
+  let maxCol = col0
+  let endTarget = manual ?? 0
+
+  for (let row = row0; row <= row1; row++) {
+    const lat = b.minLat + row * grid.dLat
+    const vy = (lat - originLat) * mLat
+    for (let col = col0; col <= col1; col++) {
+      const index = row * grid.stride + col
+      if (!grid.inside[index]) continue
+      const lng = b.minLng + col * grid.dLng
+      const vx = (lng - originLng) * mLng
+
+      let best = radiusSq + 1
+      let bestI = 0
+      let bestT = 0
+      if (px.length === 1) {
+        const dx = vx - px[0]
+        const dy = vy - py[0]
+        best = dx * dx + dy * dy
+      } else {
+        for (let i = 0; i < px.length - 1; i++) {
+          const ax = px[i]
+          const ay = py[i]
+          const bx = px[i + 1]
+          const by = py[i + 1]
+          const dx = bx - ax
+          const dy = by - ay
+          const len2 = dx * dx + dy * dy
+          let t = len2 > 1e-10 ? ((vx - ax) * dx + (vy - ay) * dy) / len2 : 0
+          if (t < 0) t = 0
+          else if (t > 1) t = 1
+          const qx = ax + dx * t
+          const qy = ay + dy * t
+          const ex = qx - vx
+          const ey = qy - vy
+          const dsq = ex * ex + ey * ey
+          if (dsq < best) {
+            best = dsq
+            bestI = i
+            bestT = t
+            if (best <= 1e-12) break
+          }
+        }
+      }
+      if (best > radiusSq) continue
+      const dist = Math.sqrt(best)
+      const w = hardEdge ? 1 : clamp((radius - dist) / bandWidth, 0, 1)
+      if (w <= 0) continue
+
+      let target: number
+      if (planeTarget != null) {
+        target = planeTarget
+      } else if (hasAnchors) {
+        const arc = px.length === 1 ? 0 : cum[bestI] + bestT * (segLen[bestI] || 0)
+        target = autoTargetAtArc(arc)
+      } else {
+        continue
+      }
+      const ref = baseArr[index]
+      if (!Number.isFinite(ref)) continue
+      const h = grid.current[index]
+      let next: number
+      if (ref > target) {
+        const shaped = ref + (target - ref) * w
+        // 重算整条路径：直接落回当前路径对应的形状，不保留上一帧误切出来的多余凹坑
+        next = shaped
+        if (w >= 1) {
+          const d = next > target ? next - target : 0
+          if (d > gap) gap = d
+        }
+      } else {
+        // 该点当前路径目标已高于原地面：恢复原地面（只削不填）
+        next = ref
+      }
+      if (Math.abs(next - h) > 1e-7) {
+        grid.current[index] = next
+        changed++
+        if (row < minRow) minRow = row
+        if (row > maxRow) maxRow = row
+        if (col < minCol) minCol = col
+        if (col > maxCol) maxCol = col
+        const sinceBase = Math.abs(next - grid.base[index])
+        if (Number.isFinite(sinceBase) && sinceBase > rimDepth) rimDepth = sinceBase
+      }
+    }
+  }
+
+  endTarget = planeTarget ?? autoTargetAtArc(totalLen)
+  return {
+    minRow: changed ? minRow : row0,
+    maxRow: changed ? maxRow : row0,
+    minCol: changed ? minCol : col0,
+    maxCol: changed ? maxCol : col0,
+    changed,
+    target: endTarget,
+    gap,
+    floor: endTarget,
+    steps: modifiedSteps(rimDepth, depth)
+  }
+}
+
+/** 给下沉路径结果估算级数（保持 interface 字段可用） */
+function modifiedSteps(rimDepth: number, depth: number): number {
+  if (!(depth > 0)) return 1
+  return Math.max(1, Math.round((rimDepth || depth) / depth))
 }
 
 /** 3x3 邻域均值（越界或掩膜外的邻点忽略） */

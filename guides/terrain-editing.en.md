@@ -48,9 +48,17 @@ kit.terrainEdit
   .enableBrush(true) // hold LMB to dig, RMB to orbit, wheel to zoom
 ```
 
-`mode` can be `lower` / `raise` / `flatten` / `smooth`. `maxDelta` is the "step drop":
-each stroke presses the brush core to one absolute elevation, producing a flat floor plus
-a narrow wall rather than a smooth bowl.
+`mode` can be `lower` / `level` (legacy alias `flatten`) / `raise` / `smooth`. `maxDelta` is the "step drop"
+(minimum `0.01` m for centimetre-level edits). Each `lower` / `raise` stroke uses the surface height at the start
+of the stroke (or the path's original surface) as reference and moves the footprint by at most the accumulated
+delta, so a `0.01` m step only moves 1 cm on slopes or existing terraces instead of cutting multi-metre walls
+to reach an absolute target plane. Dragging does not accumulate; holding still adds one step per tick.
+`level` is not limited by `maxDelta`: in auto mode each point on the brush-centre path uses its current ground
+height (linearly interpolated along the path) as the local target plane; cells above it are cut down in one pass
+and lower cells stay untouched, so dragging onto lower ground never re-presses previously levelled areas deeper.
+Pass `targetHeight` to level the whole footprint to an absolute elevation. On flat ground the core is still a
+flat platform with a narrow wall. `lower` only moves downward and `raise` only upward, so downhill cells are
+never lifted into a rim.
 
 ## Option 2 — Polygon, one shot
 

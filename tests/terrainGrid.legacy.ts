@@ -209,21 +209,36 @@ function brushCenterIndex(grid: Grid) {
 }
 
 {
-  // 核心：一次落笔把圈内压到同一个「绝对标高」，斜坡上也必须是水平面。
+  // 核心：一次落笔把圈内高于目标的格子削到同一个「绝对标高」，斜坡上也必须是平面；
+  // 本来低于目标的下坡侧保持原样（下沉只削不填，不能把斜坡垫成一圈高台）。
   // 旧模型按权重逐次减量，刷出来只是原曲面的缩放版 —— 看着就是一片糊。
   const grid = makeGrid(96)
   const R = 220
+  const before = new Float32Array(grid.base)
   const impact = applyBrush(grid, {
     mode: 'lower', lng: CENTER_LNG, lat: CENTER_LAT,
     radius: R, strength: 1, maxDelta: 8, roughness: 0
   })
   assert.ok(impact && impact.changed > 0, '落笔应改动若干顶点')
-  const core = ringHeights(grid, CENTER_LNG, CENTER_LAT, R * 0.5)
-  assert.ok(core.length > 50, `平台内应有足够顶点，实际 ${core.length}`)
-  const spread = Math.max(...core) - Math.min(...core)
-  assert.ok(spread < 1e-4, `平台内高度必须完全一致，实测极差 ${spread.toFixed(4)}`)
+  const mLng0 = metersPerDegLng(CENTER_LAT)
+  const coreAboveTarget: number[] = []
+  for (let row = 0; row < grid.stride; row++) {
+    for (let col = 0; col < grid.stride; col++) {
+      const i = row * grid.stride + col
+      if (!grid.inside[i]) continue
+      const dx = (grid.bounds.minLng + col * grid.dLng - CENTER_LNG) * mLng0
+      const dz = (grid.bounds.minLat + row * grid.dLat - CENTER_LAT) * 111319.49
+      if (Math.hypot(dx, dz) > R * 0.5) continue
+      assert.ok(grid.current[i] <= before[i] + 1e-4, '下沉只削不填，任何格子都不该被抬高')
+      if (before[i] > impact!.target) coreAboveTarget.push(grid.current[i])
+      else assert.ok(Math.abs(grid.current[i] - before[i]) < 1e-6, '低于目标标高的格子应保持原样')
+    }
+  }
+  assert.ok(coreAboveTarget.length > 20, `平台上应有足够顶点，实际 ${coreAboveTarget.length}`)
+  const spread = Math.max(...coreAboveTarget) - Math.min(...coreAboveTarget)
+  assert.ok(spread < 1e-4, `平台上削过的顶点高度必须完全一致，实测极差 ${spread.toFixed(4)}`)
   assert.ok(
-    Math.abs(core[0] - impact!.target) < 1e-4,
+    Math.abs(coreAboveTarget[0] - impact!.target) < 1e-4,
     '平台标高应恰好等于目标标高，而不是把原曲面整体压低一点'
   )
   assert.ok(impact!.gap < 1e-4, '默认 strength = 1 应一步压平')

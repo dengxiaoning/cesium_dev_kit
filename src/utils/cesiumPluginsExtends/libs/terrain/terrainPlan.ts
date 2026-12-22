@@ -67,15 +67,19 @@ export interface TerrainPlanStep {
   mode?: string
   /** `apply` / `template`：塌陷深度 / 抬升高度（米） */
   depth?: number
-  /** `apply` / `template`：台阶高度（米），0 表示平滑过渡 */
+  /** `template`：台阶高度（米），`terrace` 用；0 表示平滑过渡 */
   stepHeight?: number
+  /** `template`：`terrace` 平台（平盘）宽度（米） */
+  benchWidth?: number
+  /** `template`：`terrace` 边坡角（度） */
+  slopeAngle?: number
   /** `apply`：平整目标高度（米） */
   flattenHeight?: number
   /** `apply`：平滑迭代次数 */
   smoothIterations?: number
   /** `apply`：水面高度（`0~1` 相对、`>1` 绝对高程、`auto`、`null` 关掉） */
   waterLevel?: number | 'auto' | null
-  /** `template`：模板类型（`pit` / `mound` / `platform` / `ramp`） */
+  /** `template`：模板类型（`pit` / `mound` / `platform` / `ramp` / `terrace`） */
   type?: string
   /** `template`：平台目标标高（米） */
   targetHeight?: number

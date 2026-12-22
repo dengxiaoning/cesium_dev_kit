@@ -8,7 +8,8 @@ import { CesiumDevKitError, reportError } from './errors'
 import type { ThreeJsInstance } from './ThreeJs'
 import {
   applyBrush,
-  benchHeight,
+  applyLevelStrokePath,
+  applyLowerStrokePath,
   brushCenterHeight,
   buildContourSegments,
   buildGridFromHeightField,
@@ -83,9 +84,12 @@ const SPRAY_INTERVAL = 140
  * 判定「指针已停住」的静默时间（毫秒）。
  *
  * 按住左键期间：
- * - 指针还在移动 → 由 `MOUSE_MOVE` 按路径施加，定时器不介入（否则同一位置会被
- *   移动事件和定时器双重累加，拖一下就成了深井）；
- * - 指针停住超过这个时间 → 才由定时器以 `SPRAY_INTERVAL` 的节拍持续加深。
+ * - **只要收到 `MOUSE_MOVE` 事件就算指针在移动** → 由移动事件按路径施加，定时器
+ *   不介入、也不推进深度（否则拖一下就成了深井）。这里刻意不用像素位移阈值：
+ *   视角拉远 / 笔刷很小时，鼠标挪一下可能还不到 1px，按「>8px 才算拖」会把
+ *   移动中的按压误判成静止，定时器就会继续累加下沉；
+ * - 连续超过这个时间没有收到任何 `MOUSE_MOVE` 事件 → 认为指针停住了，才由定时器
+ *   以 `SPRAY_INTERVAL` 的节拍持续累加（下沉 / 抬升 / 整平 / 平滑）。
  *
  * 250ms 比一般鼠标的移动事件间隔（8~16ms）大一个量级，即使设备掉到 4fps、
  * 两次 `mousemove` 之间隔了两百多毫秒，也不会把「还在拖」误判成「停住了」；
@@ -136,18 +140,6 @@ const REBUILD_SETTLE_MS = 120
  * 按距离节流后，涂抹密度只跟走过的路程有关，快拖慢拖的深浅一致。
  */
 const STROKE_STEP_RATIO = 0.1
-
-/** 小于这个屏幕像素位移视为「指针没动」（手抖 / 亚像素噪声） */
-const MOVE_IDLE_PX = 1
-
-/**
- * 离「按下点」超过这么多屏幕像素，就认定用户是在**拖着刷**，本笔从此冻结加深。
- *
- * 判据为什么不取帧间位移：按住不动时手也会飘一两像素，帧间判据会把「按住不动」
- * 误锁成「在拖动」，加深彻底没反应。取离按下点的位移，抖动累积到 8px 已经是
- * 明显在挪手了（拖一个笔刷半径通常上百像素）。
- */
-const MOVE_DRAG_PX = 8
 
 /** 导出数据的格式标识：用来判断一份 JSON 到底是不是本模块导出的地形 */
 const TERRAIN_SNAPSHOT_KIND = 'cesium-dev-kit:terrain-edit' as const
@@ -626,11 +618,12 @@ export interface TerrainEditBrushOptions {
    */
   roughness?: number
   /**
-   * 一级台阶的落差（米），默认 3。
+   * 一级台阶的落差（米），默认 3，最小 0.01（支持厘米级精细编辑）。
    *
-   * 每次落笔都把笔刷核心压到同一个**目标标高**，拖动时整条笔画锁这个值，
-   * 于是刷出来是平底平台而不是碗。按住不放由 `SPRAY_INTERVAL` 按拍逐级下降，
-   * 所以这个值同时决定台阶的高度和下挖速度。
+   * 每按一次或每累计一拍，目标标高都**精确**升降这个值（不是对齐到某个绝对
+   * 台阶网格），拖动时整条笔画锁同一个目标标高，于是刷出来是平底平台而不是碗。
+   * 按住不动由 `SPRAY_INTERVAL` 按拍逐级下降，指针只要在移动就不累加。
+   * 这个值同时决定台阶的高度和下挖速度。
    */
   maxDelta?: number
   /**
@@ -642,6 +635,17 @@ export interface TerrainEditBrushOptions {
   strokeLimit?: number
   /** `level` 模式的目标高程（米），缺省取落笔处原地形高度 */
   targetHeight?: number | null
+  /**
+   * 下沉时边缘是否跟随地形做收坡，默认 `true`。
+   * 设为 `false` 后圆内直接硬切到目标平面，不弯曲贴靠周围台阶 / 地形。
+   */
+  edgeFollow?: boolean
+  /**
+   * 整平是否削切竖立面（近垂直陡壁），默认 `true`。
+   * 设为 `false` 后整平时跳过原地形上的竖立面，保留原有的陡坎 / 坑壁不被削平，
+   * 且整平不会越过立面刷到背后的地形。
+   */
+  cutVerticalFaces?: boolean
 }
 
 /** 笔刷区域参数 */
@@ -848,6 +852,11 @@ export type TerrainStrokeRouteMode = 'active' | 'top' | 'all'
 export interface TerrainStrokeOptions {
   /** 路由方式，默认 `'active'`（只写活动区域） */
   mode?: TerrainStrokeRouteMode
+  /**
+   * 只记录轨迹点、暂不施加（仅整平模式使用）：等鼠标移动停下 / 抬笔时再统一取点执行。
+   * 常规程序化调用不需要传，默认立即施加。
+   */
+  deferLevel?: boolean
 }
 
 /** 地表取高参数 */
@@ -2081,7 +2090,9 @@ export function createTerrainEditModule() {
       roughness: 0.28,
       maxDelta: 3,
       strokeLimit: 0,
-      targetHeight: null
+      targetHeight: null,
+      edgeFollow: true,
+      cutVerticalFaces: true
     }
     this._brushEnabled = false
     this._brushHandler = null
@@ -2095,10 +2106,11 @@ export function createTerrainEditModule() {
     this._onCanvasLeave = null
     this._lastMoveAt = 0
     this._lastHit = null
-    this._lastMovePos = null
-    // 按下时的屏幕位置：用来判断「这一笔到底有没有拖过」（见 MOVE_DRAG_PX）
-    this._downPos = null
+    // 本笔沿路径已累积的地面距离（只用来决定何时在轨迹上补一笔，不参与「是否在移动」判断）
     this._strokeDist = 0
+    // 整平延迟结算：鼠标移动期间只收集轨迹点，停下 / 抬笔后再统一执行一次
+    this._levelPending = false
+    this._levelLastPoint = null
     // 本笔起始高度快照，仅用于「一笔 = 一步撤销」（= 活动区域那一条的 base）
     this._strokeBase = null
     // 多区域一笔（M3）：regionId → { grid, base, target, dirty, rect, autoTarget }
@@ -2110,10 +2122,8 @@ export function createTerrainEditModule() {
     this._strokeRoute = 'active'
     // 本次笔画锁定的目标标高：拖动的所有落笔共用它，才会刷出平底平台
     this._strokeTarget = null
-    // 定时器按拍施加时置位，用来把「按住不动」和「拖动」区分开
+    // 定时器按拍施加时置位（只在「按住且没有收到任何移动事件」时由定时器置位）
     this._sprayTick = false
-    // 本次笔画里指针是否**真的拖动过**：拖过就冻结加深（见 `_startSpray`）
-    this._strokeMoved = false
     // level 模式自动推断出来的目标高度：只在本次笔画内有效，抬笔后清掉
     this._targetAuto = false
     // 贴图与网格缓存
@@ -7351,8 +7361,19 @@ export function createTerrainEditModule() {
             (canvas
               ? '\nfloat teMaskV = texture2D(uPatchMask, vMapUv).r * uPatchStrength;'
               : '\nfloat teMaskV = 0.0;') +
-            '\nvec3 teNrm = normalize(vNormalL);' +
-            // 分界按像素宽度做一层抗锯齿：不加的话坑沿的分界线会是一排台阶状锯齿
+            '\nvec3 teNormalSmooth = normalize(vNormalL);' +
+            // 编辑区改用逐像素面法线：索引网格的顶点法线会在坡折两侧插值，
+            // 即使高度场是硬台阶，光照也会被抹成圆弧。用 dFdx/dFdy 求真实三角面法线，
+            // 平台保持严格朝上、坡面保持平面法线，坡顶坡脚才能出现硬折线。
+            '\nvec3 teFaceRaw = cross(dFdx(vLocalPos), dFdy(vLocalPos));' +
+            '\nfloat teFaceLen = length(teFaceRaw);' +
+            '\nvec3 teFaceN = teFaceLen > 1e-8 ? teFaceRaw / teFaceLen : teNormalSmooth;' +
+            '\nif (dot(teFaceN, teNormalSmooth) < 0.0) teFaceN = -teFaceN;' +
+            '\nfloat teHardW = smoothstep(0.004, 0.05, vMoved);' +
+            '\nvec3 teNrm = normalize(mix(teNormalSmooth, teFaceN, teHardW));' +
+            // 编辑区叠一层逐像素太阳方向明暗：不同朝向的坡面亮度分开，
+            // 平台/坡面交界才不会像一张平面贴图。
+            '\nfloat teSun = max(dot(teNrm, normalize(vec3(0.35, 1.0, 0.3))), 0.0);' +
             '\nfloat teAa = fwidth(vSteep) * 1.5;' +
             // 挖填区整体压暗一档（最多 7%）：坑底被坑壁挡掉一部分天光，是「深」的主要观感来源。
             // 编辑区的贴图与周围严格同色，只靠这道很浅的明度差把「挖下去了」交代清楚。
@@ -7362,7 +7383,8 @@ export function createTerrainEditModule() {
             // 削得越多），早先按 2.7 m → 6.8 m 做长渐变，等于把原地形的高低当成明暗
             // 重新画在平平台上，看着就是「压平了还在起伏」。饱和之后，只要动过
             // 3 m 以上，整片平台就是一个常数明度，起伏只剩几何本身。
-            '\ndiffuseColor.rgb *= mix(1.0, 0.93, smoothstep(0.0, 0.18, vMoved));'
+            '\ndiffuseColor.rgb *= mix(1.0, 0.93, smoothstep(0.0, 0.18, vMoved));' +
+            '\ndiffuseColor.rgb *= mix(1.0, 0.82 + 0.22 * teSun, teHardW);'
           shader.fragmentShader = shader.fragmentShader.replace(
             '#include <map_fragment>',
             '#include <map_fragment>\n' +
@@ -8581,15 +8603,23 @@ export function createTerrainEditModule() {
      */
     setBrush(this: TerrainEditInstance & Record<string, any>, options: TerrainEditBrushOptions = {}) {
       const b = this._brush
+      const rawMaxDelta = Number(options.maxDelta ?? b.maxDelta)
       this._brush = {
         mode: options.mode || b.mode,
         radius: Math.max(1, options.radius ?? b.radius),
         strength: Math.min(1, Math.max(0.01, options.strength ?? b.strength)),
         hardness: Math.min(0.95, Math.max(0, options.hardness ?? b.hardness)),
         roughness: Math.min(1, Math.max(0, options.roughness ?? b.roughness)),
-        maxDelta: Math.max(0.5, options.maxDelta ?? b.maxDelta),
+        // 台阶落差最小给到 1cm：精细整形常用 0.05~0.3m 的薄层下挖，
+        // 旧下限 0.5m 会把这类需求直接挡在门外
+        maxDelta: Number.isFinite(rawMaxDelta) ? Math.max(0.01, rawMaxDelta) : b.maxDelta,
         strokeLimit: Math.max(0, Math.min(200, options.strokeLimit ?? b.strokeLimit)),
-        targetHeight: options.targetHeight === undefined ? b.targetHeight : options.targetHeight
+        targetHeight: options.targetHeight === undefined ? b.targetHeight : options.targetHeight,
+        edgeFollow: options.edgeFollow === undefined ? b.edgeFollow : options.edgeFollow !== false,
+        cutVerticalFaces:
+          options.cutVerticalFaces === undefined
+            ? b.cutVerticalFaces !== false
+            : options.cutVerticalFaces !== false
       }
       // 外部明确给了目标高度就不再算「自动推断」，抬笔时不能清掉
       if (options.targetHeight !== undefined) this._targetAuto = false
@@ -8712,13 +8742,16 @@ export function createTerrainEditModule() {
         grid: this._grid,
         base: this._strokeBase,
         target: null,
+        delta: 0,
         dirty: false,
         rect: null,
         autoTarget: null,
         active: true
       })
       this._sprayTick = false
-      this._strokeMoved = false
+      // 新的一笔从现在起算「最近一次收到移动事件」的时间：还没移动前按住不动，
+      // 超过 SPRAY_IDLE 后定时器才会开始逐拍累加
+      this._lastMoveAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
       // 新的一笔第一次落笔就刷新掩膜 / 等高线，不等节流窗口
       this._lastMaskRefreshAt = 0
       this._lastContourAt = 0
@@ -8758,9 +8791,11 @@ export function createTerrainEditModule() {
         grid,
         base,
         target: null as number | null,
+        delta: 0,
         dirty: false,
         rect: null as { minRow: number; maxRow: number; minCol: number; maxCol: number } | null,
         autoTarget: null as number | null,
+        manualTarget: false,
         active
       }
       this._strokeStates.set(regionId, state)
@@ -8839,55 +8874,158 @@ export function createTerrainEditModule() {
       const brush = this._brush
       const sprayTick = !!this._sprayTick
       this._sprayTick = false
+      const deferLevel = brush.mode === 'level' && !!(options && options.deferLevel)
+      if (brush.mode === 'level' && !deferLevel) {
+        this._levelPending = false
+        this._levelLastPoint = null
+      }
       let activeChanged = false
       for (const target of targets) {
         const state: any = this._strokeStateFor(target.id, target.grid, target.active)
         if (!state) continue
         let goal = brush.targetHeight
-        if (brush.mode === 'level' && goal == null) {
-          // 未指定目标高度时，取「第一次落笔处的地形高度」，符合地形软件的习惯。
-          // 只在本次笔画内有效：抬笔后清掉，否则下一次落笔会以旧目标整平，看着像没反应。
-          if (state.autoTarget == null) {
-            state.autoTarget = this._gridHeightAt(target.grid, lng, lat)
+        const step = Math.max(0.01, brush.maxDelta)
+        let levelImpact: any = null
+        if (brush.mode === 'level') {
+          // 整平：整条路径扫掠范围一次性压平，不再按台阶落差逐级限深。
+          // - 未填目标高程（自动）：按笔刷中心路径各点地面高度（线性插值）作为局部平面只下压；
+          // - 填了目标高程（手动）：整片压到指定标高。
+          // 鼠标交互时先 deferLevel 只收集轨迹点，等移动停下 / 抬笔再统一执行（见 _levelPending）。
+          if (state.levelManual == null) {
+            state.levelManual =
+              brush.targetHeight != null && Number.isFinite(Number(brush.targetHeight))
           }
-          goal = state.autoTarget
-          if (target.active && !this._targetAuto) {
-            this._brush.targetHeight = goal
-            this._targetAuto = true
+          if (!Array.isArray(state.levelPoints)) state.levelPoints = []
+          const pts: Array<{ lng: number; lat: number }> = state.levelPoints
+          const spacing = Math.max(1.5, (target.grid.cellSize || 1) * 1.0, brush.radius * 0.08)
+          const last = pts[pts.length - 1]
+          if (!last) {
+            pts.push({ lng, lat })
+          } else {
+            const dx = (lng - last.lng) * metersPerDegLng(lat)
+            const dy = (lat - last.lat) * 111319.49079327358
+            if (dx * dx + dy * dy >= spacing * spacing) pts.push({ lng, lat })
+          }
+          const levelPath =
+            pts[pts.length - 1].lng === lng && pts[pts.length - 1].lat === lat
+              ? pts
+              : pts.concat([{ lng, lat }])
+          if (deferLevel) {
+            this._levelPending = true
+            this._levelLastPoint = { lng, lat }
+            state.lastLng = lng
+            state.lastLat = lat
+            continue
+          }
+          levelImpact = applyLevelStrokePath(target.grid, {
+            points: levelPath,
+            radius: brush.radius,
+            strength: brush.strength,
+            targetHeight: state.levelManual ? Number(brush.targetHeight) : undefined,
+            cutVerticalFaces: brush.cutVerticalFaces !== false,
+            strokeBase: state.base
+          })
+          if (levelImpact) {
+            goal = levelImpact.target
+            state.target = goal
+            if (!state.levelManual && target.active && state.autoTarget !== goal) {
+              state.autoTarget = goal
+              this._brush.targetHeight = goal
+              this._targetAuto = true
+            }
+          } else {
+            goal = state.levelManual ? Number(brush.targetHeight) : null
           }
         }
-        if (brush.mode === 'lower' || brush.mode === 'raise') {
-          const dir: -1 | 1 = brush.mode === 'lower' ? -1 : 1
-          const step = Math.max(0.5, brush.maxDelta)
+        if (brush.mode === 'lower') {
+          // 下沉 = Level 式削平：整条笔画锁一个目标高程，圈内高于它的地形削到平面，
+          // 低于它的保持不动（只削不填），边缘收窄成陡坎。
+          // - 面板填了「目标高程」：按固定目标高程整平（类似视频里的 Set Target）；
+          // - 没填（自动）：落笔处地面 - 台阶落差；按住不动每拍再降一级，拖动中不累加。
           if (state.target == null) {
-            // 第一笔：按落笔处高度对齐到「下一级台阶」，整条笔画都锁这个标高。
-            // 拖动时沿途的新地面同样被压到这里，于是刷出来是平底平台 / 沟槽，
-            // 而不是每笔各降一级、坑底跟着原地形起伏的一串碗。
-            state.target = benchHeight(this._gridHeightAt(target.grid, lng, lat) + dir * step, step, dir)
-          } else if (sprayTick && !this._strokeMoved) {
-            // 指针停住不动、定时器按拍施加：每拍再走一级，按住才会一层层往下掉。
-            // **拖动期间一律不推进**（`_strokeMoved`）：按着不放拖一条沟时，所有落笔
-            // 必须共用同一个标高，沟底才是平的；否则每次手停顿一下就多挖一级。
-            state.target += dir * step
+            const manual =
+              brush.targetHeight != null && Number.isFinite(Number(brush.targetHeight))
+            if (manual) {
+              state.target = Number(brush.targetHeight)
+              state.manualTarget = true
+            } else {
+              state.target = this._gridHeightAt(target.grid, lng, lat) - step
+              state.manualTarget = false
+            }
+            state.delta = step
+          } else if (sprayTick && !state.manualTarget) {
+            // 只有按住且没有收到鼠标移动事件时才会置位 sprayTick：
+            // 每拍目标面再降一级，一根手指按住不放就能一层层往下挖。
+            // 指针在移动时 sprayTick 恒为 false，整条轨迹共用同一个目标高程。
+            state.target -= step
+            state.delta += step
           }
-          // 不再夹深度上限：下沉是「整圈等宽下压」，每拍再降一级、直径始终是 2R，
-          // 夹一个「平底至少剩 30% 半径」的深度只会让用户按到一半突然不动
-          // （那正是「一圈圈往里收、越挖越小」那版留下的限制，已经撤掉）。
           goal = state.target
         }
-        const impact = applyBrush(target.grid, {
-          mode: brush.mode,
-          lng,
-          lat,
-          radius: brush.radius,
-          strength: brush.strength,
-          hardness: brush.hardness,
-          roughness: brush.roughness,
-          maxDelta: brush.maxDelta,
-          strokeLimit: brush.strokeLimit,
-          targetHeight: goal == null ? undefined : goal,
-          strokeBase: state.base
-        })
+        if (brush.mode === 'raise') {
+          const dir: 1 = 1
+          if (state.target == null) {
+            state.target = this._gridHeightAt(target.grid, lng, lat) + dir * step
+            state.delta = step
+          } else if (sprayTick) {
+            state.target += dir * step
+            state.delta = (Number.isFinite(state.delta) ? state.delta : 0) + step
+          }
+          goal = state.target
+        }
+        let impact: any = levelImpact
+        if (brush.mode === 'lower') {
+          // 下沉：把笔刷圆沿整条路径连续扫过（圆角胶囊）的区域一起重算，
+          // 目标面 = 路径对应位置的原地面 - 累计深度；每次移动都从本笔起始快照重算，
+          // 圆边始终是圆的，不会出现逐段矩形 / 半圆锯齿，也不会重复多挖。
+          if (!Array.isArray(state.lowerPoints)) state.lowerPoints = []
+          const lpts: Array<{ lng: number; lat: number }> = state.lowerPoints
+          const spacing = Math.max(1.5, (target.grid.cellSize || 1) * 1.0, brush.radius * 0.08)
+          const last = lpts[lpts.length - 1]
+          if (!last) {
+            lpts.push({ lng, lat })
+          } else {
+            const dx = (lng - last.lng) * metersPerDegLng(lat)
+            const dy = (lat - last.lat) * 111319.49079327358
+            if (dx * dx + dy * dy >= spacing * spacing) lpts.push({ lng, lat })
+          }
+          const lowerPath =
+            lpts[lpts.length - 1].lng === lng && lpts[lpts.length - 1].lat === lat
+              ? lpts
+              : lpts.concat([{ lng, lat }])
+          impact = applyLowerStrokePath(target.grid, {
+            points: lowerPath,
+            radius: brush.radius,
+            depth: Number.isFinite(state.delta) ? Math.max(step, state.delta) : step,
+            strength: brush.strength,
+            edgeFollow: brush.edgeFollow !== false,
+            targetHeight: state.manualTarget ? Number(state.target) : undefined,
+            strokeBase: state.base
+          })
+          if (!state.manualTarget) {
+            const g = sampleGridHeight(target.grid, lng, lat, { height: state.base })
+            if (g != null) state.target = g - (Number.isFinite(state.delta) ? state.delta : step)
+          }
+        } else if (brush.mode !== 'level') {
+          impact = applyBrush(target.grid, {
+            mode: brush.mode,
+            lng,
+            lat,
+            radius: brush.radius,
+            strength: brush.strength,
+            hardness: brush.hardness,
+            roughness: brush.roughness,
+            maxDelta: brush.maxDelta,
+            strokeLimit: brush.strokeLimit,
+            targetHeight: goal == null ? undefined : goal,
+            // 抬升：把「本笔累计位移」交给数据层，单级最多移动 delta。
+            targetDelta: brush.mode === 'raise' ? state.delta : undefined,
+            edgeFollow: brush.edgeFollow !== false,
+            strokeBase: state.base
+          })
+        }
+        state.lastLng = lng
+        state.lastLat = lat
         // 老字段始终指向活动区域那一份，外部 / 旧逻辑读到的还是老语义
         if (target.active) this._strokeTarget = state.target
         if (impact && impact.changed) {
@@ -8929,6 +9067,20 @@ export function createTerrainEditModule() {
     /** 结束一次涂抹（落定等高线与统计） */
     endStroke(this: TerrainEditInstance & Record<string, any>) {
       if (!this._stroking) return this
+      // 整平：鼠标拖动途中只收集轨迹点，松手 / 停笔时把最后一段路径统一结算一次
+      if (
+        this._levelPending &&
+        this._brush &&
+        this._brush.mode === 'level' &&
+        this._levelLastPoint
+      ) {
+        const p = this._levelLastPoint
+        this._levelPending = false
+        this._levelLastPoint = null
+        this.strokeAt(p.lng, p.lat)
+      }
+      this._levelPending = false
+      this._levelLastPoint = null
       // 这一笔到底有没有改动高度场：收笔后 _dirty / _surfaceDirty 会被清掉，先记下来
       const changed = !!(this._dirty || this._surfaceDirty)
       this._stroking = false
@@ -9647,17 +9799,21 @@ export function createTerrainEditModule() {
           return
         }
         this._lastStrokeOutOfArea = false
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
         this._sprayAt = { lng: hit.lng, lat: hit.lat }
         this._lastHit = { lng: hit.lng, lat: hit.lat }
-        this._lastMovePos = { x: movement.position.x, y: movement.position.y }
-        this._downPos = { x: movement.position.x, y: movement.position.y }
-        this._strokeMoved = false
         this._strokeDist = 0
-        this._moveAccum = 0
-        this._lastMoveAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
-        this.beginStroke().strokeAt(hit.lng, hit.lat)
+        // 从按下的这一刻开始计时：还没收到 MOUSE_MOVE 之前按住不动，静默够了才累加
+        this._lastMoveAt = now
+        this.beginStroke()
+        if (this._brush.mode === 'level') {
+          // 整平不边拖边切：先只记点，等移动停下或抬笔再统一取点执行
+          this.strokeAt(hit.lng, hit.lat, { deferLevel: true })
+        } else {
+          this.strokeAt(hit.lng, hit.lat)
+        }
         // 按住不放也要继续挖：起一个固定节拍的循环反复施加，
-        // 指针停住不动时深度照样累加，松开左键才停。
+        // 只有指针停住不动时才会真正推进（见 `_startSpray`），松开左键即停。
         this._startSpray()
       }, Cesium.ScreenSpaceEventType.LEFT_DOWN)
 
@@ -9665,36 +9821,11 @@ export function createTerrainEditModule() {
         if (!this._brushEnabled) return
         const p = movement.endPosition
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
-        // 用「屏幕像素」判断有没有动：远景下 1px 可能只有几厘米，
-        // 若用米做阈值，慢拖会被误判成静止，定时器就会接管、把拖动变成原地深挖。
-        const lastPos = this._lastMovePos
-        const pixelDist = lastPos ? Math.hypot(p.x - lastPos.x, p.y - lastPos.y) : Infinity
-        if (pixelDist < MOVE_IDLE_PX) {
-          // 指针基本没动：这里不施加，也不刷新 `_lastMoveAt`，
-          // 让定时器在静止超过 SPRAY_IDLE 后接管「原地持续加深」
-          return
-        }
-        // 只要指针真的动了就先记账，**哪怕这一帧没拾取到地形**。
-        // 否则指针滑出地表时 hit 为 null 直接 return，`_lastMoveAt` 停在旧值，
-        // 定时器会误以为用户「按着没动」，继续在旧位置往下挖。
-        //
-        // 但「真的动了」不能按单帧位移算：`MOVE_IDLE_PX` 只有 1px，按住不动的手抖
-        // 每帧都在 1~2px 之间抖，帧帧刷新 `_lastMoveAt`，定时器等的 SPRAY_IDLE
-        // 就永远等不到 —— 表现就是「按住不放根本不加深，得松开重按才掉一层」。
-        // 这里把抖动攒起来：累计超过 MOVE_DRAG_PX 才算用户在拖。
-        this._moveAccum = (this._moveAccum || 0) + pixelDist
-        if (pixelDist >= MOVE_DRAG_PX || this._moveAccum >= MOVE_DRAG_PX) {
-          this._lastMoveAt = now
-          this._moveAccum = 0
-        }
-        this._lastMovePos = { x: p.x, y: p.y }
-        // 真的拖动了：从这一刻起冻结加深（见 `_startSpray`）。判据用「离按下点的
-        // 屏幕位移」而不是每帧抖动 —— 按住不动时手也会飘一两像素，用帧间位移判断
-        // 会把「按住不动」误锁成「在拖动」，加深就彻底没反应了。
-        const down = this._downPos
-        if (!this._strokeMoved && down && Math.hypot(p.x - down.x, p.y - down.y) > MOVE_DRAG_PX) {
-          this._strokeMoved = true
-        }
+        // **收到 MOUSE_MOVE 事件本身就是「指针在移动」的证据**，不按位移大小判断：
+        // 近距离微调时一帧可能只挪零点几像素，任何像素阈值（旧的 1px / 8px）都会把它
+        // 误判成静止，定时器就会趁虚而入继续累加下沉。这里只要事件到了就刷新时间戳，
+        // 定时器自然退让；接下来连续 SPRAY_IDLE 没有事件，才认定停住并开始累加。
+        if (this._stroking) this._lastMoveAt = now
         const hit = this._pickLngLat(p)
         this._updateBrushCursor(hit)
         if (!this._stroking) return
@@ -9706,14 +9837,25 @@ export function createTerrainEditModule() {
           return
         }
         this._sprayAt = { lng: hit.lng, lat: hit.lat }
-        // 用「地面距离」累积步长：涂抹密度只跟走过的路程有关，快拖慢拖深浅一致
+        if (this._brush.mode === 'level') {
+          // 整平移动中只更新轨迹点，不在这里执行削平
+          this._levelLastPoint = { lng: hit.lng, lat: hit.lat }
+          this._levelPending = true
+        }
+        // 用「地面距离」累积步长：涂抹密度只跟走过的路程有关，快拖慢拖轨迹都连续。
+        // 这里只决定「什么时候在轨迹上补一笔」；补的每一笔都共用同一目标标高，
+        // 不会因为多补几笔就累加深度。
         const lastHit = this._lastHit
         this._strokeDist += lastHit ? geoDistanceMeters(lastHit, hit) : 0
         this._lastHit = { lng: hit.lng, lat: hit.lat }
         const step = Math.max(1, (this._brush.radius || 100) * STROKE_STEP_RATIO)
         if (this._strokeDist >= step) {
           this._strokeDist -= step
-          this.strokeAt(hit.lng, hit.lat)
+          if (this._brush.mode === 'level') {
+            this.strokeAt(hit.lng, hit.lat, { deferLevel: true })
+          } else {
+            this.strokeAt(hit.lng, hit.lat)
+          }
         }
         // 指针移出画布后循环会被停掉，移回来时这里再补起来
         this._startSpray()
@@ -9747,10 +9889,8 @@ export function createTerrainEditModule() {
       this._stopSpray()
       this._sprayAt = null
       this._lastHit = null
-      this._lastMovePos = null
-      this._downPos = null
       this._strokeDist = 0
-      this._strokeMoved = false
+      this._lastMoveAt = 0
       this.endStroke()
       // 块面高度变了，边界裙边的顶边得跟着走（底边保持扎在地形以下）
       this._seamDirty = true
@@ -9769,16 +9909,15 @@ export function createTerrainEditModule() {
       if (typeof window === 'undefined') return this
       this._sprayTimer = window.setInterval(() => {
         if (!this._brushEnabled || !this._stroking || !this._sprayAt) return
-        // 这一笔已经拖过了：加深 / 抬高到此为止，剩下的整条轨迹都按同一个标高刷。
-        // 用户的原话是「按着不动才加深，按着拖动要保持深度」——拖动时只要鼠标停一下
-        // 就多挖一级，一条沟拖完就是一个越拖越深的天坑，所以按整笔锁死，不按拍的间隔放行。
-        // 想再挖深一层：松开左键重新按下即可（新的一笔重新从一级开始）。
-        if (this._strokeMoved) return
-        // 指针还在移动：这一笔由 MOUSE_MOVE 按路径施加，定时器不参与，
-        // 否则「移动 + 定时」会把同一位置叠加两遍，拖一下就成深井
+        // 指针还在移动（距离最近一次 MOUSE_MOVE 不到 SPRAY_IDLE）：这一笔由移动事件
+        // 按路径施加，定时器不参与、也不推进深度 —— 否则「移动 + 定时」会同时生效，
+        // 拖着拖着就累加成深井。只要鼠标在动，每次 MOUSE_MOVE 都会刷新时间戳，
+        // 哪怕一帧只挪了不到 1px 也算在动（不设像素阈值）。
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
         if (now - (this._lastMoveAt || 0) < SPRAY_IDLE) return
-        // 标记这一拍来自「原地按住」，strokeAt 才会把锁定标高再推进一级
+        // 整平只在「移动停下后有待结算的轨迹」时执行一次，之后按住静止不再反复施加
+        if (this._brush.mode === 'level' && !this._levelPending) return
+        // 标记这一拍来自「按住且静止」，strokeAt 才会把锁定标高再推进一级
         this._sprayTick = true
         this.strokeAt(this._sprayAt.lng, this._sprayAt.lat)
       }, SPRAY_INTERVAL)
@@ -9810,8 +9949,8 @@ export function createTerrainEditModule() {
       this._stopSpray()
       this._sprayAt = null
       this._lastHit = null
-      this._lastMovePos = null
       this._strokeDist = 0
+      this._lastMoveAt = 0
       if (this._onWindowUp && typeof window !== 'undefined') {
         window.removeEventListener('mouseup', this._onWindowUp)
       }
@@ -9900,12 +10039,22 @@ export function createTerrainEditModule() {
       // 「这里不是编辑区」。以前所有位置都画同一个白圈，块外按压毫无反应，
       // 只能靠反复试错去猜边界（「很多地方刷不动」多半就是这么来的）。
       const brushable = this._isBrushablePoint(hit.lng, hit.lat)
+      // 下沉关闭「边缘跟随」时，把笔刷圆内部填成半透明紫色（参考地形游戏里的实心笔刷圈），
+      // 让用户直观看到硬切范围；其它模式仍保持很淡的白色填充。
+      const hardEdgeFill = this._brush.mode === 'lower' && this._brush.edgeFollow === false
       const ringMat: any = ring.material
       if (ringMat) {
         if (ringMat.color && typeof ringMat.color.setHex === 'function') {
-          ringMat.color.setHex(brushable ? 0xffffff : 0xff6b6b)
+          ringMat.color.setHex(brushable ? (hardEdgeFill ? 0xe9c6ff : 0xffffff) : 0xff6b6b)
         }
-        ringMat.opacity = brushable ? 0.85 : 0.95
+        ringMat.opacity = brushable ? 0.9 : 0.95
+      }
+      const discMat: any = disc.material
+      if (discMat) {
+        if (discMat.color && typeof discMat.color.setHex === 'function') {
+          discMat.color.setHex(brushable && hardEdgeFill ? 0xb24dff : 0xffffff)
+        }
+        discMat.opacity = brushable ? (hardEdgeFill ? 0.38 : 0.12) : 0
       }
       disc.visible = brushable
       const ringAttr = ring.geometry.getAttribute('position')
@@ -9914,13 +10063,37 @@ export function createTerrainEditModule() {
       const up = this._up || { x: 0, y: 1, z: 0 }
       const lift = 1.2
 
+      // 整平 / 下沉：笔刷圈画成「过鼠标落点的水平圆盘」——圆心就是鼠标命中的地表点，
+      // 整个圆共用一个高度，不跟着台阶 / 坑壁 / 斜坡往下弯。
+      //
+      // 这里不能把圆盘钉在目标标高上再投影：目标标高通常低于脚下地面，
+      // 同一个经纬度在低处投影到屏幕会整体错位，看起来就是鼠标在圈外、笔刷跑到别处。
+      // 改成「以当前命中点的高度作为水平面」后，圆心与鼠标像素位置严格重合；
+      // 圆盘保持水平，只随鼠标整体升降，不再贴地弯折。
+      const isFlatCursor = this._brush.mode === 'level' || this._brush.mode === 'lower'
+      const grid = this._grid
+      const hitCol = (hit.lng - grid.bounds.minLng) / grid.dLng
+      const hitRow = (hit.lat - grid.bounds.minLat) / grid.dLat
+      const hitInside =
+        hitCol >= 0 && hitCol <= grid.segments && hitRow >= 0 && hitRow <= grid.segments
+      const hitSample = isFlatCursor && hitInside ? this._sampleGrid(hitRow, hitCol) : null
+      const flatH = hitSample ? hitSample.h : null
+
       const put = (attr: any, index: number, angle: number, scale = 1) => {
         const lng = hit.lng + (Math.cos(angle) * radius * scale) / mLng
         const lat = hit.lat + (Math.sin(angle) * radius * scale) / 111319.49079327358
-        const col = (lng - this._grid.bounds.minLng) / this._grid.dLng
-        const row = (lat - this._grid.bounds.minLat) / this._grid.dLat
+        const col = (lng - grid.bounds.minLng) / grid.dLng
+        const row = (lat - grid.bounds.minLat) / grid.dLat
+        const inside = col >= 0 && col <= grid.segments && row >= 0 && row <= grid.segments
         let x: number, y: number, z: number
-        if (col >= 0 && col <= this._grid.segments && row >= 0 && row <= this._grid.segments) {
+        if (flatH != null && inside) {
+          // 取该点水平位置，再整体平移到圆心所在高度，保证整个圆盘在同一水平面
+          const s = this._sampleGrid(row, col)
+          const dh = flatH - s.h
+          x = s.x + up.x * dh
+          y = s.y + up.y * dh
+          z = s.z + up.z * dh
+        } else if (inside) {
           const s = this._sampleGrid(row, col)
           x = s.x
           y = s.y
@@ -10016,7 +10189,8 @@ export function createTerrainEditModule() {
       if (this._history.length > MAX_HISTORY) this._history.shift()
 
       this._grid.current = applyTerrainTemplate(this._grid, options)
-      this._stepHeight = options.stepHeight && options.stepHeight > 0 ? options.stepHeight : 0
+      const templateStep = options.stepHeight ?? (options.type === 'terrace' ? 6 : 0)
+      this._stepHeight = templateStep && templateStep > 0 ? templateStep : 0
       this._rebuild()
       this._emitSurfaceChange('template')
       return this
@@ -10093,6 +10267,8 @@ export function createTerrainEditModule() {
               type: step.type as never,
               depth: step.depth,
               stepHeight: step.stepHeight,
+              benchWidth: step.benchWidth,
+              slopeAngle: step.slopeAngle,
               targetHeight: step.targetHeight,
               direction: step.direction,
               startHeight: step.startHeight,
@@ -10318,7 +10494,9 @@ export function createTerrainEditModule() {
           hardness: brush.hardness,
           roughness: brush.roughness,
           maxDelta: brush.maxDelta,
-          strokeLimit: brush.strokeLimit
+          strokeLimit: brush.strokeLimit,
+          edgeFollow: brush.edgeFollow !== false,
+          cutVerticalFaces: brush.cutVerticalFaces !== false
         },
         stats: this.getStats(),
         materials: this._exportMaterials()
