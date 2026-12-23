@@ -59,7 +59,16 @@
           </span>
         </label>
         <input type="range" min="0.01" max="20" step="0.01" :value="brush.maxDelta" @input="onMaxDeltaRange" />
-        <span class="hint">下沉/抬升每级精确落差，最小 0.01 m；按住拖动保持同一深度，按住不动才逐级累加</span>
+        <span class="hint" v-if="brush.mode === 'smooth'">普通平滑不区分高差：自然坡 / 平台直接抹顺；台阶地形请改用「阶梯平滑」</span>
+        <span class="hint" v-else-if="brush.mode === 'terraceSmooth'">阶梯平滑按台阶落差识别台面层级并重建阶梯：级距 = 这里的台阶落差，用来抹平立面锯齿、拉直台阶边线。请填实际台阶高度（与开挖时用的台阶落差一致），填得远小于真实台阶时会把台面起伏误认成层级、看不出效果</span>
+        <span class="hint" v-else>下沉/抬升每级精确落差，最小 0.01 m；按住拖动保持同一深度，按住不动才逐级累加</span>
+      </div>
+
+      <div class="slider" v-if="brush.mode === 'smooth' || brush.mode === 'terraceSmooth'">
+        <label>平滑值 <b>{{ smoothPercent }}%</b></label>
+        <input type="range" min="0.05" max="1" step="0.05" v-model.number="brush.smoothness" @input="syncBrush" />
+        <span class="hint" v-if="brush.mode === 'terraceSmooth'">阶梯平滑力度：越大整平窗口与轮次越大，台阶边线越顺直、锯齿与孤立坑洼清得越彻底；松手或停下后按整条笔迹一次结算，无台阶区域自动退回普通平滑</span>
+        <span class="hint" v-else>普通平滑力度：每次落笔向邻域均值靠拢的比例，越大越平顺</span>
       </div>
 
       <div class="slider" v-if="brush.mode === 'level' || brush.mode === 'lower'">
@@ -190,9 +199,9 @@ import { defaultStatic } from '../defaultStaticConf'
 import { provide } from 'vue'
 let customLoader = null
 /** 默认观察位置：泰山一带，地形起伏明显，适合演示开挖 */
-const DEFAULT_CENTER = [117.1, 36.25]
+const DEFAULT_CENTER = [101.011947, 28.394003] // [117.1, 36.25]
 
-const TDT_KEY = '65a5f62a964c1d5b23fa81bc34147973'
+const TDT_KEY = '7eb11c0c503429878691ac917238f87f'
 const TDT_SUBDOMAINS = ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7']
 
 /**
@@ -230,7 +239,7 @@ export default {
       edgeFollow: true,
       cutVerticalFaces: true,
       activeTemplate: null,
-      brush: { mode: 'lower', radius: 10, maxDelta: 3 },
+      brush: { mode: 'lower', radius: 10, maxDelta: 3, smoothness: 0.5 },
       stats: null,
       /* 材质替换：贴图直接从本地选，不内置素材，避免仓库里塞几 MB 的图 */
       materialTileSize: 30,
@@ -256,8 +265,15 @@ export default {
         { value: 'lower', label: '下沉' },
         { value: 'raise', label: '抬升' },
         { value: 'level', label: '整平' },
-        { value: 'smooth', label: '平滑' }
+        { value: 'smooth', label: '平滑' },
+        { value: 'terraceSmooth', label: '阶梯平滑' }
       ]
+    }
+  },
+  computed: {
+    /** 平滑值以百分比显示（0.5 → 50%） */
+    smoothPercent () {
+      return Math.round((Number(this.brush.smoothness) || 0) * 100)
     }
   },
   mounted () {
@@ -449,6 +465,11 @@ export default {
       this.brush.mode = mode
       if (mode !== 'level') this.targetHeight = null
       this.syncBrush()
+      if (mode === 'smooth') {
+        this.tip = '按住拖动做普通平滑：柔化自然坡 / 平台的表面起伏；台阶地形请改用「阶梯平滑」，右键转视角'
+      } else if (mode === 'terraceSmooth') {
+        this.tip = '按住拖动做阶梯平滑：沿台阶边线拖完整一行后松手 / 停下统一结算，抹平立面锯齿、拉直台阶边线，按台阶落差重建平整棱角；右键转视角'
+      }
     },
     /** 目标高程输入：留空 = 自动（下沉取落笔处 - 台阶落差；整平取落笔处） */
     onTargetTyping (event) {
@@ -497,6 +518,7 @@ export default {
         mode: this.brush.mode,
         radius: this.brush.radius,
         maxDelta: this.brush.maxDelta,
+        smoothness: this.brush.smoothness,
         targetHeight: this.brush.mode === 'level' || this.brush.mode === 'lower' ? this.targetHeight : null,
         edgeFollow: this.edgeFollow,
         cutVerticalFaces: this.cutVerticalFaces
@@ -1019,6 +1041,7 @@ export default {
         this.brush.mode = data.brush.mode || 'lower'
         this.brush.radius = data.brush.radius || 110
         this.brush.maxDelta = data.brush.maxDelta || 3
+        if (typeof data.brush.smoothness === 'number') this.brush.smoothness = data.brush.smoothness
         if (typeof data.brush.edgeFollow === 'boolean') this.edgeFollow = data.brush.edgeFollow
         if (typeof data.brush.cutVerticalFaces === 'boolean') this.cutVerticalFaces = data.brush.cutVerticalFaces
       }

@@ -48,7 +48,7 @@ kit.terrainEdit
   .enableBrush(true) // hold LMB to dig, RMB to orbit, wheel to zoom
 ```
 
-`mode` can be `lower` / `level` (legacy alias `flatten`) / `raise` / `smooth`. `maxDelta` is the "step drop"
+`mode` can be `lower` / `level` (legacy alias `flatten`) / `raise` / `smooth` / `terraceSmooth`. `maxDelta` is the "step drop"
 (minimum `0.01` m for centimetre-level edits). Each `lower` / `raise` stroke uses the surface height at the start
 of the stroke (or the path's original surface) as reference and moves the footprint by at most the accumulated
 delta, so a `0.01` m step only moves 1 cm on slopes or existing terraces instead of cutting multi-metre walls
@@ -59,6 +59,23 @@ and lower cells stay untouched, so dragging onto lower ground never re-presses p
 Pass `targetHeight` to level the whole footprint to an absolute elevation. On flat ground the core is still a
 flat platform with a narrow wall. `lower` only moves downward and `raise` only upward, so downhill cells are
 never lifted into a rim.
+
+`smooth` is a plain neighbourhood-average smooth: `smoothness` (0~1, default `0.5`) sets how far each stroke
+moves toward the 3×3 average, ignoring height differences — good for fine bumps on natural slopes and
+platforms. On terraces it rounds the crest lines too; use `terraceSmooth` there instead.
+
+`terraceSmooth` (terrace smooth) is for existing terraces / pits: using `maxDelta` as the "step drop", it finds
+the real level of each bench from a height histogram over the brush footprint, labels the flat bench vertices by
+level, runs several passes of square-window majority voting on the label map (`smoothness` controls window size and
+pass count) and finally snaps the benches and their adjacent wall vertices back onto their level — jagged faces and
+mid-wall heights are removed, isolated bumps and pits are voted away or filled, wavy or zig-zagging step edges are
+straightened, and repeated strokes converge to a stable edge without eroding the benches, while benches stay flat
+and crests stay crisp. Where no terrace is detected it falls back to the plain smooth above and leaves non-terrace
+terrain untouched in shape. In mouse interaction it settles lazily like `level`: while dragging it only collects
+path points, and on idle / mouse-up the whole capsule swept by the stroke is recomputed once from the stroke's
+starting snapshot, so an entire step line shares one set of bench levels and one label vote instead of stamping
+a separate disc at every point; programmatic `strokeAt` calls apply the accumulated path immediately by default.
+Dig steps with `lower` / `level` first, then switch to `terraceSmooth` to tidy them up.
 
 ## Option 2 — Polygon, one shot
 

@@ -77,6 +77,8 @@ export interface TerrainPlanStep {
   flattenHeight?: number
   /** `apply`：平滑迭代次数 */
   smoothIterations?: number
+  /** `apply`：平滑值 0~1（`smooth` 模式每次迭代向邻域均值靠拢的比例） */
+  smoothness?: number
   /** `apply`：水面高度（`0~1` 相对、`>1` 绝对高程、`auto`、`null` 关掉） */
   waterLevel?: number | 'auto' | null
   /** `template`：模板类型（`pit` / `mound` / `platform` / `ramp` / `terrace`） */

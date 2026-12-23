@@ -6,6 +6,15 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.15.1 - 2026-12-23
+
+### 修复（Fixed）
+
+- ### 新增 / 变更（Added / Changed）
+  
+  - 地形编辑新增「阶梯平滑」笔刷：
+   - `TerrainEditBrushOptions.mode` 增加 `terraceSmooth`，沿整条笔迹停顿/抬笔后统一结算，按台阶落差识别台面标高整平台面、把上台面与立面相交的棱边做成 R 圆角、按低位抹平立面 V 形锯齿并保留整级台阶落差，非台阶区自动退回普通平滑（普通 `smooth` 保持 3×3 均值）。同时修复整平关闭「削切竖立面」时把之前开挖出的台阶壁一并削掉的问题，并将竖立面保护掩膜的外扩范围由 5m 收窄到 1.5m，避免窄台面整平没效果。
+
 ## 1.15.0 - 2026-12-22
 
 ### 新增 / 变更（Added / Changed）
@@ -78,7 +87,7 @@
 
 ### 修复（Fixed）
 
-- # MCP 完善多区域地形编辑支持
+- ### MCP 完善多区域地形编辑支持
   
   - `TerrainEdit.ts`
     - 类文档补充「多区域编辑」章节：区域增删切换、笔刷路由、显隐/叠放、`exportAll()` v2 与 `importData()` v1/v2 兼容说明。
@@ -93,8 +102,9 @@
     - `tests/twinScene.test.ts` 新增适配器优先采集 v2 / 退回 v1 的测试；
     - `mcp/test/tools.test.mjs` 新增多区域地形 `scene_get`、v2 校验与多区域方法索引断言；
     - `mcp/test/smoke.mjs` 索引用例扩展多区域方法检索。
-- # MCP 纳入水域编辑与地形+水域能力
-  
+
+- ### MCP 纳入水域编辑与地形+水域能力
+
   - API 文档生成（`scripts/gen-api-stubs.mjs`）
     - 为 `WaterEdit`、`TerrainWater` 补充中英文分类（水域编辑 / 地形与水域）与侧边栏排序；
     - 两个 Facade 类改用源码文件头部 JSDoc 作为类说明，替换原先泛泛的工厂注释。

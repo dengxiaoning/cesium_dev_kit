@@ -5,8 +5,10 @@ import {
   applyBrush,
   applyLevelStrokePath,
   applyLowerStrokePath,
+  applyTerraceSmoothStrokePath,
   applyLowerStrokeSegment,
   benchHeight,
+  deformTerrain,
   metersPerDegLng,
   sampleGridHeight
 } from '../src/utils/cesiumPluginsExtends/libs/terrain/terrainGrid'
@@ -1208,22 +1210,24 @@ describe('下沉笔刷（Level 式水平削平）', () => {
     }
   })
 
-  it('整平关闭削切竖立面：前一笔整平留下的残壁不算原地形立面，能被削平', () => {
-    // 斜坡 0.2/m：先开削切整平半径 25 圆盘，圆边 x≈25 留下约 5m 高的残壁（编辑产生，不在 base 中）
+  it('整平关闭削切竖立面：前一笔挖出的台阶陡壁同样受保护，不被这一笔削掉', () => {
+    // 斜坡 0.2/m：先开削切整平半径 25 圆盘，圆边 x≈25 留下约 5m 高的台阶壁（之前编辑产生）。
+    // 关闭削切后，这笔不能把前一笔挖出来的陡壁当成「非原地形残壁」削平，立面要保留；
+    // 壁前 / 落笔侧的平台仍可正常整平。
     const grid = makeGrid((x) => 1000 + x * 0.2, 600)
     const inst = makeBrushInstance(grid)
     inst.setBrush({ mode: 'level', radius: 25, maxDelta: 0.65, roughness: 0, cutVerticalFaces: true, strength: 1 })
     inst.beginStroke()
     inst.strokeAt(center.lng, center.lat, { deferLevel: true })
     inst.endStroke()
-    // 关掉削切后不应被这笔留下的残壁挡住：半径 35 罩住残壁，高侧残壁削到平台 1000
+    const wallBefore = sampleGridHeight(grid, center.lng + 25 / mLng, center.lat, { height: grid.current })!
     inst.setBrush({ cutVerticalFaces: false, radius: 35 })
     inst.beginStroke()
     inst.strokeAt(center.lng, center.lat, { deferLevel: true })
     inst.endStroke()
-    expect(
-      sampleGridHeight(grid, center.lng + 25 / mLng, center.lat, { height: grid.current })
-    ).toBeLessThanOrEqual(1000.2)
+    const wallAfter = sampleGridHeight(grid, center.lng + 25 / mLng, center.lat, { height: grid.current })!
+    expect(wallBefore).toBeGreaterThan(1002)
+    expect(wallAfter).toBeGreaterThan(1002)
   })
 
   it('整平自动目标面沿路径拟合：多次拖动穿过低洼也不会把两侧平台削成沟', () => {
@@ -1517,5 +1521,685 @@ describe('buildContourSegments 局部扫描', () => {
         expect(seg[k + 1]).toBeLessThanOrEqual(bounds.maxCol + 1)
       }
     }
+  })
+})
+
+describe('平滑与阶梯平滑笔刷', () => {
+  /** 逐顶点细碎噪点（波长与格距同量级） */
+  const fineNoise = (x: number, y: number) => Math.sin(x * 0.9) * 0.35 + Math.cos(y * 1.1) * 0.25
+  /** 振幅更小的细噪点（用于 4m 级细网格的台阶测试） */
+  const gentleNoise = (x: number, y: number) => Math.sin(x * 0.9) * 0.16 + Math.cos(y * 1.1) * 0.12
+
+  /** 顶点相对笔心的平面偏移（米） */
+  function vertexOffset(grid: ReturnType<typeof makeGrid>, i: number) {
+    const row = (i / grid.stride) | 0
+    const col = i - row * grid.stride
+    return {
+      x: (grid.bounds.minLng + col * grid.dLng - center.lng) * mLng,
+      y: (grid.bounds.minLat + row * grid.dLat - center.lat) * 111320
+    }
+  }
+
+  /** 圆内（按半径比例）高度的均方根起伏：衡量噪点被抹平了多少 */
+  function rmsInCircle(grid: ReturnType<typeof makeGrid>, radius: number, frac = 0.7) {
+    let sum = 0
+    let sumSq = 0
+    let count = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const { x, y } = vertexOffset(grid, i)
+      if (Math.hypot(x, y) > radius * frac) continue
+      sum += grid.current[i]
+      sumSq += grid.current[i] * grid.current[i]
+      count++
+    }
+    if (!count) return 0
+    const mean = sum / count
+    return Math.sqrt(Math.max(0, sumSq / count - mean * mean))
+  }
+
+  /** 圆内相对参考平面的均方根残差 */
+  function rmsFromPlane(
+    grid: ReturnType<typeof makeGrid>,
+    radius: number,
+    frac: number,
+    plane: (x: number, y: number) => number
+  ) {
+    let sum = 0
+    let count = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const { x, y } = vertexOffset(grid, i)
+      if (Math.hypot(x, y) > radius * frac) continue
+      const d = grid.current[i] - plane(x, y)
+      sum += d * d
+      count++
+    }
+    return Math.sqrt(sum / Math.max(1, count))
+  }
+
+  /** 3m 台阶地形：x < 0 是 1000m 平台，x >= 0 是 1003m 平台，两侧都带细碎噪点 */
+  const terraceAt = (x: number, y: number) => (x < 0 ? 1000 : 1003) + fineNoise(x, y)
+
+  /** 台阶两侧相邻两列（沿 y 取平均）的高差：衡量棱线有没有被磨平 */
+  function stepJump(grid: ReturnType<typeof makeGrid>, radius: number) {
+    const stride = grid.stride
+    const colRight = Math.round((center.lng - grid.bounds.minLng) / grid.dLng)
+    const colLeft = colRight - 1
+    let sum = 0
+    let count = 0
+    for (let row = 0; row < stride; row++) {
+      const y = (grid.bounds.minLat + row * grid.dLat - center.lat) * 111320
+      if (Math.abs(y) > radius * 0.7) continue
+      const iLeft = row * stride + colLeft
+      const iRight = row * stride + colRight
+      if (!grid.inside[iLeft] || !grid.inside[iRight]) continue
+      sum += grid.current[iRight] - grid.current[iLeft]
+      count++
+    }
+    return sum / Math.max(1, count)
+  }
+
+  /** 台面 / 坡面里的噪点起伏（各自相对所属平台的均方根） */
+  function terraceNoiseRms(grid: ReturnType<typeof makeGrid>, radius: number) {
+    let left = 0
+    let leftN = 0
+    let right = 0
+    let rightN = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const { x, y } = vertexOffset(grid, i)
+      if (Math.hypot(x, y) > radius * 0.7) continue
+      const dev = grid.current[i] - (x < 0 ? 1000 : 1003)
+      if (x < 0) {
+        left += dev * dev
+        leftN++
+      } else {
+        right += dev * dev
+        rightN++
+      }
+    }
+    return Math.sqrt(left / Math.max(1, leftN) + right / Math.max(1, rightN))
+  }
+
+  /** 核心区内不落在 1000 / 1003 两个台面标高上的顶点数（σ 容忍 0.2m 的簇心偏移） */
+  function offLevelCount(grid: ReturnType<typeof makeGrid>, radius: number, frac = 0.8) {
+    let off = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const { x, y } = vertexOffset(grid, i)
+      if (Math.hypot(x, y) > radius * frac) continue
+      const h = grid.current[i]
+      const nearLow = h > 999.8 && h < 1000.2
+      const nearHigh = h > 1002.8 && h < 1003.2
+      if (!nearLow && !nearHigh) off++
+    }
+    return off
+  }
+
+  /** 核心区里（含台阶）最大的相邻高差：检验棱线仍是整级陡坎，而不是被摊成缓坡 */
+  function maxEdgeDiffInCircle(grid: ReturnType<typeof makeGrid>, radius: number, frac = 0.85) {
+    let maxDiff = 0
+    const r2 = (radius * frac) ** 2
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const row = (i / grid.stride) | 0
+      const col = i - row * grid.stride
+      const { x, y } = vertexOffset(grid, i)
+      if (x * x + y * y > r2) continue
+      const right = i + 1
+      if (col + 1 < grid.stride && grid.inside[right]) {
+        const { x: xr } = vertexOffset(grid, right)
+        if (xr * xr + y * y <= r2) {
+          maxDiff = Math.max(maxDiff, Math.abs(grid.current[right] - grid.current[i]))
+        }
+      }
+      const down = i + grid.stride
+      if (row + 1 < grid.stride && grid.inside[down]) {
+        const { y: yd } = vertexOffset(grid, down)
+        if (x * x + yd * yd <= r2) {
+          maxDiff = Math.max(maxDiff, Math.abs(grid.current[down] - grid.current[i]))
+        }
+      }
+    }
+    return maxDiff
+  }
+
+  /** 沿每一行找出台阶分界线位置（列号，含小数；低台 → 高台的过渡中点），只取 |y| <= yMax 的行 */
+  function boundaryPositions(grid: ReturnType<typeof makeGrid>, yMax: number) {
+    const out: number[] = []
+    const stride = grid.stride
+    const centerCol = Math.round((center.lng - grid.bounds.minLng) / grid.dLng)
+    const centerRow = Math.round((center.lat - grid.bounds.minLat) / grid.dLat)
+    const rowSpan = Math.floor(yMax / (grid.dLat * 111320))
+    for (let row = centerRow - rowSpan; row <= centerRow + rowSpan; row++) {
+      let found = NaN
+      for (let col = centerCol - 16; col < centerCol + 16; col++) {
+        const i = row * stride + col
+        const j = i + 1
+        if (!grid.inside[i] || !grid.inside[j]) continue
+        const a = grid.current[i]
+        const b = grid.current[j]
+        if (a < 1001.5 && b > 1001.5) {
+          found = col + (1001.5 - a) / (b - a)
+          break
+        }
+      }
+      if (!Number.isNaN(found)) out.push(found)
+    }
+    return out
+  }
+
+  function meanAbsDelta(values: number[]) {
+    let sum = 0
+    for (let k = 1; k < values.length; k++) sum += Math.abs(values[k] - values[k - 1])
+    return sum / Math.max(1, values.length - 1)
+  }
+
+  function stdDev(values: number[]) {
+    if (!values.length) return 0
+    const mean = values.reduce((a, b) => a + b, 0) / values.length
+    const v = values.reduce((a, b) => a + (b - mean) * (b - mean), 0) / values.length
+    return Math.sqrt(v)
+  }
+
+  type BrushOpts = Partial<Parameters<typeof applyBrush>[1]> & { radius?: number }
+
+  const brushOnce = (
+    grid: ReturnType<typeof makeGrid>,
+    mode: 'smooth' | 'terraceSmooth',
+    options: BrushOpts = {}
+  ) =>
+    applyBrush(grid, {
+      mode,
+      lng: center.lng,
+      lat: center.lat,
+      radius: 80,
+      maxDelta: 3,
+      hardness: 0.9,
+      roughness: 0,
+      smoothness: 0.6,
+      ...options
+    })
+  const smoothOnce = (grid: ReturnType<typeof makeGrid>, options: BrushOpts = {}) =>
+    brushOnce(grid, 'smooth', options)
+  const terraceOnce = (grid: ReturnType<typeof makeGrid>, options: BrushOpts = {}) =>
+    brushOnce(grid, 'terraceSmooth', options)
+
+  it('普通平滑：平滑值控制单次力度，0 原地不动，值越大噪点抹得越平', () => {
+    const flatNoisy = (x: number, y: number) => 1000 + fineNoise(x, y)
+    const radius = 80
+    const base = makeGrid(flatNoisy)
+    const initial = rmsInCircle(base, radius)
+    expect(initial).toBeGreaterThan(0.2)
+
+    const run = (smoothness: number) => {
+      const grid = makeGrid(flatNoisy)
+      for (let k = 0; k < 10; k++) smoothOnce(grid, { radius, smoothness })
+      return rmsInCircle(grid, radius)
+    }
+
+    // 平滑值 0：一次都不能改
+    const zeroGrid = makeGrid(flatNoisy)
+    const zeroImpact = smoothOnce(zeroGrid, { radius, smoothness: 0 })
+    expect(zeroImpact!.changed).toBe(0)
+    expect(rmsInCircle(zeroGrid, radius)).toBeCloseTo(initial, 10)
+
+    const rLow = run(0.2)
+    const rMid = run(0.5)
+    const rHigh = run(1)
+    expect(rLow).toBeLessThan(initial * 0.9)
+    expect(rMid).toBeLessThan(rLow)
+    expect(rHigh).toBeLessThan(rMid)
+  })
+
+  it('普通平滑对台阶同样生效：3x3 均值会把棱线柔化（不再「平滑没反应」）', () => {
+    const cleanStep = (x: number) => (x < 0 ? 1000 : 1003)
+    const radius = 60
+    const grid = makeGrid(cleanStep)
+    const impact = smoothOnce(grid, { radius, smoothness: 0.8 })
+    expect(impact!.changed).toBeGreaterThan(0)
+    // 普通平滑不区分高差：棱线附近被两个台面的均值拉出中间高度 → 棱角被柔化
+    let intermediate = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const { x, y } = vertexOffset(grid, i)
+      if (Math.hypot(x, y) > radius * 0.8) continue
+      const h = grid.current[i]
+      if (h > 1000.2 && h < 1002.8) intermediate++
+    }
+    expect(intermediate).toBeGreaterThan(0)
+
+    // 平滑值 0：不改动任何顶点
+    const zeroGrid = makeGrid(cleanStep)
+    const beforeZero = new Float32Array(zeroGrid.current)
+    const zeroImpact = smoothOnce(zeroGrid, { radius, smoothness: 0 })
+    expect(zeroImpact!.changed).toBe(0)
+    for (let i = 0; i < zeroGrid.vertexCount; i++) expect(zeroGrid.current[i]).toBe(beforeZero[i])
+  })
+
+  it('笔刷硬边界仍然成立：平滑与阶梯平滑都不会写到半径之外', () => {
+    for (const mode of ['smooth', 'terraceSmooth'] as const) {
+      const radius = 60
+      const grid = makeGrid(terraceAt)
+      const before = new Float32Array(grid.current)
+      for (let k = 0; k < 12; k++) brushOnce(grid, mode, { radius, smoothness: 1 })
+      let leaked = 0
+      for (let i = 0; i < grid.vertexCount; i++) {
+        const { x, y } = vertexOffset(grid, i)
+        if (Math.hypot(x, y) <= radius + 1e-6) continue
+        if (Math.abs(grid.current[i] - before[i]) > 1e-9) leaked++
+      }
+      expect(leaked).toBe(0)
+    }
+  })
+
+  it('deformTerrain smooth 传 stepHeight：整片平滑同样保留台阶棱角', () => {
+    const radius = 80
+    const grid = makeGrid(terraceAt)
+    const noiseBefore = terraceNoiseRms(grid, radius)
+    const jumpBefore = stepJump(grid, radius)
+    for (let k = 0; k < 3; k++) {
+      grid.current = deformTerrain(grid, {
+        mode: 'smooth',
+        smoothIterations: 3,
+        smoothness: 0.85,
+        stepHeight: 3
+      })
+    }
+    expect(terraceNoiseRms(grid, radius)).toBeLessThan(noiseBefore * 0.7)
+    const jumpAfter = stepJump(grid, radius)
+    expect(jumpBefore).toBeGreaterThan(2.6)
+    expect(Math.abs(jumpAfter - 3)).toBeLessThan(0.2)
+    expect(jumpAfter).toBeGreaterThan(2.75)
+    // 平滑值 0 时不改动高度
+    const grid2 = makeGrid(terraceAt)
+    const before2 = new Float32Array(grid2.current)
+    const same = deformTerrain(grid2, { mode: 'smooth', smoothIterations: 3, smoothness: 0, stepHeight: 3 })
+    let diff = 0
+    for (let i = 0; i < same.length; i++) diff = Math.max(diff, Math.abs(same[i] - before2[i]))
+    expect(diff).toBeLessThan(1e-6)
+  })
+
+  it('阶梯平滑：抹平台面噪点与坑洼，核心区回到台面标高，级间仍是完整 3m 陡坎', () => {
+    const radius = 80
+    const grid = makeGrid(terraceAt)
+    const noiseBefore = terraceNoiseRms(grid, radius)
+    expect(noiseBefore).toBeGreaterThan(0.2)
+    expect(offLevelCount(grid, radius)).toBeGreaterThan(0)
+
+    for (let k = 0; k < 12; k++) terraceOnce(grid, { radius, smoothness: 0.8 })
+
+    // 台面噪点被抹平：核心区每个顶点都吸附到台面标高，没有中间高度（立面锯齿消失）
+    expect(offLevelCount(grid, radius)).toBe(0)
+    expect(terraceNoiseRms(grid, radius)).toBeLessThan(0.1)
+    // 棱线两侧仍是一整级台阶（≈3m），而不是被摊成缓坡
+    const jumpAfter = stepJump(grid, radius)
+    expect(jumpAfter).toBeGreaterThan(2.85)
+    expect(Math.abs(jumpAfter - 3)).toBeLessThan(0.15)
+    // 棱线仍然是一格高的陡坎
+    expect(maxEdgeDiffInCircle(grid, radius)).toBeGreaterThan(2.75)
+  })
+
+  it('阶梯平滑：锯齿状台阶边线被抹顺（交错的高频锯齿被抹平）', () => {
+    // 细网格（480 段，≈4m/格）：每一行台阶边线左右交错 ±1 格，形成锯齿立面
+    const cell = (1800 * 1.06) / 480
+    const sawEdge = (y: number) => (Math.round(y / cell) % 2 === 0 ? cell : -cell)
+    const sawTerrace = (x: number, y: number) => (x < sawEdge(y) ? 1000 : 1003) + gentleNoise(x, y)
+    const radius = 80
+    const grid = makeGrid(sawTerrace, 480)
+
+    const before = boundaryPositions(grid, 55)
+    expect(before.length).toBeGreaterThan(20)
+    const roughBefore = meanAbsDelta(before)
+    expect(roughBefore).toBeGreaterThan(0.6)
+
+    for (let k = 0; k < 16; k++) terraceOnce(grid, { radius, smoothness: 0.8 })
+
+    const after = boundaryPositions(grid, 55)
+    expect(after.length).toBeGreaterThan(20)
+    const roughAfter = meanAbsDelta(after)
+    // 逐格交错的锯齿被抹掉：相邻行的分界位置基本对齐
+    expect(roughAfter).toBeLessThan(roughBefore * 0.35)
+    // 仍然是两级台面 + 完整一级台阶
+    expect(offLevelCount(grid, radius)).toBe(0)
+    expect(maxEdgeDiffInCircle(grid, radius)).toBeGreaterThan(2.7)
+  })
+
+  it('阶梯平滑：弯曲台阶边线被拉直，棱线两侧仍保持整级落差', () => {
+    const radius = 100
+    const wavy = (x: number, y: number) => (x < 8 * Math.sin((2 * Math.PI * y) / 84) ? 1000 : 1003)
+    const grid = makeGrid(wavy, 480)
+
+    const before = boundaryPositions(grid, 70)
+    expect(before.length).toBeGreaterThan(20)
+    const stdBefore = stdDev(before)
+    expect(stdBefore).toBeGreaterThan(0.8)
+
+    for (let k = 0; k < 16; k++) terraceOnce(grid, { radius, smoothness: 0.9 })
+
+    const after = boundaryPositions(grid, 70)
+    expect(after.length).toBeGreaterThan(20)
+    const stdAfter = stdDev(after)
+    // 弯曲的台阶边线被拉直：分界线位置的标准差大幅下降
+    expect(stdAfter).toBeLessThan(stdBefore * 0.4)
+    // 台面保持平整、棱线仍是一整级陡坎
+    expect(offLevelCount(grid, radius)).toBe(0)
+    expect(maxEdgeDiffInCircle(grid, radius)).toBeGreaterThan(2.7)
+  })
+
+  it('阶梯平滑不制造新极值：单次吸附位移不超过一级台阶，不会在坡上拔出高墙', () => {
+    // 真实感场景：0.42 坡率的山坡上用下沉笔刷挖出两级台面（台面之间是陡坎），再用阶梯平滑沿台阶刷。
+    // 每刷一笔，任何顶点相对刷前的高度变化都不能超过 ~1 级台阶（这里 0.85m）——早先层级识别偏大 +
+    // 吸附集过宽时，坡面顶点会被吸到远处台面标高，单笔抬升 / 下切好几米，形成突出来的高墙。
+    const hill = (x: number, y: number) =>
+      1000 + 0.42 * x + 0.04 * y + 1.8 * Math.sin(x * 0.05 + 0.4) + 0.9 * Math.cos(y * 0.06) +
+      0.2 * Math.sin(x * 0.9) + 0.16 * Math.cos(y * 1.1)
+    const grid = makeGrid(hill, 600)
+    const carve = (xAt: number) => {
+      const pts: Array<{ lng: number; lat: number }> = []
+      for (let y = -120; y <= 120; y += 5) pts.push({ lng: center.lng + xAt / mLng, lat: center.lat + y / 111320 })
+      applyLowerStrokePath(grid, { points: pts, radius: 8, depth: 1.6, edgeFollow: true, strokeBase: null })
+    }
+    const step = 0.85
+    const smoothPts: Array<{ lng: number; lat: number }> = []
+    for (let y = -60; y <= 60; y += 4) smoothPts.push({ lng: center.lng, lat: center.lat + y / 111320 })
+    // 记录已经刷过的范围，只看刷前 / 刷后的同一点差值
+    const runStroke = () => {
+      const before = new Float32Array(grid.current)
+      applyTerraceSmoothStrokePath(grid, {
+        points: smoothPts,
+        radius: 10,
+        smoothness: 0.6,
+        maxDelta: step,
+        hardness: 0.9,
+        strokeBase: null
+      })
+      let maxUp = 0
+      let maxDown = 0
+      for (let i = 0; i < grid.vertexCount; i++) {
+        const d = grid.current[i] - before[i]
+        if (d > 0) maxUp = Math.max(maxUp, d)
+        else maxDown = Math.max(maxDown, -d)
+      }
+      return { maxUp, maxDown }
+    }
+    carve(-8)
+    carve(6)
+    for (let k = 0; k < 3; k++) {
+      const { maxUp, maxDown } = runStroke()
+      expect(maxUp).toBeLessThan(step * 1.3)
+      expect(maxDown).toBeLessThan(step * 1.3)
+    }
+  })
+
+  it('阶梯平滑在非台阶地形自动退回普通平滑：不制造台阶层级', () => {
+    const plane = (x: number, y: number) => 1000 + 0.12 * x + 0.06 * y
+    const slope = (x: number, y: number) => plane(x, y) + fineNoise(x, y)
+    const radius = 80
+    const grid = makeGrid(slope)
+    const rmsBefore = rmsFromPlane(grid, radius, 0.7, plane)
+    expect(rmsBefore).toBeGreaterThan(0.15)
+    const maxEdgeBefore = maxEdgeDiffInCircle(grid, radius)
+
+    for (let k = 0; k < 8; k++) terraceOnce(grid, { radius, smoothness: 0.6 })
+
+    // 自然坡面被普通模糊平滑：噪点残差下降
+    const rmsAfter = rmsFromPlane(grid, radius, 0.7, plane)
+    expect(rmsAfter).toBeLessThan(rmsBefore * 0.6)
+    // 没有被吸附成固定标高的台阶：坡度连续，且没有凭空出现更大的陡坎
+    const heights = new Set<number>()
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const { x, y } = vertexOffset(grid, i)
+      if (Math.hypot(x, y) > radius * 0.7) continue
+      heights.add(Math.round(grid.current[i] * 100))
+    }
+    expect(heights.size).toBeGreaterThan(50)
+    expect(maxEdgeDiffInCircle(grid, radius)).toBeLessThanOrEqual(maxEdgeBefore + 1e-3)
+  })
+
+  it('TerrainEdit 支持 terraceSmooth 模式并透传平滑值', () => {
+    const radius = 60
+    const grid = makeGrid(terraceAt)
+    const inst = makeBrushInstance(grid)
+    inst.setBrush({ mode: 'terraceSmooth', radius, maxDelta: 3, roughness: 0, smoothness: 0.8 })
+    expect(inst.getBrush().mode).toBe('terraceSmooth')
+    expect(inst.getBrush().smoothness).toBeCloseTo(0.8, 6)
+
+    const noiseBefore = terraceNoiseRms(grid, radius)
+    inst.beginStroke()
+    inst.strokeAt(center.lng, center.lat)
+    inst.endStroke()
+    // 一次落笔就抹掉了台面噪点（不用像普通平滑那样来回刷很多遍）
+    expect(terraceNoiseRms(grid, radius)).toBeLessThan(noiseBefore * 0.6)
+
+    // 不传 smoothness 时保留旧值
+    inst.setBrush({ radius })
+    expect(inst.getBrush().smoothness).toBeCloseTo(0.8, 6)
+    expect(inst.getBrush().mode).toBe('terraceSmooth')
+  })
+
+  it('阶梯平滑：多层起伏台面能认出真实标高、单笔不跨层，重复拖刷后收敛', () => {
+    // 三层同心台面，每层带明显起伏（约 ±0.3 级台阶），模拟「坑洼的台阶」
+    const step = 3
+    const bumpy = (x: number, y: number) =>
+      0.45 *
+      (Math.sin(x * 0.035 + 0.4) * 0.9 + Math.sin(y * 0.045 + 1.1) * 0.7 + Math.sin((x + y) * 0.06) * 0.35)
+    const tiered = (x: number, y: number) => {
+      const r = Math.hypot(x, y)
+      const base = r < 30 ? 994 : r < 60 ? 997 : 1000
+      return base + bumpy(x, y)
+    }
+    const grid = makeGrid(tiered, 360)
+    const radius = 85
+    const before = new Float32Array(grid.current)
+    // 第一轮（单笔）落笔后：每个顶点必须落在 994 / 997 / 1000 三层真实标高附近，不能被噪声带偏成假标高
+    terraceOnce(grid, { radius, smoothness: 0.85, maxDelta: step })
+    let maxSingleMove = 0
+    let onTrueLevel = 0
+    let total = 0
+    const counts = [0, 0, 0]
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const { x, y } = vertexOffset(grid, i)
+      if (Math.hypot(x, y) > radius * 0.85) continue
+      total++
+      const h = grid.current[i]
+      maxSingleMove = Math.max(maxSingleMove, Math.abs(h - before[i]))
+      const dists = [Math.abs(h - 994), Math.abs(h - 997), Math.abs(h - 1000)]
+      const best = Math.min(...dists)
+      const nearest = dists.indexOf(best)
+      if (best < 0.55) {
+        onTrueLevel++
+        counts[nearest]++
+      }
+    }
+    expect(total).toBeGreaterThan(20)
+    // 大部分核心区顶点吸附到三层真实标高之一（而不是 999.8 这类被噪声拉偏的假标高）
+    expect(onTrueLevel / total).toBeGreaterThan(0.9)
+    // 三层台面都存在
+    expect(counts.every((c) => c > 5)).toBe(true)
+    // 单笔任何顶点位移不超过一级台阶（旧实现会出现 ~2 级台阶的跨层跳变）
+    expect(maxSingleMove).toBeLessThanOrEqual(step * 1.05)
+
+    // 继续重复落笔：高度图不再出现跨层跳变，最大改动量逐轮收敛到很小
+    let maxChange = Infinity
+    for (let k = 0; k < 5; k++) {
+      const prev = new Float32Array(grid.current)
+      terraceOnce(grid, { radius, smoothness: 0.85, maxDelta: step })
+      let maxD = 0
+      for (let i = 0; i < grid.vertexCount; i++) {
+        maxD = Math.max(maxD, Math.abs(grid.current[i] - prev[i]))
+      }
+      maxChange = maxD
+    }
+    expect(maxChange).toBeLessThan(step * 0.05)
+    // 仍然保持三层陡坎（没有被反复刷塌 / 磨圆）
+    expect(maxEdgeDiffInCircle(grid, radius, 0.8)).toBeGreaterThan(step * 0.9)
+  })
+
+  it('阶梯平滑：圆形台面沿台阶边反复拖刷不会被侵蚀（边线稳定）', () => {
+    const step = 3
+    const noise = (x: number, y: number) => Math.sin(x * 0.5) * 0.2 + Math.cos(y * 0.6) * 0.18
+    const radiusPit = 90
+    const disk = (x: number, y: number) => (Math.hypot(x, y) < radiusPit ? 1000 : 1003) + noise(x, y)
+    const grid = makeGrid(disk, 240)
+    const countLow = () => {
+      let c = 0
+      for (let i = 0; i < grid.vertexCount; i++) {
+        const { x, y } = vertexOffset(grid, i)
+        if (Math.hypot(x, y) < radiusPit * 1.6 && grid.current[i] < 1001.5) c++
+      }
+      return c
+    }
+    const before = countLow()
+    const radius = 60
+    for (let round = 0; round < 3; round++) {
+      for (let t = 0; t <= 8; t++) {
+        const ang = (-24 + t * 6) * (Math.PI / 180)
+        applyBrush(grid, {
+          mode: 'terraceSmooth',
+          lng: center.lng + (radiusPit * Math.cos(ang)) / mLng,
+          lat: center.lat + (radiusPit * Math.sin(ang)) / 111320,
+          radius,
+          maxDelta: step,
+          hardness: 0.9,
+          roughness: 0,
+          smoothness: 0.85
+        })
+      }
+    }
+    const after = countLow()
+    // 圆形台面面积稳定：不被一轮轮啃小（允许边线规整带来的小比例变化）
+    expect(Math.abs(after - before) / before).toBeLessThan(0.08)
+  })
+
+  it('阶梯平滑：台面上的孤立小坑被邻域多数填平（小连通块不参与面积配平）', () => {
+    const step = 3
+    // 外圈低台面（r 105~140）保证两级标高都被识别；中心 r<16 是一个孤立小坑，落一级（997）
+    const pitted = (x: number, y: number) => {
+      const r = Math.hypot(x, y)
+      if (r < 16) return 997
+      if (r > 105 && r < 140) return 997
+      return 1000
+    }
+    const grid = makeGrid(pitted, 360)
+    const radius = 85
+    for (let k = 0; k < 2; k++) terraceOnce(grid, { radius, smoothness: 0.85, maxDelta: step })
+    let pitVertices = 0
+    let filled = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const { x, y } = vertexOffset(grid, i)
+      if (Math.hypot(x, y) > 10) continue
+      pitVertices++
+      if (Math.abs(grid.current[i] - 1000) < 0.5) filled++
+    }
+    expect(pitVertices).toBeGreaterThan(3)
+    expect(filled).toBe(pitVertices)
+  })
+
+  it('阶梯平滑路径 API：整条轨迹一次结算，胶囊内统一标高、弯曲台阶边线被拉直，重复调用收敛', () => {
+    const step = 3
+    // 一条沿 y 方向蜿蜒的台阶边线（2m 级锯齿 + 0.7m 级抖动），两侧台面带 0.25m 坑洼
+    const edgeX = (y: number) => 2.0 * Math.sin(y * 0.16) + 0.8 * Math.sin(y * 0.41)
+    const rough = (x: number, y: number) =>
+      0.25 * (Math.sin(x * 0.23 + y * 0.11) + Math.cos(y * 0.19 - x * 0.07))
+    const terrain = (x: number, y: number) =>
+      (x > edgeX(y) ? 1000 : 997) + rough(x, y)
+    const grid = makeGrid(terrain, 300)
+    const radius = 30
+    const pts: Array<{ lng: number; lat: number }> = []
+    for (let y = -72; y <= 72; y += 6) {
+      pts.push({ lng: center.lng, lat: center.lat + y / 111320 })
+    }
+    const run = () =>
+      applyTerraceSmoothStrokePath(grid, {
+        points: pts,
+        radius,
+        smoothness: 0.85,
+        maxDelta: step,
+        hardness: 0.9,
+        strokeBase: null
+      })
+    // 按行求台阶跨线位置，衡量边线摆动幅度
+    const edgeStd = () => {
+      const stride = grid.stride
+      const row0 = Math.round((center.lat - 60 / 111320 - grid.bounds.minLat) / grid.dLat)
+      const row1 = Math.round((center.lat + 60 / 111320 - grid.bounds.minLat) / grid.dLat)
+      const c0 = Math.round((center.lng - 12 / mLng - grid.bounds.minLng) / grid.dLng)
+      const c1 = Math.round((center.lng + 12 / mLng - grid.bounds.minLng) / grid.dLng)
+      const positions: number[] = []
+      for (let row = row0; row <= row1; row++) {
+        let cross = NaN
+        for (let col = c0; col < c1; col++) {
+          const a = grid.current[row * stride + col]
+          const b = grid.current[row * stride + col + 1]
+          if ((a < 998.5) !== (b < 998.5)) {
+            const t = (998.5 - a) / (b - a)
+            cross = (col + t) * grid.dLng * mLng
+            break
+          }
+        }
+        if (Number.isFinite(cross)) positions.push(cross)
+      }
+      if (positions.length < 4) return Infinity
+      const mean = positions.reduce((a, b) => a + b, 0) / positions.length
+      return Math.sqrt(positions.reduce((a, b) => a + (b - mean) * (b - mean), 0) / positions.length)
+    }
+    const edgeBefore = edgeStd()
+    expect(edgeBefore).toBeGreaterThan(2)
+    const impact = run()
+    expect(impact).not.toBeNull()
+    expect(impact!.changed).toBeGreaterThan(200)
+    // 胶囊核心区全部吸附到两级真实标高，不残留中间高度
+    let coreTotal = 0
+    let snapped = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const { x, y } = vertexOffset(grid, i)
+      if (Math.abs(y) > 60 || Math.abs(x) > radius * 0.6) continue
+      coreTotal++
+      if (Math.abs(grid.current[i] - 997) < 0.5 || Math.abs(grid.current[i] - 1000) < 0.5) snapped++
+    }
+    expect(coreTotal).toBeGreaterThan(50)
+    expect(snapped / coreTotal).toBeGreaterThan(0.97)
+    // 锯齿边线被拉直：跨线位置的摆动幅度收敛（格距 6m 下波浪幅度为亚格距，允许有限收敛）
+    expect(edgeStd()).toBeLessThan(edgeBefore * 0.93)
+    // 整级台阶仍然清晰保留，没有被糊成斜坡
+    expect(maxEdgeDiffInCircle(grid, radius, 0.5)).toBeGreaterThan(step * 0.9)
+    // 同一路径重复调用几乎不再改动（幂等收敛）
+    const prev = new Float32Array(grid.current)
+    run()
+    let maxD = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      maxD = Math.max(maxD, Math.abs(grid.current[i] - prev[i]))
+    }
+    expect(maxD).toBeLessThan(step * 0.05)
+  })
+
+  it('阶梯平滑在 TerrainEdit 中延迟到停笔 / 抬笔统一结算：拖动中不落地，endStroke 一次成型', () => {
+    const step = 3
+    const grid = makeGrid(
+      (x, y) => (x < 0 ? 997 : 1000) + 0.35 * Math.sin(x * 0.3) + 0.25 * Math.cos(y * 0.25),
+      240
+    )
+    const inst = makeBrushInstance(grid)
+    inst.setBrush({ mode: 'terraceSmooth', radius: 32, maxDelta: step, roughness: 0, smoothness: 0.85 })
+    const before = new Float32Array(grid.current)
+    inst.beginStroke()
+    for (let y = -50; y <= 50; y += 10) {
+      inst.strokeAt(center.lng, center.lat + y / 111320, { deferLevel: true })
+    }
+    // 拖动过程中（只记点）高度场完全不变
+    let changedDuring = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      if (Math.abs(grid.current[i] - before[i]) > 1e-6) changedDuring++
+    }
+    expect(changedDuring).toBe(0)
+    inst.endStroke()
+    let changedAfter = 0
+    let missSnap = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      if (Math.abs(grid.current[i] - before[i]) > 1e-4) changedAfter++
+      const { x, y } = vertexOffset(grid, i)
+      if (Math.abs(x) <= 15 && Math.abs(y) <= 40) {
+        const ok = Math.abs(grid.current[i] - 997) < 0.5 || Math.abs(grid.current[i] - 1000) < 0.5
+        if (!ok) missSnap++
+      }
+    }
+    expect(changedAfter).toBeGreaterThan(80)
+    expect(missSnap).toBe(0)
   })
 })

@@ -10,6 +10,7 @@ import {
   applyBrush,
   applyLevelStrokePath,
   applyLowerStrokePath,
+  applyTerraceSmoothStrokePath,
   brushCenterHeight,
   buildContourSegments,
   buildGridFromHeightField,
@@ -610,6 +611,17 @@ export interface TerrainEditBrushOptions {
   /** 平整核心占半径的比例 0~1，默认 0.9：平台几乎铺满笔刷，边缘只留一圈窄立面 */
   hardness?: number
   /**
+   * 平滑值 0~1，默认 0.5（对 `smooth` 与 `terraceSmooth` 生效）。
+   *
+   * - `smooth`（普通平滑）：每次落笔向 3x3 邻域均值靠拢的比例，0 不动、1 一步靠拢到位；
+   *   不区分高差，自然坡 / 平台能直接用，在台阶上会把棱角磨圆。
+   * - `terraceSmooth`（阶梯平滑）：按 `maxDelta`（台阶落差）识别各层台面标高，把台面顶点归层后
+   *   对层级图做方窗多数表决（窗口 / 轮次随 `smoothness` 增大）再整平吸附回台面标高 ——
+   *   抹平立面锯齿、填平孤立坑洼、理顺弯曲交错的台阶边线，反复拖刷收敛且不侵蚀台面；
+   *   非台阶区域自动退回普通平滑。
+   */
+  smoothness?: number
+  /**
    * 坑口不规则度 0~1，默认 0.28。
    *
    * 用世界坐标的值噪声轻微掰动有效半径，让边界不是圆规画出来的。
@@ -853,7 +865,8 @@ export interface TerrainStrokeOptions {
   /** 路由方式，默认 `'active'`（只写活动区域） */
   mode?: TerrainStrokeRouteMode
   /**
-   * 只记录轨迹点、暂不施加（仅整平模式使用）：等鼠标移动停下 / 抬笔时再统一取点执行。
+   * 只记录轨迹点、暂不施加（仅整平 / 阶梯平滑使用）：等鼠标移动停下 / 抬笔时，
+   * 再把整条轨迹一次性结算（整平按路径拟合平面，阶梯平滑按整条胶囊统一识别台面层级）。
    * 常规程序化调用不需要传，默认立即施加。
    */
   deferLevel?: boolean
@@ -2087,6 +2100,7 @@ export function createTerrainEditModule() {
       radius: 110,
       strength: 1,
       hardness: 0.9,
+      smoothness: 0.5,
       roughness: 0.28,
       maxDelta: 3,
       strokeLimit: 0,
@@ -2111,6 +2125,9 @@ export function createTerrainEditModule() {
     // 整平延迟结算：鼠标移动期间只收集轨迹点，停下 / 抬笔后再统一执行一次
     this._levelPending = false
     this._levelLastPoint = null
+    // 阶梯平滑同样延迟到停下 / 抬笔：整条轨迹胶囊一次结算，避免逐点叠圆章把台面刷碎
+    this._smoothPending = false
+    this._smoothLastPoint = null
     // 本笔起始高度快照，仅用于「一笔 = 一步撤销」（= 活动区域那一条的 base）
     this._strokeBase = null
     // 多区域一笔（M3）：regionId → { grid, base, target, dirty, rect, autoTarget }
@@ -8609,6 +8626,8 @@ export function createTerrainEditModule() {
         radius: Math.max(1, options.radius ?? b.radius),
         strength: Math.min(1, Math.max(0.01, options.strength ?? b.strength)),
         hardness: Math.min(0.95, Math.max(0, options.hardness ?? b.hardness)),
+        // 平滑值 0~1：普通平滑为单次靠拢比例；阶梯平滑为多数表决窗口 / 轮次强度
+        smoothness: Math.min(1, Math.max(0, options.smoothness ?? b.smoothness)),
         roughness: Math.min(1, Math.max(0, options.roughness ?? b.roughness)),
         // 台阶落差最小给到 1cm：精细整形常用 0.05~0.3m 的薄层下挖，
         // 旧下限 0.5m 会把这类需求直接挡在门外
@@ -8735,6 +8754,10 @@ export function createTerrainEditModule() {
       this._strokeMode = options && options.mode ? options.mode : this._strokeRoute || 'active'
       this._strokeBase = new Float32Array(this._grid.current)
       this._strokeTarget = null
+      this._levelPending = false
+      this._levelLastPoint = null
+      this._smoothPending = false
+      this._smoothLastPoint = null
       const activeId: string = this._regionId || DEFAULT_REGION_ID
       this._strokeStates = new Map()
       this._strokeStates.set(activeId, {
@@ -8879,6 +8902,11 @@ export function createTerrainEditModule() {
         this._levelPending = false
         this._levelLastPoint = null
       }
+      const deferSmooth = brush.mode === 'terraceSmooth' && !!(options && options.deferLevel)
+      if (brush.mode === 'terraceSmooth' && !deferSmooth) {
+        this._smoothPending = false
+        this._smoothLastPoint = null
+      }
       let activeChanged = false
       for (const target of targets) {
         const state: any = this._strokeStateFor(target.id, target.grid, target.active)
@@ -8936,6 +8964,41 @@ export function createTerrainEditModule() {
           } else {
             goal = state.levelManual ? Number(brush.targetHeight) : null
           }
+        }
+        if (brush.mode === 'terraceSmooth') {
+          // 阶梯平滑：与整平一样先收集整条轨迹，停下 / 抬笔时把整条路径扫过的胶囊范围
+          // 一次性结算（从本笔起始快照重算），整行边坡用同一组台面标高与同一次层级表决，
+          // 不再每个落笔点各刷一个圆章、各自取点导致沿路径高低错位与锯齿。
+          if (!Array.isArray(state.smoothPoints)) state.smoothPoints = []
+          const pts: Array<{ lng: number; lat: number }> = state.smoothPoints
+          const spacing = Math.max(1.5, (target.grid.cellSize || 1) * 1.0, brush.radius * 0.08)
+          const last = pts[pts.length - 1]
+          if (!last) {
+            pts.push({ lng, lat })
+          } else {
+            const dx = (lng - last.lng) * metersPerDegLng(lat)
+            const dy = (lat - last.lat) * 111319.49079327358
+            if (dx * dx + dy * dy >= spacing * spacing) pts.push({ lng, lat })
+          }
+          const smoothPath =
+            pts[pts.length - 1].lng === lng && pts[pts.length - 1].lat === lat
+              ? pts
+              : pts.concat([{ lng, lat }])
+          if (deferSmooth) {
+            this._smoothPending = true
+            this._smoothLastPoint = { lng, lat }
+            state.lastLng = lng
+            state.lastLat = lat
+            continue
+          }
+          levelImpact = applyTerraceSmoothStrokePath(target.grid, {
+            points: smoothPath,
+            radius: brush.radius,
+            smoothness: brush.smoothness,
+            maxDelta: brush.maxDelta,
+            hardness: brush.hardness,
+            strokeBase: state.base
+          })
         }
         if (brush.mode === 'lower') {
           // 下沉 = Level 式削平：整条笔画锁一个目标高程，圈内高于它的地形削到平面，
@@ -9006,7 +9069,7 @@ export function createTerrainEditModule() {
             const g = sampleGridHeight(target.grid, lng, lat, { height: state.base })
             if (g != null) state.target = g - (Number.isFinite(state.delta) ? state.delta : step)
           }
-        } else if (brush.mode !== 'level') {
+        } else if (brush.mode !== 'level' && brush.mode !== 'terraceSmooth') {
           impact = applyBrush(target.grid, {
             mode: brush.mode,
             lng,
@@ -9014,6 +9077,7 @@ export function createTerrainEditModule() {
             radius: brush.radius,
             strength: brush.strength,
             hardness: brush.hardness,
+            smoothness: brush.smoothness,
             roughness: brush.roughness,
             maxDelta: brush.maxDelta,
             strokeLimit: brush.strokeLimit,
@@ -9081,6 +9145,20 @@ export function createTerrainEditModule() {
       }
       this._levelPending = false
       this._levelLastPoint = null
+      // 阶梯平滑：同样在停笔 / 抬笔时把最后一段路径统一结算
+      if (
+        this._smoothPending &&
+        this._brush &&
+        this._brush.mode === 'terraceSmooth' &&
+        this._smoothLastPoint
+      ) {
+        const p = this._smoothLastPoint
+        this._smoothPending = false
+        this._smoothLastPoint = null
+        this.strokeAt(p.lng, p.lat)
+      }
+      this._smoothPending = false
+      this._smoothLastPoint = null
       // 这一笔到底有没有改动高度场：收笔后 _dirty / _surfaceDirty 会被清掉，先记下来
       const changed = !!(this._dirty || this._surfaceDirty)
       this._stroking = false
@@ -9806,8 +9884,8 @@ export function createTerrainEditModule() {
         // 从按下的这一刻开始计时：还没收到 MOUSE_MOVE 之前按住不动，静默够了才累加
         this._lastMoveAt = now
         this.beginStroke()
-        if (this._brush.mode === 'level') {
-          // 整平不边拖边切：先只记点，等移动停下或抬笔再统一取点执行
+        if (this._brush.mode === 'level' || this._brush.mode === 'terraceSmooth') {
+          // 整平 / 阶梯平滑不边拖边切：先只记点，等移动停下或抬笔再统一取点执行
           this.strokeAt(hit.lng, hit.lat, { deferLevel: true })
         } else {
           this.strokeAt(hit.lng, hit.lat)
@@ -9841,6 +9919,10 @@ export function createTerrainEditModule() {
           // 整平移动中只更新轨迹点，不在这里执行削平
           this._levelLastPoint = { lng: hit.lng, lat: hit.lat }
           this._levelPending = true
+        } else if (this._brush.mode === 'terraceSmooth') {
+          // 阶梯平滑同样移动中只更新轨迹点，等停下 / 抬笔后整条路径统一结算
+          this._smoothLastPoint = { lng: hit.lng, lat: hit.lat }
+          this._smoothPending = true
         }
         // 用「地面距离」累积步长：涂抹密度只跟走过的路程有关，快拖慢拖轨迹都连续。
         // 这里只决定「什么时候在轨迹上补一笔」；补的每一笔都共用同一目标标高，
@@ -9851,7 +9933,7 @@ export function createTerrainEditModule() {
         const step = Math.max(1, (this._brush.radius || 100) * STROKE_STEP_RATIO)
         if (this._strokeDist >= step) {
           this._strokeDist -= step
-          if (this._brush.mode === 'level') {
+          if (this._brush.mode === 'level' || this._brush.mode === 'terraceSmooth') {
             this.strokeAt(hit.lng, hit.lat, { deferLevel: true })
           } else {
             this.strokeAt(hit.lng, hit.lat)
@@ -9916,7 +9998,10 @@ export function createTerrainEditModule() {
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
         if (now - (this._lastMoveAt || 0) < SPRAY_IDLE) return
         // 整平只在「移动停下后有待结算的轨迹」时执行一次，之后按住静止不再反复施加
-        if (this._brush.mode === 'level' && !this._levelPending) return
+        if (
+            (this._brush.mode === 'level' && !this._levelPending) ||
+            (this._brush.mode === 'terraceSmooth' && !this._smoothPending)
+          ) return
         // 标记这一拍来自「按住且静止」，strokeAt 才会把锁定标高再推进一级
         this._sprayTick = true
         this.strokeAt(this._sprayAt.lng, this._sprayAt.lat)
@@ -10257,6 +10342,7 @@ export function createTerrainEditModule() {
               stepHeight: step.stepHeight,
               flattenHeight: step.flattenHeight,
               smoothIterations: step.smoothIterations,
+              smoothness: step.smoothness,
               waterLevel: step.waterLevel
             })
           )
@@ -10492,6 +10578,7 @@ export function createTerrainEditModule() {
           radius: brush.radius,
           strength: brush.strength,
           hardness: brush.hardness,
+          smoothness: brush.smoothness,
           roughness: brush.roughness,
           maxDelta: brush.maxDelta,
           strokeLimit: brush.strokeLimit,
