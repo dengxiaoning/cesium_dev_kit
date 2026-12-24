@@ -25,12 +25,17 @@ API 索引来源（按优先级）：
 | `get_example` | 获取某个在线示例的源码 / 示例页 / 在线 Demo 链接 |
 | `get_quickstart` | 安装命令 + 最小可运行示例 |
 
-索引覆盖主仓库全部子路径模块，含道路（`Road`：贴地绘制、切线杆改弧、车道侧、沿路模型行走与三轴朝向校准）、
+索引覆盖主仓库全部子路径模块，含道路（`Road`：贴地绘制、切线杆改弧、车道侧、沿程模型行走与三轴朝向校准、
+**道路融合 / 取消融合 / 连续多次融合**、**贴模型 `clamp: 'model'`**、**混合贴地 `clamp: 'mixed'`**、
+控制点贴地来源与逐点诊断、岔路口车辆多段路线切换、地面 / 模型高程采样与 three 渲染）、
 地形编辑（`TerrainEdit`）、水域编辑（`WaterEdit`：多区域湖泊/河流绘制、水深与流动效果、视觉热更新、导入导出、
 手绘河流草稿拾取点与预览连线）、地形+水域组合门面（`TerrainWater`：工具仲裁、组合信封导入导出）、
 Earthwork、3D Tiles（`Tiles`）、视频融合（`Video`）、
 场景文档（`TwinScene`）与性能体检（`Perf`）；`search` 也能搜到对应的在线示例
-（`terrainEdit` / `water` / `terrainWater` / `tiles` / `video` / `twinScene` / `road`）。
+（`terrainEdit` / `water` / `terrainWater` / `tiles` / `video` / `twinScene` / `road` / `roadTerrain`）。
+`search` 内置功能词映射：搜「道路融合」「取消融合」「斜边融合」「连续融合」「岔路口」「切换路线」「贴模型」「混合贴地」
+会直接落到 `beginMerge` / `mergeRoad` / `unmergeRoad` / `getFusions` / `getJunctions` / `setVehicleRoute` /
+`setPointClamp` / `getClampSamples` 等具体方法上。
 
 ### 生成代码时的硬性提醒：别把 kit / viewer 塞进响应式状态
 
@@ -61,8 +66,8 @@ undefined (reading 'rectangles')"
 | 工具 | 输入 | 输出 |
 | --- | --- | --- |
 | `perf_report` | `kit.perf.report()` + `kit.perf.prescribe()` 的 JSON | 指标表、症状与原因归因、按性价比排序的处方，每条带改法代码 |
-| `scene_get` | `kit.twinScene.exportScene()` 的 JSON | 场景摘要：相机 / 图层 / 标注 / 分析结果 / 自定义节点（视频机位与投影参数、tiles 样式与抬高、地形的挖填方与材质、水域的区域与湖泊/河流数量）+ 隐患清单 |
-| `scene_apply` | 场景文档 + 一批结构化改动 | 改好的完整文档、逐条执行记录与差异，可直接 `importScene()` |
+| `scene_get` | `kit.twinScene.exportScene()` 的 JSON | 场景摘要：相机 / 图层 / 标注 / 分析结果 / 自定义节点（视频机位与投影参数、tiles 样式与抬高、地形的挖填方与材质、水域的区域与湖泊/河流数量、道路的贴地方式/宽度/控制点数/车辆多段路线/岔路口/融合记录）+ 隐患清单 |
+| `scene_apply` | 场景文档 + 一批结构化改动 | 改好的完整文档、逐条执行记录与差异，可直接 `importScene()`（道路节点用 `set-custom` 改 `surface` / `points` / `vehicles`） |
 | `terrain_plan` | 地形节点 payload（或整份场景文档）+ 区域 + 步骤 | 一份可执行的地形计划（`cesium-dev-kit/terrain-plan`）：步骤表、方量粗估、页面侧一行 `runPlan()` 的 JSON |
 
 四个工具都接受 `path` 参数指向磁盘上的 JSON 文件，省掉复制粘贴。
@@ -101,6 +106,44 @@ getStats() / exportData() 回到 AI 手里，下一步决策有据可依
 `scopes` 数组；需要修改时可用 `scene_apply` 的 `set-custom` 改 payload，再由页面侧
 `waterEdit.importData()` / `terrainWater.importData()` 落地。
 
+道路插件（`Road`）也通过适配器写进场景文档：`createRoadAdapter()` 把 `road.captureState()` 的每条
+`RoadState` 导出成一个 `custom` 节点（`kind: 'road'`，`id` 为道路 id，`payload` 含
+`points / surface / vehicles / junctions / mergeRef / fusionRecords`），`createKit()` 自动注册。
+`scene_get` 会读出贴地方式（`terrain` 跟随地形 / `ground` 贴地面 / `model` 贴模型 / `mixed` 混合贴地 /
+`absolute` 绝对高程）、宽度、控制点数、混合策略与过渡距离、显式控制点标记、车辆数（含多段路线数量）、
+岔路口与支路数量、支路挂接的主干 id、融合记录生效 / 失效数量；`validateScene` 会拦下控制点不足、
+贴地方式或混合策略不认识、岔路口 / 支路引用的主干道路不在文档中等隐患。
+`scene_apply` 的 `set-custom` 可改道路 payload：`surface` 做一层合并（只给 `clamp` 不会冲掉
+`width` / `material`），`points` / `vehicles` 等字段整体替换。导入回页面后由 `createRoadAdapter()`
+调用 `road.applyState()` 重建，融合与岔路口关系随节点还原。
+
+### AI 如何识别并调用 Road 新能力
+
+1. `search({ query: '道路融合' })` / `get_class_doc({ name: 'Road' })` 查到方法签名、参数与
+   `@example`（索引来自主仓库 `npm run docs:all` 生成的 `docs/api-index.json`）；
+2. 用 `scene_get` 看当前场景里每条道路的贴地方式、车辆路线、岔路口与融合记录，再用 `scene_apply`
+   改 `surface` / `vehicles` 等字段；或者直接在生成的业务代码里调用：
+
+```ts
+// 贴模型 / 混合贴地（单条路可部分贴模型、部分贴地面）
+road.startDraw({ clamp: 'mixed', width: 6, mixed: { mode: 'model-first', blendMeters: 3 } })
+road.setSurface(roadId, { clamp: 'model', model: { id: 'foundation-test-model' } })
+road.setPointClamp(roadId, 2, 'model') // 混合贴地时单独指定某个控制点贴模型 / 地形
+road.getClampSamples(roadId)           // 逐点诊断：高程、实际来源、所属控制点区间
+
+// 道路融合：自动识别端对端（直边）或斜边（岔路）；已融合道路可继续融合（延长 / 再接支路 / 链式合并）
+const merged = road.mergeRoad(sourceId, targetId)
+road.getFusions()                     // 融合记录概要，含 fusionId 与 status
+road.getJunctions()                   // 斜边融合生成的岔路口
+road.unmergeRoad(merged.fusionId)     // 取消融合，恢复融合前道路与车辆绑定
+
+// 岔路口车辆路线：按顺序经过的道路段，决定走主干还是支路
+road.setVehicleRoute(bindingId, [{ roadId: hostRoadId }, { roadId: branchRoadId }])
+road.getVehicleRoute(bindingId)
+```
+
+对应双语文档：`guides/road.zh.md` / `guides/road.en.md`、`docs/classes/Road.html` / `docs/en/classes/Road.html`。
+
 ## 它不做什么（重要）
 
 **MCP 跑在 Node 里，看不到你浏览器里的 viewer。** 它不会自己去采样、也不会直接改正在跑的场景。工作流固定为两步：
@@ -134,6 +177,8 @@ kit.twinScene.importScene(sceneJson)
 - 「把相机挪到 800 米高，再给这三个点画条巡检路线」→ `scene_apply` 直接产出可导入 JSON
 - 「2 号监控视频调到 0.6 不透明度，tiles 再抬高 3 米」→ `scene_get` 读出节点 id 与现值，`scene_apply` 用 `set-custom` 改
 - 「这个挖方场地挖了多少、坑底换的是什么材质？」→ `scene_get` 从地形节点读出范围、高差、挖填方与材质来源，不用把高度场整个喂给模型
+- 「这条路哪些点贴模型、哪些点贴地面？过渡多远？」→ `scene_get` 读 `road` 节点的贴地方式、混合策略、显式控制点数量，必要时查 `getClampSamples`
+- 「把这条路的贴地方式改成混合贴地，车辆改走岔路支路」→ `scene_apply` 对 `road` 节点 `set-custom` 改 `surface` / `vehicles[].route`，导入前自查引用的岔路口与主干是否齐全
 
 ## `scene_apply` 支持的改动
 
@@ -143,7 +188,7 @@ kit.twinScene.importScene(sceneJson)
 | `add-annotation` | 加点 / 线 / 面，坐标自动 6 位小数 | `positions` |
 | `add-analysis` | 记录分析结果（只存参数与结果，**不重算**） | `analysis` |
 | `set-layer` | 改图层显隐、透明度、亮度、SSE、内存上限 | `id` |
-| `set-custom` | 改自定义节点的 payload（视频 `opacity` / `show`、tiles `heightOffset` / `style`），浅合并，对象字段整体替换 | `id` + `patch` |
+| `set-custom` | 改自定义节点的 payload（视频 `opacity` / `show`、tiles `heightOffset` / `style`、道路 `surface` / `points` / `vehicles`），浅合并；道路节点的 `surface` 做一层合并，其余对象字段整体替换 | `id` + `patch` |
 | `remove-node` | 删节点 | `id` |
 | `rename` | 改场景名 / 描述 | `name` 或 `description` |
 

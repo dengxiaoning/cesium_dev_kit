@@ -4,8 +4,10 @@
 > ground-hugging road, drag tangent handles to shape the curvature, swap materials and textures,
 > split left/right lanes, then bind a glTF model and let it walk the path. On the three.js backend
 > it shares the scene and depth buffer with the terrain editor, so it also sits correctly on
-> edited terrain. Use cases: mine haul roads, park road networks, construction tracks,
-> patrol / haulage simulation.
+> edited terrain. It also supports **road fusion** (end-to-end straight joins and oblique branch
+> junctions, repeatable and reversible) and **model / mixed clamping** (one road partly on a
+> model, partly on the ground). Use cases: mine haul roads, park road networks, construction
+> tracks, patrol / haulage simulation.
 
 ## The idea in one line
 
@@ -58,8 +60,9 @@ kit.road.setSurfacePicker((win) => kit.terrainEdit.pickSurface(win))
 ```ts
 kit.road.on('create', ({ road }) => console.log('road committed', road.id, road.points.length))
 
-kit.road.startDraw({ width: 8, material: { color: '#3f444c' }, clampToGround: true })
+kit.road.startDraw({ width: 8, material: { color: '#3f444c' }, clamp: 'terrain' })
 // left click keeps adding points, move to preview, right click commits
+// clamp: terrain (default) / ground / model / mixed / absolute — see Usage 10
 kit.road.select(roadId)      // selecting shows the control handles
 ```
 
@@ -199,10 +202,15 @@ When `animation` is omitted the plugin skips static poses (`idle / t-pose / stat
 
 ```ts
 const json = kit.road.exportJson(roadId)          // one road (lane / start / reverse / orientation included)
-const all = kit.road.captureState()               // snapshot of every road
-const result = kit.road.applyState(all)           // restore, rebinding models as needed
+const all = kit.road.captureState()               // snapshot of every road (junctions / mergeRef / fusionRecords / vehicle route included)
+const result = kit.road.applyState(all)           // restore, rebinding models and fusion relationships
 const glb = kit.road.exportGlb(roadId)            // surface mesh → GLB
 ```
+
+Road snapshots plug into `TwinScene` through `createRoadAdapter()`: `kit.twinScene.exportScene()`
+emits one `kind: 'road'` custom node per road (`payload` is the `RoadState`), and
+`importScene()` restores them in bulk through `road.applyState()`, including fusion records,
+junctions, branch links and multi-leg vehicle routes.
 
 `exportGlb()` emits a **local ENU mesh**: the origin's lng/lat sits in `asset.extras.origin`, so
 place it back with `eastNorthUpToFixedFrame(origin)`. Handy for UE or modeling tools.
@@ -252,6 +260,140 @@ await kit.terrainEdit.setArea({ lng, lat }, { size: 2400, segments: 160 })
   The old `setHeightProvider(sameFn)` call still works (equivalent to a full re-bake) but is no
   longer required.
 
+## Usage 9: road fusion (end-to-end / oblique junction / chained fusion / unmerge)
+
+`mergeRoad(sourceId, targetId)` automatically classifies the pair into one of two shapes:
+
+- **End-to-end (straight) fusion** `kind: 'end-to-end'`: the two end points are close and the
+  directions line up, so the roads merge into one keeping the initiating `sourceId`. Control
+  points, vehicles and branch links from the target move to the surviving road, and the seam
+  position is stored in `fusionRecords` so an unmerge can split it back into two roads.
+- **Oblique (branch) fusion** `kind: 'oblique'`: a branch end lands obliquely on the host
+  centerline (or meets an end at a large angle). The branch end snaps to the host anchor, a
+  `RoadJunction` is created on the host, and the branch records a `mergeRef` saying which
+  junction and which end it attaches through.
+
+```ts
+// 1) Direct call: auto-detects end-to-end vs oblique
+const res = kit.road.mergeRoad(sourceId, targetId, {
+  endTolerance: 12,       // end-to-end distance tolerance (m)
+  snapTolerance: 20,      // end-to-centerline snap tolerance (m)
+  straightAngleDeg: 35    // max angle for an end-to-end join (deg)
+})
+// res: { ok, kind, fusionId, junctionId?, sourceRoadId, targetRoadId, affectedBindings, code?, message? }
+
+// 2) Interactive: enter selection mode and wait for a click on the target road (map or list)
+kit.road.beginMerge(sourceId)
+kit.road.exitMerge()      // leave selection mode without merging
+
+// Inspect and undo
+kit.road.getFusions()    // RoadFusionInfo[]: { id, kind, status, canUnmerge, sourceRoadId, targetRoadId, junctionId? }
+kit.road.getJunctions()   // RoadJunction[]: { id, hostRoadId, anchor, hostArcLength, branches:[{ roadId, end }] }
+const undo = kit.road.unmergeRoad(res.fusionId)
+// undo: { ok, restoredRoadIds, affectedBindings, code?, message? }
+```
+
+- **Chained fusion is allowed**: an already-fused road can be fused again — extended end to end
+  (before or after), used as a branch into another host, or a host with junctions can itself be
+  attached as a branch (chain merge). Each fusion appends a `fusionRecords` entry; historical
+  records are remapped to the surviving roads, and stale ones become `status: 'stale'`
+  (`canUnmerge: false`) and cannot be cancelled directly.
+- **Unmerge is newest-first**: `unmergeRoad(fusionId)` only accepts records from `getFusions()`
+  with `canUnmerge === true`, restores both roads from the pre-merge snapshot (points, surface,
+  vehicles) and puts transferred branch links back on their original host. Failure `code` is one
+  of `NOT_FOUND` / `STALE` / `NOT_LATEST`.
+- **Vehicles must pick a route again**: a merge emits a `merge` event with `affectedBindings`;
+  an oblique fusion creates a junction where a vehicle cannot know whether to follow the host
+  or the branch, so the plugin emits `routeRequired` for those bindings, with
+  `bindings[].options` listing the available routes:
+
+```ts
+kit.road.on('routeRequired', ({ bindings }) => {
+  for (const item of bindings) {
+    // item.options is a list of RoadRouteLeg[], each like [{ roadId: host }, { roadId: branch }]
+    console.log(item.bindingId, item.options)
+  }
+})
+
+// Assign a route (ordered road legs; reverse flips that leg)
+kit.road.setVehicleRoute(bindingId, [
+  { roadId: hostRoadId },
+  { roadId: branchRoadId, reverse: false }
+])
+kit.road.getVehicleRoute(bindingId)
+```
+
+After an end-to-end fusion, route legs pointing at the absorbed road are redirected to the
+surviving road and bindings are rebuilt automatically. Multi-leg routes through a junction
+concatenate each leg's lane points in `route` order and apply `startOffset` once at the start.
+Events: `merge` / `unmerge` / `routeRequired` / `routeChange`.
+
+## Usage 10: model clamping `clamp: 'model'` and mixed clamping `clamp: 'mixed'`
+
+`RoadSurfaceConfig.clamp` accepts five modes:
+
+| clamp | Meaning |
+| --- | --- |
+| `'terrain'` (default) | Follow Cesium terrain / edited terrain heights |
+| `'ground'` | Clamp to ground |
+| `'model'` | Clamp the whole road to a scene model / 3D Tileset surface |
+| `'mixed'` | **One road partly on a model and partly on the ground** (decided per sample) |
+| `'absolute'` | Use control point heights as-is, no sampling |
+
+### Whole road on a model
+
+```ts
+kit.road.setSurface(roadId, {
+  clamp: 'model',
+  model: { id: 'foundation-test-model', source: 'scene' } // omit id to accept any scene model
+})
+```
+
+- Default `source: 'scene'` uses Cesium depth sampling per sample point and bakes the model
+  surface height into the ribbon (the lng/lat is first lifted to the terrain height before
+  projecting to screen, so mountain scenes do not miss the model);
+- You can also inject a custom sampler via `setModelHeightProvider(provider)`:
+  `sampleHeight(lng, lat)` gives a sync height; implementing `sampleHeightWithSource()` /
+  `sampleHeightsDetailedWithSource()` returning `{ height, source: 'model' | 'terrain' }` is
+  recommended. Pass `null` to fall back to Cesium depth sampling / control point heights;
+- Draw directly on a model with `startDraw({ clamp: 'model' })`. The external picker
+  `setSurfacePicker((win, clamp) => { ... })` receives the current clamp mode as its second
+  argument; for `'model'` / `'mixed'` it should prefer hits on the model surface.
+
+### Mixed clamping: part on the model, part on the ground
+
+```ts
+kit.road.startDraw({
+  width: 6,
+  clamp: 'mixed',
+  mixed: {
+    mode: 'by-point',       // 'model-first' (default: detect per sample, use model if hit else ground)
+                            // or 'by-point' (follow control point clamp tags, unmarked ones still model-first)
+    modelId: 'foundation-test-model', // optional: only treat this model as the clamp target
+    blendMeters: 3,         // model ↔ ground transition distance (m), 0 = hard switch
+    maxBlendStep: 1.5,      // max height step allowed in the blend band (m), otherwise hard switch + warning
+    fallback: 'terrain'     // surface when no model is hit: 'terrain' | 'ground'
+  }
+})
+
+// Tag one control point's desired source ('model' | 'terrain' | 'auto'; pass 'all' for every point)
+kit.road.setPointClamp(roadId, 2, 'model')
+kit.road.setPointClamp(roadId, 0, 'terrain')
+
+// Diagnostics: every densified sample's height, actual source, segment index and desired source
+const samples = kit.road.getClampSamples(roadId)
+// [{ lng, lat, height, source: 'model' | 'terrain', segmentIndex, desired: 'model' | 'terrain' | 'auto' }, ...]
+```
+
+- Control points accept `{ lng, lat, clamp: 'model' | 'terrain' | 'auto' }` and keep it in snapshots;
+- To connect a flat on-model section to a ground section, increase `blendMeters`; where the
+  height jump exceeds `maxBlendStep` the surface hard-switches instead of ramping;
+- Before async detailed model sampling finishes the surface falls back to the ground, then
+  re-bakes automatically once results arrive;
+- The `roadTerrain` demo exposes an `addFoundationModel()` test helper that drops
+  `public/static/data/model/foundation.glb` at the center of the initial edit area so you can
+  try model / mixed clamping right away.
+
 ## Troubleshooting
 
 - **Model invisible / all black**: make sure `attachThreeRenderer()` ran. The three backend ships
@@ -267,6 +409,17 @@ await kit.terrainEdit.setArea({ lng, lat }, { size: 2400, segments: 160 })
 - **Yellow line crosses the road**: wrong UV axis. Start with `uv: { swap: true }`, then `rotate: 90`.
 - **Dashes turn into little squares and the asphalt smears**: the tile length ignores the image aspect.
   Recompute `repeat.x` with `suggestTextureTile()`.
+- **After fusion a vehicle stops / only the host is drivable**: an oblique fusion created a junction.
+  Listen for `routeRequired` and call `setVehicleRoute(bindingId, route)` to pick the host or the branch;
+  end-to-end fusion redirects vehicle routes to the surviving road automatically.
+- **Unmerge fails with `STALE` / `NOT_LATEST`**: records must be undone newest-first. Use `getFusions()`
+  to find the latest record with `canUnmerge: true`, then call `unmergeRoad(fusionId)`.
+- **A model-clamped road drifts / floats when rotating the camera**: make sure the model is loaded and
+  `clamp: 'model'` or `mixed` is active, and re-run `refreshSurface()` after sampling settles. For mixed
+  clamping use `getClampSamples(roadId)` to see whether each point resolved to `model` or `terrain`.
+- **Mixed clamping still puts half the road on the ground**: with `mode: 'by-point'` check that control
+  points are tagged `clamp: 'model'`; with `model-first` check that `mixed.modelId` matches the scene
+  model entity id and that the model is visible while sampling.
 
 ## Full example
 

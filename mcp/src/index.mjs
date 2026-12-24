@@ -68,7 +68,44 @@ function examples(index) {
 }
 
 function tokenize(text) {
-  return String(text).toLowerCase().split(/[^a-z0-9\u4e00-\u9fff]+/).filter(Boolean)
+  const chunks = String(text).toLowerCase().split(/[^a-z0-9\u4e00-\u9fff]+/).filter(Boolean)
+  const tokens = new Set()
+  for (const chunk of chunks) {
+    tokens.add(chunk)
+    // 中文查询常连写（「道路融合」「混合贴地」），补 2 字词元做子串匹配，
+    // 否则整串只能命中摘要里逐字相同的写法
+    for (const run of chunk.match(/[\u4e00-\u9fff]+/g) || []) {
+      if (run.length > 2) {
+        for (let i = 0; i < run.length - 1; i++) tokens.add(run.slice(i, i + 2))
+      }
+    }
+  }
+  return [...tokens]
+}
+
+/**
+ * 中文功能词 → API 关键词：Road 的 JSDoc 摘要用「斜边 / 端对端 / 融合到」描述，
+ * 用户更常说「道路融合 / 取消融合 / 岔路 / 切换路线」。补这些词元后，
+ * search 能把功能话术落到具体方法上，AI 不必先猜方法名。
+ */
+const FEATURE_ALIASES = [
+  [/道路.?融合|斜边融合|端.?对.?端|合并道路|道路合并|merge/i, ['mergeroad', 'beginmerge', 'detectroadmerge']],
+  [/取消融合|拆分道路|unmerge/i, ['unmergeroad', 'getfusions']],
+  [/连续融合|多次融合|链式|再接一条/i, ['mergeroad', 'unmergeroad']],
+  [/岔路|支路|junction/i, ['getjunctions', 'setvehicleroute']],
+  [/切换路线|车辆路线|多段路线|route/i, ['setvehicleroute', 'getvehicleroute']],
+  [/混合贴地|部分贴模型|贴地过渡|mixed/i, ['mixed', 'setpointclamp', 'getclampsamples']],
+  [/贴模型|贴合模型|模型表面|模型高程/i, ['setmodelheightprovider', 'setsurfacepicker', 'model']],
+  [/控制点|切线/i, ['setpointcurve', 'setpointclamp', 'setactivepoint']]
+]
+
+function expandQuery(query) {
+  const raw = String(query)
+  const extra = []
+  for (const [pattern, words] of FEATURE_ALIASES) {
+    if (pattern.test(raw)) extra.push(...words)
+  }
+  return extra
 }
 
 function score(text, queryTokens) {
@@ -84,7 +121,7 @@ function truncate(text, max = 300) {
 }
 
 function searchIndex(index, query, limit) {
-  const queryTokens = tokenize(query)
+  const queryTokens = [...new Set([...tokenize(query), ...expandQuery(query)])]
   const results = []
   for (const cls of classes(index)) {
     let s = score(`${cls.name} ${cls.summary} ${cls.category}`, queryTokens)
@@ -165,14 +202,15 @@ function exampleMarkdown(index, name) {
   ].join('\n')
 }
 
-const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.4.0' })
+const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.7.0' })
 
 server.registerTool(
   'search',
   {
     title: '搜索 API / 示例',
     description:
-      '按关键词搜索 cesium_dev_kit 的类、方法和示例。输入如「雷达扫描」「画多边形」「createPolygonGraphics」「水域绘制」「手绘河流」「WaterEdit」「TerrainWater」。',
+      '按关键词搜索 cesium_dev_kit 的类、方法和示例。输入如「雷达扫描」「画多边形」「createPolygonGraphics」「水域绘制」「手绘河流」「WaterEdit」「TerrainWater」，' +
+      '道路插件可搜「道路融合」「取消融合」「斜边融合」「连续融合」「mergeRoad」「unmergeRoad」「岔路口」「切换路线」「贴模型」「混合贴地」「getClampSamples」。',
     inputSchema: {
       query: z.string().describe('搜索关键词'),
       limit: z.number().int().min(1).max(30).optional().describe('返回条数，默认 10')
@@ -196,7 +234,9 @@ server.registerTool(
   {
     title: '获取类文档',
     description:
-      '获取某个类的完整文档：方法签名、参数表、返回值和示例。类名如 Graphics、Analysis、Road、TerrainEdit、WaterEdit、TerrainWater、Earthwork、Tiles、Video、TwinScene、Perf。',
+      '获取某个类的完整文档：方法签名、参数表、返回值和示例。类名如 Graphics、Analysis、Road、TerrainEdit、WaterEdit、TerrainWater、Earthwork、Tiles、Video、TwinScene、Perf。' +
+      'Road 文档包含道路融合 / 取消融合 / 多次融合（beginMerge / mergeRoad / unmergeRoad / getFusions / getJunctions）、' +
+      '贴模型与混合贴地（setSurface / setPointClamp / getClampSamples / setModelHeightProvider）、岔路口车辆路线（setVehicleRoute / getVehicleRoute）。',
     inputSchema: {
       name: z.string().describe('类名，如 Graphics / Analysis / Road / TerrainEdit / WaterEdit / TerrainWater / Earthwork / Tiles / Video / TwinScene / Perf')
     }
@@ -216,7 +256,8 @@ server.registerTool(
   'get_example',
   {
     title: '获取示例',
-    description: '获取某个在线示例的入口（源码、示例页、在线 Demo 链接）。',
+    description:
+      '获取某个在线示例的入口（源码、示例页、在线 Demo 链接）。道路相关示例：road（道路绘制 / 融合 / 取消融合 / 岔路口路线 / 模型行走）、roadTerrain（编辑后地形与混合贴地 / 贴模型测试）。',
     inputSchema: {
       name: z.string().describe('示例 name，如 radarScan / floatingCone / road / terrainEdit / water / terrainWater / tiles / video / twinScene')
     }
@@ -264,6 +305,24 @@ server.registerTool(
       '> `CesiumTerrainProvider: Failed to obtain terrain tile ... Cannot read properties of undefined (reading \'rectangles\')`，页面整片漆黑。',
       '> 这不是 Vue 专属问题。Vue 用 `markRaw()` / `shallowRef()` / `toRaw()`，MobX 用 `observable.ref`，或直接放在组件外的普通变量里。',
       '> `containerId` / `threeContainerId` 支持传 dom id 或真实元素，解析结果见 `kit.context.containerEl` / `kit.context.threeContainerEl`。',
+      '',
+      '## 道路插件（Road）常用能力',
+      '',
+      '```ts',
+      '// 贴模型 / 混合贴地：clamp = terrain | ground | model | mixed | absolute',
+      "road.startDraw({ clamp: 'mixed', width: 6, mixed: { mode: 'model-first', blendMeters: 3 } })",
+      'const roadId = road.getAllRoads()[0].id // 或从 select 回调里拿',
+      'road.setSurface(roadId, { clamp: \'model\', model: { id: \'foundation-test-model\' } })',
+      '',
+      '// 融合：自动识别端对端（直边）或斜边（岔路）；已融合道路可继续融合（链式）',
+      'const result = road.mergeRoad(sourceId, targetId) // 或 road.beginMerge(sourceId) 后点击目标道路',
+      'road.getJunctions()                                // 斜边融合生成的岔路口',
+      'road.unmergeRoad(result.fusionId)                  // 取消融合，恢复融合前道路与车辆绑定',
+      '',
+      '// 岔路口车辆路线：按顺序经过的道路段，决定走主干还是支路',
+      "road.setVehicleRoute(bindingId, [{ roadId: hostRoadId }, { roadId: branchRoadId }])",
+      'road.getClampSamples(roadId)                       // 混合贴地逐点来源诊断',
+      '```',
       '',
       `在线 Demo：${index.demo}`,
       `示例索引：${index.baseUrl}/examples/`
@@ -321,7 +380,10 @@ server.registerTool(
   {
     title: '读取场景文档',
     description:
-      '解析 kit.twinScene.exportScene() 导出的场景 JSON，回答「这个场景里有什么」：相机、图层、标注、分析结果、自定义节点（视频融合的机位与投影参数、3D Tiles 的样式与抬高、地形编辑的范围与挖填方/材质来源、水域编辑的区域与湖泊/河流数量），并指出重复 id、未知节点类型、点数不足、视频缺 url、水域缺 scopes 等隐患。适合让 AI 先看懂现场再动手。',
+      '解析 kit.twinScene.exportScene() 导出的场景 JSON，回答「这个场景里有什么」：相机、图层、标注、分析结果、自定义节点' +
+      '（视频融合的机位与投影参数、3D Tiles 的样式与抬高、地形编辑的范围与挖填方/材质来源、水域编辑的区域与湖泊/河流数量、' +
+      '道路快照的贴地方式/宽度/控制点数/车辆多段路线/岔路口/支路挂接/融合记录），并指出重复 id、未知节点类型、点数不足、' +
+      '视频缺 url、水域缺 scopes、道路控制点不足、贴地方式不认识、岔路口或支路引用的主干道路不存在等隐患。适合让 AI 先看懂现场再动手。',
     inputSchema: {
       doc: jsonArg.describe('场景文档（kit.twinScene.exportScene() 的输出）'),
       path: z.string().optional().describe('也可以给一个 JSON 文件路径，代替 doc')
@@ -390,7 +452,9 @@ const editSchema = z.discriminatedUnion('op', [
     id: z.string(),
     patch: z
       .record(z.any())
-      .describe('浅合并进 payload 的字段，如视频的 opacity / show、tiles 的 heightOffset / style'),
+      .describe(
+        '浅合并进 payload 的字段，如视频的 opacity / show、tiles 的 heightOffset / style、道路的 surface（只给 clamp 时与现有 surface 做一层合并）/ points / vehicles'
+      ),
     replace: z.boolean().optional().describe('true 时用 patch 整体替换 payload，默认合并')
   }),
   z.object({ op: z.literal('remove-node'), id: z.string() }),
@@ -406,7 +470,9 @@ server.registerTool(
   {
     title: '编辑场景文档',
     description:
-      '对场景文档做一批结构化改动（移相机 / 加标注 / 记录分析结果 / 改图层表现 / 调自定义节点 / 删节点 / 改名），返回改好的完整文档与差异清单，可直接喂给 kit.twinScene.importScene()。单条改动失败不会中断整批，会列在「跳过」里说明原因。只改文档，不碰正在运行的页面。',
+      '对场景文档做一批结构化改动（移相机 / 加标注 / 记录分析结果 / 改图层表现 / 调自定义节点 / 删节点 / 改名），返回改好的完整文档与差异清单，可直接喂给 kit.twinScene.importScene()。' +
+      '道路节点（kind = "road"）用 `set-custom` 改 payload：surface（贴地方式 clamp、混合贴地 mixed、贴模型 model）、points、vehicles（含 route 多段路线）等，导入前自查会校验控制点、贴地方式与岔路口引用。' +
+      '单条改动失败不会中断整批，会列在「跳过」里说明原因。只改文档，不碰正在运行的页面。',
     inputSchema: {
       base: jsonArg.describe('基础场景文档；不给就传空数组文档也可（会补 kind / version）'),
       path: z.string().optional().describe('也可以给一个 JSON 文件路径，代替 base'),

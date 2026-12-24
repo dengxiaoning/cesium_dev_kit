@@ -477,6 +477,192 @@ test('validateScene：多区域地形 version=2 缺 regions / regions 为空时�
   assert.match(issues, /多区域地形节点 terrain-empty 的 regions 为空/)
 })
 
+// ---------------------------------------------------------------------------
+// Road 道路节点（kind: 'road'）
+// ---------------------------------------------------------------------------
+
+function makeRoadScene() {
+  const doc = makeScene()
+  doc.nodes.push(
+    {
+      type: 'custom',
+      id: 'road-host',
+      kind: 'road',
+      payload: {
+        id: 'road-host',
+        points: [
+          { lng: 117.1, lat: 36.25 },
+          { lng: 117.101, lat: 36.25, clamp: 'model' },
+          { lng: 117.102, lat: 36.25 }
+        ],
+        surface: {
+          width: 6,
+          clamp: 'mixed',
+          mixed: { mode: 'by-point', blendMeters: 4, modelId: 'foundation-test-model' }
+        },
+        vehicles: [{ model: 'a.glb' }, { model: 'b.glb', route: [{ roadId: 'road-host' }, { roadId: 'road-branch' }] }],
+        junctions: [
+          {
+            id: 'j-1',
+            kind: 'oblique',
+            hostRoadId: 'road-host',
+            anchor: { lng: 117.101, lat: 36.25 },
+            hostSegmentIndex: 1,
+            hostArcLength: 90,
+            branches: [{ roadId: 'road-branch', end: 'start' }],
+            createdAt: '2026-12-24T00:00:00.000Z'
+          }
+        ],
+        fusionRecords: [
+          {
+            id: 'f-1',
+            kind: 'oblique',
+            status: 'active',
+            sourceRoadId: 'road-host',
+            targetRoadId: 'road-branch',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            before: { source: { id: 'road-host' }, target: { id: 'road-branch' } }
+          }
+        ],
+        createdAt: '2026-12-24T00:00:00.000Z'
+      }
+    },
+    {
+      type: 'custom',
+      id: 'road-branch',
+      kind: 'road',
+      payload: {
+        id: 'road-branch',
+        points: [
+          { lng: 117.101, lat: 36.25 },
+          { lng: 117.102, lat: 36.251 }
+        ],
+        surface: { width: 4, clamp: 'model', model: { id: 'foundation-test-model' } },
+        mergeRef: { junctionId: 'j-1', hostRoadId: 'road-host', end: 'start' },
+        createdAt: '2026-12-24T00:00:00.000Z'
+      }
+    }
+  )
+  return doc
+}
+
+test('scene_get：道路节点读出贴地方式、混合策略、车辆多段路线、岔路口与融合记录', () => {
+  const text = sceneMarkdown(makeRoadScene())
+  assert.match(text, /## 自定义节点（3）/)
+  assert.match(text, /混合贴地 · 宽 6m · 3 点/)
+  assert.match(text, /混合策略 by-point/)
+  assert.match(text, /过渡 4m/)
+  assert.match(text, /目标模型 foundation-test-model/)
+  assert.match(text, /显式控制点 1/)
+  assert.match(text, /车辆 2（多段路线 1）/)
+  assert.match(text, /岔路口 1（支路 1）/)
+  assert.match(text, /融合记录 1 生效/)
+  assert.match(text, /贴模型 · 宽 4m · 2 点 · 模型 foundation-test-model/)
+  assert.match(text, /支路→road-host/)
+  assert.match(text, /`road` 节点存的是 `road\.captureState\(\)`/)
+})
+
+test('scene_get：道路节点 payload 是 JSON 字符串时也能读出摘要', () => {
+  const doc = makeScene()
+  doc.nodes.push({
+    type: 'custom',
+    id: 'road-json',
+    kind: 'road',
+    payload: JSON.stringify({
+      id: 'road-json',
+      points: [{ lng: 1, lat: 2 }, { lng: 1.001, lat: 2 }],
+      surface: { clamp: 'terrain', width: 5 }
+    })
+  })
+  const text = sceneMarkdown(doc)
+  assert.match(text, /跟随地形 · 宽 5m · 2 点/)
+})
+
+test('validateScene：道路节点控制点不足、贴地方式不认识、缺 surface、引用不存在的主干都会提醒', () => {
+  const doc = makeScene()
+  doc.nodes.push(
+    {
+      type: 'custom',
+      id: 'road-short',
+      kind: 'road',
+      payload: { id: 'road-short', points: [{ lng: 1, lat: 2 }], surface: { clamp: 'weird' } }
+    },
+    {
+      type: 'custom',
+      id: 'road-no-surface',
+      kind: 'road',
+      payload: { id: 'road-no-surface', points: [{ lng: 1, lat: 2 }, { lng: 1.1, lat: 2 }] }
+    },
+    {
+      type: 'custom',
+      id: 'road-orphan',
+      kind: 'road',
+      payload: {
+        id: 'road-orphan',
+        points: [{ lng: 1, lat: 2 }, { lng: 1.1, lat: 2 }],
+        surface: { clamp: 'mixed', mixed: { mode: 'unknown-mode' } },
+        junctions: [{ id: 'j-x', hostRoadId: 'road-missing' }],
+        mergeRef: { junctionId: 'j-x', hostRoadId: 'road-missing', end: 'start' }
+      }
+    }
+  )
+  const issues = validateScene(doc).issues.join('\n')
+  assert.match(issues, /道路节点 road-short 控制点不足 2 个/)
+  assert.match(issues, /道路节点 road-short 的贴地方式 "weird" 不认识/)
+  assert.match(issues, /道路节点 road-no-surface 缺少 surface 配置/)
+  assert.match(issues, /混合贴地策略 "unknown-mode" 不认识/)
+  assert.match(issues, /岔路口指向不存在的主干道路 road-missing/)
+  assert.match(issues, /挂接的主干道路 road-missing 不在文档中/)
+})
+
+test('validateScene：完整的道路与岔路口文档通过校验', () => {
+  assert.deepEqual(validateScene(makeRoadScene()), { ok: true, issues: [] })
+})
+
+test('scene_apply：set-custom 改道路 surface 时做一层合并，不冲掉 width / material', () => {
+  const { doc, skipped } = applySceneEdits(makeRoadScene(), [
+    { op: 'set-custom', id: 'road-host', patch: { surface: { clamp: 'model', model: { id: 'm-1' } } } }
+  ])
+  assert.equal(skipped.length, 0)
+  const node = doc.nodes.find((item) => item.id === 'road-host')
+  assert.equal(node.payload.surface.clamp, 'model')
+  assert.equal(node.payload.surface.width, 6, '未给出的 surface 字段应保留')
+  assert.equal(node.payload.surface.mixed.blendMeters, 4, '原有 mixed 配置在切回混合贴地时仍可用')
+  assert.equal(node.payload.points.length, 3)
+})
+
+// ---------------------------------------------------------------------------
+// API 索引
+// ---------------------------------------------------------------------------
+
+test('API 索引包含 Road 融合 / 取消融合 / 混合贴地 / 岔路口路线方法，便于 AI 检索', async () => {
+  const index = await readLocalApiIndex()
+  assert.ok(index, '缺少本地 api-index.json（请先运行 npm run docs:all）')
+  const road = index.classes.find((item) => item.name === 'Road')
+  assert.ok(road, '缺少 Road 类文档')
+  const methods = new Set(road.methods.map((m) => m.name))
+  for (const name of [
+    'mergeRoad',
+    'unmergeRoad',
+    'beginMerge',
+    'exitMerge',
+    'getFusions',
+    'getJunctions',
+    'getClampSamples',
+    'setPointClamp',
+    'setSurface',
+    'setModelHeightProvider',
+    'setSurfacePicker',
+    'setVehicleRoute',
+    'getVehicleRoute'
+  ]) {
+    assert.ok(methods.has(name), `Road 缺少方法 ${name}`)
+  }
+  const examples = new Set(index.examples.map((e) => e.name))
+  assert.ok(examples.has('road'), '缺少 road 示例')
+  assert.ok(examples.has('roadTerrain'), '缺少 roadTerrain 示例')
+})
+
 async function readLocalApiIndex() {
   const candidates = [
     process.env.CESIUM_DEV_KIT_API_INDEX,

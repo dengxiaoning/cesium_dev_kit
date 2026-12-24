@@ -109,7 +109,8 @@ const HANDLE_ROD_ORDER = 400
 const HANDLE_DOT_ORDER = 401
 
 /** 路面绘制参数 */
-export interface RoadThreeSurface {  points: RoadThreePoint[]
+export interface RoadThreeSurface {
+  points: RoadThreePoint[]
   width: number
   /**
    * 可选：左右边线（与 `points` 一一对应，已带各自采样高程）。
@@ -215,7 +216,7 @@ export class RoadThreeLayer {
   private orientations = new Map<string, RoadModelOrientation>()
   private persistOrientation: boolean
 
-  constructor (options: RoadThreeOptions) {
+  constructor(options: RoadThreeOptions) {
     this.THREE = options.three
     this.scene = options.scene
     this.cesium = options.cesium
@@ -249,7 +250,7 @@ export class RoadThreeLayer {
    * 兜底补光：glTF 默认是 PBR 材质（MeshStandardMaterial），没有光源时整模型全黑，
    * 在只有天空 / 地形的精简场景里看起来就像「模型没加载」。
    */
-  private ensureLights (): void {
+  private ensureLights(): void {
     const THREE = this.THREE as any
     const children = this.scene?.children ?? []
     const hasLight = children.some((c: any) => c && c.isLight)
@@ -268,7 +269,7 @@ export class RoadThreeLayer {
   // ------------------------------------------------------------------ 坐标
 
   /** 经纬度 → 渲染坐标（ECEF − 原点） */
-  private toVec (lng: number, lat: number, height: number): any {
+  private toVec(lng: number, lat: number, height: number): any {
     const c = this.cesium.Cartesian3.fromDegrees(lng, lat, height)
     return new this.THREE.Vector3(
       c.x - this.origin.x,
@@ -284,7 +285,7 @@ export class RoadThreeLayer {
    * 摆就永远比路面低 30 cm —— 斜视角下肉眼就是「控制点钻到路下面去了」。
    * 车辆模型 `placeVehicle` 已经是这么处理的，手柄必须一致。
    */
-  private onRoadVec (lng: number, lat: number, height: number | undefined): any {
+  private onRoadVec(lng: number, lat: number, height: number | undefined): any {
     const h = typeof height === 'number' && Number.isFinite(height) ? height : 0
     return this.toVec(lng, lat, h + ROAD_SURFACE_LIFT)
   }
@@ -292,7 +293,7 @@ export class RoadThreeLayer {
   // ------------------------------------------------------------------ 路面
 
   /** 建 / 更新一条路面；返回是否成功 */
-  setRoad (id: string, surface: RoadThreeSurface): boolean {
+  setRoad(id: string, surface: RoadThreeSurface): boolean {
     if (this.disposed) return false
     const THREE = this.THREE
     const samples = surface.points
@@ -568,7 +569,7 @@ export class RoadThreeLayer {
     return true
   }
 
-  removeRoad (id: string): void {
+  removeRoad(id: string): void {
     const item = this.roads.get(id)
     if (!item) return
     this.root.remove(item.mesh)
@@ -576,11 +577,11 @@ export class RoadThreeLayer {
     this.roads.delete(id)
   }
 
-  clearRoads (): void {
+  clearRoads(): void {
     for (const id of Array.from(this.roads.keys())) this.removeRoad(id)
   }
 
-  private textureFor (url: string): any {
+  private textureFor(url: string): any {
     const cached = this.textureCache.get(url)
     if (cached) return cached
     try {
@@ -601,7 +602,7 @@ export class RoadThreeLayer {
   // ------------------------------------------------------------------ 绘制预览
 
   /** 绘制中的预览折线（黄点 + 半透明带） */
-  setPreview (
+  setPreview(
     points: RoadThreePoint[] | null,
     cursor?: RoadThreePoint | null,
     widthMeters?: number
@@ -655,8 +656,9 @@ export class RoadThreeLayer {
       this.preview.add(mesh)
     }
 
-    // 已落点 / 悬停点：球半径按相机尺度放大，否则高空下只有 1px 看不见
-    const dotScale = this.handleScaleValue > 0 ? this.handleScaleValue * 0.9 : 4
+    // 已落点 / 悬停点：球半径随相机尺度缩放，拉近拉远保持稳定屏幕大小；
+    // 比绘制完成后的控制点手柄（1.15 * s）略小一圈，近视距下也要清楚可见
+    const dotScale = this.handleScaleValue > 0 ? this.handleScaleValue : 4
     const dotGeometry = new THREE.SphereGeometry(1, 14, 12)
     const dotMaterial = new THREE.MeshBasicMaterial({
       color: new THREE.Color('#ffd75e'),
@@ -672,7 +674,7 @@ export class RoadThreeLayer {
     }
   }
 
-  clearPreview (): void {
+  clearPreview(): void {
     clearGroup(this.root, this.preview)
   }
 
@@ -686,7 +688,7 @@ export class RoadThreeLayer {
    * @param tangents 每个点的入/出切线端点（用于画杆与箭头）
    * @param visible 是否显示
    */
-  setHandles (
+  setHandles(
     roadId: string,
     points: RoadThreePoint[],
     activeIndex: number | null,
@@ -701,13 +703,13 @@ export class RoadThreeLayer {
   }
 
   /** 隐藏 / 清空手柄 */
-  clearHandles (): void {
+  clearHandles(): void {
     this.handleRefs = null
     if (this.handles) clearGroup(this.root, this.handles)
   }
 
   /** 按 handleRefs 生成手柄网格（尺寸随相机距离实时缩放） */
-  private buildHandles (): void {
+  private buildHandles(): void {
     const ref = this.handleRefs
     if (!ref || !ref.visible) return
     const THREE = this.THREE
@@ -749,7 +751,7 @@ export class RoadThreeLayer {
 
       const dot = new THREE.Mesh(sphere, pointMat)
       dot.position.copy(center)
-      dot.scale.setScalar(s * 0.9)
+      dot.scale.setScalar(s * 1.1)
       dot.renderOrder = HANDLE_DOT_ORDER
       dot.userData.__handle = { roadId, index, kind: 'point' } as RoadThreeHandleHit
       this.handles.add(dot)
@@ -789,7 +791,7 @@ export class RoadThreeLayer {
   }
 
   /** 白色杆 + 端部球 + 指向外侧的箭头锥；杆与箭头都绑定同一手柄元数据 */
-  private addTangent (
+  private addTangent(
     roadId: string,
     index: number,
     end: 'in' | 'out',
@@ -850,7 +852,7 @@ export class RoadThreeLayer {
   }
 
   /** 十字箭头：杆 + 锥，沿 dir 方向摆在中心点外 */
-  private addArrow (
+  private addArrow(
     center: any,
     dir: any,
     length: number,
@@ -885,7 +887,7 @@ export class RoadThreeLayer {
    * 注入手柄尺寸（单位：米，约等于屏幕 4~6px 对应的世界尺寸）。
    * Road 按相机高度逐帧给出，保证拉远拉近的时候手柄屏幕尺寸稳定、不会变成不可点的小点。
    */
-  setHandleScale (meters: number): void {
+  setHandleScale(meters: number): void {
     if (!Number.isFinite(meters) || meters <= 0) return
     const value = Math.min(80, Math.max(0.25, meters))
     if (this.handleScaleValue > 0) {
@@ -902,7 +904,7 @@ export class RoadThreeLayer {
   }
 
   /** 相机到点的距离（从 matrixWorld 取，ThreeScene 禁用 position 自动更新） */
-  private cameraDistance (target: any): number {
+  private cameraDistance(target: any): number {
     const THREE = this.THREE
     const camera = this.scene?.camera
     if (!camera) return 100
@@ -915,14 +917,14 @@ export class RoadThreeLayer {
   }
 
   /** 手柄尺寸：优先用 Road 注入的系数，没有时按相机距离估算 */
-  private handleScale (target: any): number {
+  private handleScale(target: any): number {
     if (this.handleScaleValue > 0) return this.handleScaleValue
     const dist = this.cameraDistance(target)
     return Math.min(60, Math.max(0.35, dist * 0.011))
   }
 
   /** 该经纬度处的东 / 北 / 天方向（ECEF 空间单位向量） */
-  private basisAt (lng: number, lat: number): { east: any; north: any; up: any } {
+  private basisAt(lng: number, lat: number): { east: any; north: any; up: any } {
     const THREE = this.THREE
     const origin = this.cesium.Cartesian3.fromDegrees(lng, lat, 0)
     const up = new THREE.Vector3(origin.x, origin.y, origin.z).normalize()
@@ -935,7 +937,7 @@ export class RoadThreeLayer {
   }
 
   /** 手柄位置随控制点移动时刷新（拖动中调用） */
-  updateHandles (points: RoadThreePoint[]): void {
+  updateHandles(points: RoadThreePoint[]): void {
     const ref = this.handleRefs
     if (!ref) return
     ref.points = points
@@ -945,7 +947,7 @@ export class RoadThreeLayer {
 
   // ------------------------------------------------------------------ 朝向校准
 
-  private normalizeOrientation (value: Partial<RoadModelOrientation> | null | undefined): RoadModelOrientation {
+  private normalizeOrientation(value: Partial<RoadModelOrientation> | null | undefined): RoadModelOrientation {
     const num = (v: any, fallback: number): number =>
       typeof v === 'number' && Number.isFinite(v) ? v : fallback
     return {
@@ -955,7 +957,7 @@ export class RoadThreeLayer {
     }
   }
 
-  private loadOrientations (): void {
+  private loadOrientations(): void {
     if (!this.persistOrientation) return
     try {
       const raw = (globalThis as any).localStorage?.getItem(ROAD_MODEL_ORIENTATION_STORAGE_KEY)
@@ -970,35 +972,35 @@ export class RoadThreeLayer {
     }
   }
 
-  private saveOrientations (): void {
+  private saveOrientations(): void {
     if (!this.persistOrientation) return
     try {
       const data: Record<string, RoadModelOrientation> = {}
       for (const [url, value] of this.orientations) data[url] = value
-      ;(globalThis as any).localStorage?.setItem(
-        ROAD_MODEL_ORIENTATION_STORAGE_KEY,
-        JSON.stringify(data)
-      )
+        ; (globalThis as any).localStorage?.setItem(
+          ROAD_MODEL_ORIENTATION_STORAGE_KEY,
+          JSON.stringify(data)
+        )
     } catch {
       /* 隐私模式 / 配额不足：仅内存生效 */
     }
   }
 
   /** 取某个模型地址已保存的校准（无则返回 undefined） */
-  getModelOrientation (modelUrl: string): RoadModelOrientation | undefined {
+  getModelOrientation(modelUrl: string): RoadModelOrientation | undefined {
     const saved = this.orientations.get(modelUrl)
     return saved ? { ...saved } : undefined
   }
 
   /** 全部已保存的校准（模型地址 → 角度） */
-  listModelOrientations (): Record<string, RoadModelOrientation> {
+  listModelOrientations(): Record<string, RoadModelOrientation> {
     const out: Record<string, RoadModelOrientation> = {}
     for (const [url, value] of this.orientations) out[url] = { ...value }
     return out
   }
 
   /** 保存并立即套用到该模型正在跑的实例上（实时预览） */
-  setModelOrientation (
+  setModelOrientation(
     modelUrl: string,
     orientation: Partial<RoadModelOrientation>,
     persist = true
@@ -1015,7 +1017,7 @@ export class RoadThreeLayer {
   }
 
   /** 清除某个模型的校准，回到默认（+Z 朝前） */
-  resetModelOrientation (modelUrl: string): void {
+  resetModelOrientation(modelUrl: string): void {
     this.orientations.delete(modelUrl)
     this.saveOrientations()
     for (const runtime of this.vehicles.values()) {
@@ -1033,7 +1035,7 @@ export class RoadThreeLayer {
    * 3. 长边与短边差异足够大。
    * 返回建议的 yaw（X 轴为长边 → -90°；Z 轴为长边 → 0°）。
    */
-  suggestOrientation (bindingId: string): RoadModelOrientation | null {
+  suggestOrientation(bindingId: string): RoadModelOrientation | null {
     const runtime = this.vehicles.get(bindingId)
     if (!runtime?.size) return null
     const yaw = suggestYawFromBox(runtime.size)
@@ -1044,7 +1046,7 @@ export class RoadThreeLayer {
   // ------------------------------------------------------------------ 拾取
 
   /** 射线拾取手柄；ndc 为 [-1,1] 归一化坐标 */
-  pickHandle (ndc: { x: number; y: number }): RoadThreeHandleHit | null {
+  pickHandle(ndc: { x: number; y: number }): RoadThreeHandleHit | null {
     const THREE = this.THREE
     if (!this.handles.children.length) return null
     const camera = this.scene?.camera
@@ -1060,7 +1062,7 @@ export class RoadThreeLayer {
   // ------------------------------------------------------------------ 沿程模型
 
   /** 把模型绑到一条已采样好的路径上（three 渲染 + glTF 动画） */
-  async addVehicle (options: {
+  async addVehicle(options: {
     id: string
     modelUrl: string
     samples: RoadThreePoint[]
@@ -1182,7 +1184,7 @@ export class RoadThreeLayer {
   }
 
   /** 本次显式传入 > 该模型已保存的校准 > modelForward 默认 */
-  private resolveOrientation (
+  private resolveOrientation(
     modelUrl: string,
     override?: Partial<RoadModelOrientation>
   ): RoadModelOrientation {
@@ -1195,7 +1197,7 @@ export class RoadThreeLayer {
   }
 
   /** 自动缩放：把模型最高方向缩到约 2m（车辆 / 人物量级），过大的资产则缩到 6m */
-  private autoScale (model: any): number {
+  private autoScale(model: any): number {
     const THREE = this.THREE as any
     try {
       const box = new THREE.Box3().setFromObject(model)
@@ -1210,11 +1212,12 @@ export class RoadThreeLayer {
     }
   }
 
-  private loopRepeat (): any {    const THREE = this.THREE as any
+  private loopRepeat(): any {
+    const THREE = this.THREE as any
     return THREE.LoopRepeat ?? 2201
   }
 
-  private async resolveLoader (): Promise<any> {
+  private async resolveLoader(): Promise<any> {
     if (this.gltfLoader) {
       return new this.gltfLoader()
     }
@@ -1224,14 +1227,14 @@ export class RoadThreeLayer {
   }
 
   /** 模型内动画列表 + 当前播放的动画（面板做下拉用） */
-  vehicleAnimations (id: string): { clips: string[]; current: string | null } | undefined {
+  vehicleAnimations(id: string): { clips: string[]; current: string | null } | undefined {
     const runtime = this.vehicles.get(id)
     if (!runtime) return undefined
     return { clips: [...runtime.clips], current: runtime.animationName }
   }
 
   /** 运行时切换动画（不重新加载模型） */
-  setVehicleAnimation (id: string, name: string): boolean {
+  setVehicleAnimation(id: string, name: string): boolean {
     const runtime = this.vehicles.get(id)
     if (!runtime?.mixer) return false
     const wanted = (name ?? '').trim()
@@ -1257,7 +1260,7 @@ export class RoadThreeLayer {
    * 不重建 root、不重新加载 glTF，只重算里程并按原进度比例保留当前位置。
    * 返回 false 表示该车辆不存在或新路径无效，调用方可回退 addVehicle。
    */
-  updateVehiclePath (
+  updateVehiclePath(
     id: string,
     samples: RoadThreePoint[],
     loop?: boolean
@@ -1286,7 +1289,7 @@ export class RoadThreeLayer {
     return true
   }
 
-  removeVehicle (id: string): void {
+  removeVehicle(id: string): void {
     const runtime = this.vehicles.get(id)
     if (!runtime) return
     this.THREE.Object3D.prototype.remove.call(this.scene, runtime.root)
@@ -1294,12 +1297,12 @@ export class RoadThreeLayer {
     this.vehicles.delete(id)
   }
 
-  clearVehicles (): void {
+  clearVehicles(): void {
     for (const id of Array.from(this.vehicles.keys())) this.removeVehicle(id)
   }
 
   /** 当前位置（经纬度 + 高程），用于面板诊断 */
-  vehiclePosition (id: string): { lng: number; lat: number; height: number } | undefined {
+  vehiclePosition(id: string): { lng: number; lat: number; height: number } | undefined {
     const runtime = this.vehicles.get(id)
     if (!runtime) return undefined
     const p = sampleAt(runtime, runtime.distance)
@@ -1311,7 +1314,7 @@ export class RoadThreeLayer {
    * 取路径切线而不是模型资产朝向：反转、左 / 右车道都已在采样点里体现，
    * 相机跟随据此摆到模型正后方，不会因为资产车头朝向而跑到前面去。
    */
-  vehicleHeading (id: string): number | undefined {
+  vehicleHeading(id: string): number | undefined {
     const runtime = this.vehicles.get(id)
     if (!runtime) return undefined
     const a = sampleAt(runtime, runtime.distance)
@@ -1323,7 +1326,7 @@ export class RoadThreeLayer {
   }
 
   /** 每帧推进：沿路前进 + 摆位 + 动画 */
-  update (dtSeconds: number): void {
+  update(dtSeconds: number): void {
     if (this.disposed) return
     const step = Number.isFinite(dtSeconds) ? Math.max(0, Math.min(0.1, dtSeconds)) : 0
     for (const runtime of this.vehicles.values()) {
@@ -1345,7 +1348,7 @@ export class RoadThreeLayer {
    * 骨骼姿态算的、且只在为 null 时算一次，加载那一刻骨架还没初始化，量出来的是
    * 垃圾（实测 1.85m 的人量出 22m 的偏移）。几何包围盒与动画无关，测一次即可。
    */
-  private measureRestLocalBox (runtime: VehicleRuntime): { min: any; max: any } | null {
+  private measureRestLocalBox(runtime: VehicleRuntime): { min: any; max: any } | null {
     const THREE = this.THREE
     const root = runtime.root
     if (!root || typeof root.updateMatrixWorld !== 'function') return null
@@ -1370,7 +1373,7 @@ export class RoadThreeLayer {
   }
 
   /** 包围盒 8 个角在当前朝向（root 四元数 × root 缩放）下，沿铅垂 up 的最小投影 */
-  private minUpProjection (box: { min: any; max: any }, root: any, up: any): number {
+  private minUpProjection(box: { min: any; max: any }, root: any, up: any): number {
     const THREE = this.THREE
     const scale = root.scale
     const sx = scale ? scale.x : 1
@@ -1394,7 +1397,7 @@ export class RoadThreeLayer {
   }
 
   /** 按里程摆位：位置 + 朝向（Y 上、Z 前，可通过 modelForward 切换） */
-  private placeVehicle (runtime: VehicleRuntime): void {
+  private placeVehicle(runtime: VehicleRuntime): void {
     const THREE = this.THREE
     const p = sampleAt(runtime, runtime.distance)
     // 与路面一致地抬 ROAD_SURFACE_LIFT（0.3 m），否则模型脚底会陷进路面里
@@ -1462,7 +1465,7 @@ export class RoadThreeLayer {
     }
   }
 
-  destroy (): void {
+  destroy(): void {
     if (this.disposed) return
     this.disposed = true
     this.clearVehicles()
@@ -1475,7 +1478,7 @@ export class RoadThreeLayer {
 }
 
 /** 按里程取路径上的插值点 */
-function sampleAt (
+function sampleAt(
   runtime: VehicleRuntime,
   distance: number
 ): RoadThreePoint {
@@ -1503,7 +1506,7 @@ function sampleAt (
  * 路面整条渲 0 像素（手柄还在、面没了）。展开成 drawArrays 后不再需要 EBO，
  * 这一类状态错配从根上免疫；路面每段只多 6 个顶点，代价可忽略。
  */
-function expandByIndices (src: number[], itemSize: number, indices: number[]): number[] {
+function expandByIndices(src: number[], itemSize: number, indices: number[]): number[] {
   const out: number[] = []
   for (let k = 0; k < indices.length; k++) {
     const base = indices[k] * itemSize
@@ -1515,7 +1518,7 @@ function expandByIndices (src: number[], itemSize: number, indices: number[]): n
 /** 材质程序缓存键序号：每个材质一个独立 program，互不牵连 VAO 生命周期 */
 let roadMaterialSeq = 0
 
-function clearGroup (root: any, group: any): void {
+function clearGroup(root: any, group: any): void {
   if (!group) return
   for (const child of [...(group.children ?? [])]) {
     group.remove(child)
@@ -1523,7 +1526,7 @@ function clearGroup (root: any, group: any): void {
   }
 }
 
-function disposeObject (THREE: any, object: any): void {
+function disposeObject(THREE: any, object: any): void {
   if (!object) return
   object.traverse?.((child: any) => {
     child.geometry?.dispose?.()
@@ -1534,7 +1537,7 @@ function disposeObject (THREE: any, object: any): void {
 }
 
 /** 球面距离（米），与 roadCore 内的实现保持同一口径 */
-function distanceMeters (lng1: number, lat1: number, lng2: number, lat2: number): number {
+function distanceMeters(lng1: number, lat1: number, lng2: number, lat2: number): number {
   const R = 6378137
   const toRad = (d: number) => (d * Math.PI) / 180
   const dLat = toRad(lat2 - lat1)

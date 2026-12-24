@@ -108,8 +108,11 @@ export interface RoadMixedClampConfig {
 
 /** 混合贴地逐点采样诊断信息（`getClampSamples` 返回） */
 export interface RoadClampSampleInfo {
+  /** 经度（度） */
   lng: number
+  /** 纬度（度） */
   lat: number
+  /** 最终采用的高程（米，含过渡） */
   height: number
   /** 实际来源 */
   source: 'model' | 'terrain'
@@ -236,7 +239,9 @@ export type RoadMergeKind = 'end-to-end' | 'oblique'
 
 /** 岔路口：支路端点接入主干的位置 */
 export interface RoadJunction {
+  /** 岔路口唯一标识 */
   id: string
+  /** 岔路口形态（当前只有斜边接入） */
   kind: 'oblique'
   /** 主干道路 id */
   hostRoadId: string
@@ -256,8 +261,11 @@ export interface RoadJunction {
 
 /** 单次融合记录：用于「取消融合」完整还原 */
 export interface RoadFusionRecord {
+  /** 融合记录 id（也是 `unmergeRoad()` 的入参） */
   id: string
+  /** 融合形态：端对端（直边）/ 斜边（岔路） */
   kind: RoadMergeKind
+  /** 融合时间（ISO 字符串） */
   createdAt: string
   /** 发起融合 / 合并后存活的主路 id */
   sourceRoadId: string
@@ -285,6 +293,7 @@ export interface RoadFusionRecord {
   }
   /** active 可用；stale 因后续编辑 / 融合已失效，不可直接取消 */
   status: 'active' | 'stale'
+  /** 失效原因（stale 时给出） */
   staleReason?: string
 }
 

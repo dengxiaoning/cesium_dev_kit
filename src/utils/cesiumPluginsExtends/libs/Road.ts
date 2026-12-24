@@ -167,12 +167,21 @@ export type RoadHeightProvider = (lng: number, lat: number) => number | undefine
  * 支持同步逐点采样，可选提供异步高精度批量采样（如 three.js Raycaster / 3D Tiles）。
  */
 export interface RoadModelHeightProvider {
+  /**
+   * 同步逐点采样模型表面高程；取不到返回 `undefined` / `null`
+   * @param lng - 经度（度）
+   * @param lat - 纬度（度）
+   */
   sampleHeight(lng: number, lat: number): number | undefined | null
   /** 推荐实现：返回高度 + 是否命中模型（混合贴地用）；未实现时返回有限高度即视为命中模型 */
   sampleHeightWithSource?(
     lng: number,
     lat: number
   ): RoadSurfaceSample | null | undefined
+  /**
+   * 可选：异步高精度批量采样（仅取高，不判断来源）
+   * @param points - 待采样点（经纬度）
+   */
   sampleHeightsDetailed?(
     points: RoadLngLat[]
   ): Promise<Array<number | undefined | null>>
@@ -217,36 +226,59 @@ export type RoadSurfacePicker = (
 ) => RoadSurfacePick | null | undefined
 
 /** 道路融合执行结果 */
+/** 道路融合执行结果 */
 export interface RoadMergeResult {
+  /** 是否成功 */
   ok: boolean
+  /** 失败原因码：与自身融合 / 距离过远 / 参数无效 / 道路不存在 */
   code?: 'SAME_ROAD' | 'TOO_FAR' | 'INVALID' | 'ROAD_NOT_FOUND'
+  /** 失败说明 */
   message?: string
+  /** 自动识别出的融合形态：端对端 / 斜边 */
   kind?: RoadMergeKind
+  /** 融合记录 id（取消融合时传回 `unmergeRoad()`） */
   fusionId?: string
+  /** 斜边融合生成的岔路口 id */
   junctionId?: string
+  /** 发起融合 / 存活的主路 id */
   sourceRoadId?: string
+  /** 被融合的道路 id */
   targetRoadId?: string
+  /** 受影响的车辆绑定 id（斜边融合需重新指定路线） */
   affectedBindings?: string[]
 }
 
 /** 取消融合执行结果 */
 export interface RoadUnmergeResult {
+  /** 是否成功 */
   ok: boolean
+  /** 失败原因码：记录不存在 / 已失效 / 不是最新记录 */
   code?: 'NOT_FOUND' | 'STALE' | 'NOT_LATEST'
+  /** 失败说明 */
   message?: string
+  /** 还原后的道路 id 列表 */
   restoredRoadIds?: string[]
+  /** 受影响的车辆绑定 id */
   affectedBindings?: string[]
 }
 
 /** 融合记录概要（供面板展示融合关系 / 取消融合按钮） */
 export interface RoadFusionInfo {
+  /** 融合记录 id */
   id: string
+  /** 融合形态：端对端 / 斜边 */
   kind: RoadMergeKind
+  /** 融合时间（ISO 字符串） */
   createdAt: string
+  /** 发起融合 / 存活的主路 id */
   sourceRoadId: string
+  /** 被融合的道路 id */
   targetRoadId: string
+  /** 斜边融合对应的岔路口 id */
   junctionId?: string
+  /** 当前是否可用（stale 为后续编辑 / 融合导致失效） */
   status: 'active' | 'stale'
+  /** 失效原因（stale 时给出） */
   staleReason?: string
   /** 当前是否可执行取消融合 */
   canUnmerge: boolean
@@ -302,17 +334,28 @@ interface HandleMeta {
 
 /** Road 模块实例对外接口 */
 export interface RoadInstance {
-  /** 进入绘制状态：左键加点、移动预览、右键结束落定 */
+  /**
+   * 进入绘制状态：左键加点、移动预览、右键结束落定。
+   * @param options - 新道路的路面配置；`clamp` 可取 `terrain`（默认）/ `ground` / `model` / `mixed` / `absolute`，绘制时沿用所选贴地方式
+   */
   startDraw(options?: RoadSurfaceConfig): void
   /** 取消当前预览 / 绘制 */
   cancelDraw(): void
   /** 选中道路（显示手柄在 M2 实现）；不传参数取消选中 */
   select(id?: string | null): void
-  /** 按标识取道路状态（返回副本） */
+  /**
+   * 按标识取道路状态（返回副本）
+   * @param id - 道路 id
+   */
   getRoad(id: string): RoadState | undefined
   /** 全部道路状态（返回副本数组） */
   getAllRoads(): RoadState[]
-  /** 改宽度 / 材质 / 贴地配置并重渲染 */
+  /**
+   * 改宽度 / 材质 / 贴地配置并重渲染。
+   * `clamp: 'model'` 贴场景模型，`clamp: 'mixed'` 按采样点混合贴模型与地面。
+   * @param id - 道路 id
+   * @param surface - 部分或完整的路面配置（未给出的字段保持原值）
+   */
   setSurface(id: string, surface: RoadSurfaceConfig): void
   /** 单独改宽度 */
   setWidth(id: string, width: number): void
@@ -328,7 +371,13 @@ export interface RoadInstance {
   cancelInsertPoint(): void
   /** 设置某控制点弧度（0~1，0 尖角 / 1 默认平滑）；仅改该点相邻段弯曲度 */
   setPointCurve(id: string, index: number, curve: number): void
-  /** 设置混合贴地某控制点的期望来源（auto / model / terrain）；index 传 'all' 表示全部控制点 */
+  /**
+   * 设置混合贴地某控制点的期望来源（auto / model / terrain）；index 传 'all' 表示全部控制点。
+   * 仅道路 `surface.clamp === 'mixed'` 时生效。
+   * @param id - 道路 id
+   * @param index - 控制点下标，或 `'all'` 表示全部控制点
+   * @param clamp - 期望来源：`model` 强制贴模型，`terrain` 强制贴地面，`auto` 恢复自动检测
+   */
   setPointClamp(id: string, index: number | 'all', clamp: RoadPointClamp): void
   /** 指定当前编辑控制点（展开其切线杆）；传 null 收起切线杆 */
   setActivePoint(index: number | null): void
@@ -375,6 +424,7 @@ export interface RoadInstance {
   /**
    * 注入模型表面高程（`clamp: 'model'` 时使用）。
    * 传 null 清除外部模型采样，退回 Cesium 场景深度采样 / 控制点高程兜底。
+   * @param provider - 模型表面采样器（同步逐点 + 可选异步批量带来源）；`null` 表示清除
    */
   setModelHeightProvider(provider: RoadModelHeightProvider | null): void
   /**
@@ -397,6 +447,7 @@ export interface RoadInstance {
   /**
    * 注入外部地表拾取（如 `terrainEdit.pickSurface(windowPosition)`）。
    * 设置后绘制 / 插点优先用它取落点，能命中 three.js 编辑后的地形网格。
+   * @param picker - 拾取器，第二个参数为当前拾取贴地方式（`model` / `mixed` 时可优先命中模型表面）；`null` 表示清除
    */
   setSurfacePicker(picker: RoadSurfacePicker | null): void
   /**
@@ -408,19 +459,47 @@ export interface RoadInstance {
   detachThreeRenderer(): void
   /** 当前是否使用 three.js 渲染 */
   isThreeRenderer(): boolean
-  /** 把模型绑定到道路并沿路前行；M2 实现沿程实体，当前返回绑定占位 */
+  /**
+   * 把模型绑定到道路并沿路前行。
+   * `config.route` 可指定多段路线（跨岔路口走主干或支路），缺省为绑定道路单段。
+   * @param roadId - 绑定的道路 id
+   * @param config - 车辆 / 模型配置
+   * @returns 绑定 id；道路不存在时返回 undefined
+   */
   attachVehicle(roadId: string, config: VehicleBindConfig): string | undefined
-  /** 停止并解除某一个绑定 */
+  /**
+   * 停止并解除某一个绑定
+   * @param bindingId - 绑定 id
+   */
   stopVehicle(bindingId: string): void
-  /** 进入道路融合选择态：标记发起融合的道路，等待点击另一条目标道路 */
+  /**
+   * 进入道路融合选择态：标记发起融合的道路，等待点击另一条目标道路
+   * @param sourceRoadId - 发起融合的道路 id
+   */
   beginMerge(sourceRoadId: string): void
   /** 退出道路融合选择态（尚未执行融合） */
   exitMerge(): void
-  /** 把 source 融合到 target（自动识别端对端 / 斜边） */
+  /**
+   * 把 source 融合到 target（自动识别端对端 / 斜边）。
+   * 端对端合并成一条路；斜边生成岔路口并把支路端点吸附到主干锚点。
+   * 已融合的道路仍可继续融合（延长 / 再接支路 / 链式合并）。
+   * @param sourceId - 发起融合的道路 id（端对端融合后保留此 id）
+   * @param targetId - 被融合的另一条道路 id
+   * @param options - 识别容差：端点容差 / 接入容差 / 顺接最大夹角
+   * @returns 融合结果；失败时 `ok: false` 并带 `code` 与 `message`
+   */
   mergeRoad(sourceId: string, targetId: string, options?: RoadMergeOptions): RoadMergeResult
-  /** 取消一次已完成的融合，恢复融合前道路与车辆绑定 */
+  /**
+   * 取消一次已完成的融合，恢复融合前道路与车辆绑定。
+   * 只允许按记录从新到旧取消（`getFusions()` 中 `canUnmerge: true` 的记录）。
+   * @param fusionId - 融合记录 id
+   * @returns 取消结果；失败时 `ok: false` 并带 `code`
+   */
   unmergeRoad(fusionId: string): RoadUnmergeResult
-  /** 查询融合记录概要（可按道路过滤） */
+  /**
+   * 查询融合记录概要（可按道路过滤）
+   * @param roadId - 可选：只返回与该道路相关的融合记录
+   */
   getFusions(roadId?: string): RoadFusionInfo[]
   /** 查询当前全部岔路口 */
   getJunctions(): RoadJunction[]
@@ -428,11 +507,20 @@ export interface RoadInstance {
    * 查询某条道路（`clamp === 'mixed'`）的逐点混合采样诊断信息：
    * 每个加密中心线采样点的高程、实际来源（model / terrain）、所属控制点区间与期望来源。
    * 非混合贴地道路返回空数组。
+   * @param roadId - 道路 id
    */
   getClampSamples(roadId: string): RoadClampSampleInfo[]
-  /** 为某辆绑定车辆指定路线并重建路径（Step 3 实现） */
+  /**
+   * 为某辆绑定车辆指定路线并重建路径（跨岔路口时按顺序经过各段道路）。
+   * @param bindingId - 绑定 id
+   * @param route - 路线段列表，如 `[{ roadId: 主干 }, { roadId: 支路 }]`
+   * @returns 是否成功；绑定或路线中的道路不存在时返回 false
+   */
   setVehicleRoute(bindingId: string, route: RoadRouteLeg[]): boolean
-  /** 读取某辆绑定车辆的当前路线 */
+  /**
+   * 读取某辆绑定车辆的当前路线
+   * @param bindingId - 绑定 id
+   */
   getVehicleRoute(bindingId: string): RoadRouteLeg[] | undefined
   /** 删除道路及其绑定 */
   remove(id: string): void
@@ -2935,19 +3023,38 @@ export function createRoadModule(): RoadConstructor {
       const cam: any = this._viewer?.camera
       const camHeight = cam?.positionCartographic?.height
       if (typeof camHeight !== 'number' || !Number.isFinite(camHeight)) return null
-      let refHeight = 0
+      let refHeight: number | undefined
       const road = this._selectedId ? this._roads.get(this._selectedId) : undefined
+      let refPoint: RoadLngLat | undefined
       if (road) {
+        refPoint = road.points[0]
         const pointHeight = road.points
           .map((p) => p.height)
           .find((h): h is number => typeof h === 'number' && Number.isFinite(h))
         if (typeof pointHeight === 'number') refHeight = pointHeight
-        else if (this._bakedHeight.has(road.id)) {
-          refHeight = this._bakedHeight.get(road.id) as number
+        else if (this._bakedHeight.has(road.id)) refHeight = this._bakedHeight.get(road.id)
+      } else if (this._handler) {
+        // 绘制中尚未落定道路：参照高度取最近一个落点 / 悬停点的高程。
+        // 否则退到椭球 0 高程，高海拔地形上「取点标记」和预览带会被放大数倍。
+        const draft = this._floating
+          ? [...this._draftPoints, this._floating]
+          : this._draftPoints
+        for (let i = draft.length - 1; i >= 0; i--) {
+          if (!refPoint) refPoint = draft[i]
+          const h = draft[i]?.height
+          if (typeof h === 'number' && Number.isFinite(h)) {
+            refHeight = h
+            break
+          }
         }
       }
-      if (!Number.isFinite(refHeight)) refHeight = 0
-      const above = Math.max(8, camHeight - refHeight)
+      // 控制点未记录高程（如贴地绘制）时按所在位置采样地表高程，避免退到椭球 0 高程把点放大
+      if (typeof refHeight !== 'number' && refPoint) {
+        const h = this._sampleTerrainHeight(refPoint.lng, refPoint.lat)
+        if (typeof h === 'number' && Number.isFinite(h)) refHeight = h
+      }
+      const ref = typeof refHeight === 'number' ? refHeight : 0
+      const above = Math.max(8, camHeight - ref)
       return Math.min(30, Math.max(0.25, above * 0.009))
     }
 
@@ -4741,7 +4848,7 @@ export function createRoadModule(): RoadConstructor {
           id: `__road-draft#${i}`,
           position,
           point: {
-            pixelSize: isFloating ? 8 : 10,
+            pixelSize: isFloating ? 7 : 9,
             color: isFloating
               ? Cesium.Color.fromCssColorString('#7fb3ff').withAlpha(0.6)
               : Cesium.Color.fromCssColorString('#ffd166'),
@@ -4933,7 +5040,7 @@ export function createRoadModule(): RoadConstructor {
           id,
           position,
           point: {
-            pixelSize: 10,
+            pixelSize: 12,
             color: Cesium.Color.fromCssColorString('#ffd166'),
             outlineColor: Cesium.Color.WHITE,
             outlineWidth: 2,

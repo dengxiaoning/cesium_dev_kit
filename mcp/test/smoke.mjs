@@ -80,7 +80,22 @@ const sceneDoc = {
   camera: { lon: 104.09, lat: 30.65, height: 3000, heading: 0, pitch: -45, roll: 0 },
   nodes: [
     { type: 'layer', id: 'imagery-1', kind: 'imagery', name: '底图', show: true, url: 'https://x/{z}/{y}/{x}' },
-    { type: 'annotation', id: 'node-1', geometry: 'point', positions: [{ lon: 104.09, lat: 30.65 }], label: 'A' }
+    { type: 'annotation', id: 'node-1', geometry: 'point', positions: [{ lon: 104.09, lat: 30.65 }], label: 'A' },
+    {
+      type: 'custom',
+      id: 'road-1',
+      kind: 'road',
+      payload: {
+        id: 'road-1',
+        points: [
+          { lng: 104.09, lat: 30.65 },
+          { lng: 104.091, lat: 30.65 }
+        ],
+        surface: { width: 6, clamp: 'mixed', mixed: { mode: 'model-first', blendMeters: 3 } },
+        vehicles: [{ model: 'car.glb', route: [{ roadId: 'road-1' }] }],
+        createdAt: '2026-12-24T00:00:00.000Z'
+      }
+    }
   ]
 }
 
@@ -143,11 +158,41 @@ try {
     const hit = await callTool('search', { query: api })
     assert.ok(hit.text.includes(api), `API 索引缺 ${api}，快照可能过期（跑 npm run docs:all）`)
   }
-  // 道路插件：车道 / 起点里程 / 反转 / 朝向校准都得能被搜到
-  for (const api of ['attachVehicle', 'setModelOrientation', 'setVehicleAnimation']) {
+  // 道路插件：车道 / 起点里程 / 反转 / 朝向校准 / 融合 / 混合贴地 / 岔路口路线都得能被搜到
+  for (const api of [
+    'attachVehicle',
+    'setModelOrientation',
+    'setVehicleAnimation',
+    'mergeRoad',
+    'unmergeRoad',
+    'getJunctions',
+    'getClampSamples',
+    'setPointClamp',
+    'setVehicleRoute',
+    'setModelHeightProvider'
+  ]) {
     const hit = await callTool('search', { query: api })
     assert.ok(hit.text.includes(api), `API 索引缺 ${api}，快照可能过期（跑 npm run docs:all）`)
   }
+  // 功能话术也能落到方法上（中文连写词通过功能词映射与二字词元命中）
+  for (const [query, expected] of [
+    ['道路融合', 'mergeRoad'],
+    ['取消融合', 'unmergeRoad'],
+    ['斜边融合', 'mergeRoad'],
+    ['岔路口', 'getJunctions'],
+    ['切换路线', 'setVehicleRoute'],
+    ['混合贴地', 'setPointClamp'],
+    ['贴模型', 'setModelHeightProvider']
+  ]) {
+    const hit = await callTool('search', { query })
+    assert.ok(hit.text.includes(expected), `search「${query}」没命中 ${expected}：${hit.text.slice(0, 200)}`)
+  }
+  const roadDoc = await callTool('get_class_doc', { name: 'Road' })
+  assert.ok(roadDoc.text.includes('mergeRoad'), 'get_class_doc Road 缺 mergeRoad')
+  assert.ok(roadDoc.text.includes('unmergeRoad'), 'get_class_doc Road 缺 unmergeRoad')
+  const roadEx = await callTool('get_example', { name: 'roadTerrain' })
+  assert.ok(!roadEx.text.includes('找不到示例'), 'API 索引缺 roadTerrain 示例')
+  assert.ok(quick.text.includes('mergeRoad'), 'get_quickstart 没给出 Road 新能力示例')
   // 水域插件：湖泊/河流绘制、视觉热更新、导入导出、组合门面与草稿拾取点都要能被搜到
   for (const api of ['addWater', 'setWaterPath', 'setVisualOptions', 'refreshHostScopes', 'getDraftPath', 'exportAll']) {
     const hit = await callTool('search', { query: api })
@@ -216,6 +261,8 @@ try {
   assert.ok(!got.isError, `scene_get 报错：${got.text}`)
   assert.ok(got.text.includes('冒烟场景'), 'scene_get 没返回场景名')
   assert.ok(got.text.includes('图层（1）'), 'scene_get 没统计图层')
+  assert.ok(got.text.includes('混合贴地 · 宽 6m · 2 点'), 'scene_get 没读出道路节点摘要')
+  assert.ok(got.text.includes('road` 节点存的是'), 'scene_get 没给出道路节点说明')
   console.log('✔ scene_get：', got.text.split('\n')[0])
 
   // 5. scene_apply

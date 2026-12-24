@@ -77,6 +77,72 @@ function inspect(doc) {
   return { warnings, unknownTypes, duplicates }
 }
 
+/** 道路贴地方式的中文名（与 Road 的 `RoadClampMode` 一一对应） */
+const ROAD_CLAMP_LABELS = {
+  terrain: '跟随地形',
+  ground: '贴地面',
+  model: '贴模型',
+  mixed: '混合贴地',
+  absolute: '绝对高程'
+}
+const ROAD_CLAMP_MODES = new Set(Object.keys(ROAD_CLAMP_LABELS))
+const ROAD_MIXED_MODES = new Set(['model-first', 'by-point'])
+
+/** payload 可能是对象，也可能是 JSON 字符串（AI 手写文档时常见），统一按对象读取 */
+function asObjectPayload(payload) {
+  if (typeof payload !== 'string') return payload
+  try {
+    const parsed = JSON.parse(payload)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : payload
+  } catch {
+    return payload
+  }
+}
+
+/**
+ * 道路节点（kind: 'road'）摘要：只报能指挥下一步动作的字段 ——
+ * 贴地方式、宽度、控制点数、车辆 / 多段路线、岔路口、支路挂接与融合记录。
+ */
+function roadSummary(payload) {
+  const bits = []
+  const surface = payload.surface && typeof payload.surface === 'object' ? payload.surface : {}
+  const clamp = surface.clamp || 'terrain'
+  bits.push(ROAD_CLAMP_LABELS[clamp] || `未知贴地 ${clamp}`)
+  if (isFiniteNumber(surface.width)) bits.push(`宽 ${surface.width}m`)
+  const points = Array.isArray(payload.points) ? payload.points : []
+  bits.push(`${points.length} 点`)
+  if (clamp === 'mixed') {
+    const mixed = surface.mixed && typeof surface.mixed === 'object' ? surface.mixed : {}
+    bits.push(`混合策略 ${mixed.mode || 'model-first'}`)
+    bits.push(`过渡 ${isFiniteNumber(mixed.blendMeters) ? mixed.blendMeters : 3}m`)
+    if (mixed.modelId) bits.push(`目标模型 ${mixed.modelId}`)
+    const tagged = points.filter((p) => p && (p.clamp === 'model' || p.clamp === 'terrain')).length
+    if (tagged) bits.push(`显式控制点 ${tagged}`)
+  } else if (clamp === 'model') {
+    const modelId = surface.model?.id
+    if (modelId) bits.push(`模型 ${modelId}`)
+  }
+  const vehicles = Array.isArray(payload.vehicles) ? payload.vehicles : []
+  if (vehicles.length) {
+    const multi = vehicles.filter((v) => Array.isArray(v?.route) && v.route.length > 1).length
+    bits.push(`车辆 ${vehicles.length}${multi ? `（多段路线 ${multi}）` : ''}`)
+  }
+  const junctions = Array.isArray(payload.junctions) ? payload.junctions : []
+  if (junctions.length) {
+    const branches = junctions.reduce((n, j) => n + (Array.isArray(j?.branches) ? j.branches.length : 0), 0)
+    bits.push(`岔路口 ${junctions.length}（支路 ${branches}）`)
+  }
+  if (payload.mergeRef && typeof payload.mergeRef === 'object') {
+    bits.push(`支路→${payload.mergeRef.hostRoadId || '?'}`)
+  }
+  const records = Array.isArray(payload.fusionRecords) ? payload.fusionRecords : []
+  if (records.length) {
+    const active = records.filter((r) => r?.status !== 'stale').length
+    bits.push(`融合记录 ${active} 生效${records.length > active ? ` / ${records.length - active} 失效` : ''}`)
+  }
+  return bits.join(' · ')
+}
+
 /** 视频位姿的一句话：高度 / 朝向 / 视场，缺哪个就略过哪个 */
 function poseBrief(pose) {
   if (!pose || typeof pose !== 'object') return '无位姿'
@@ -94,12 +160,14 @@ function poseBrief(pose) {
  * 其它适配器由业务自己注册，只能退回「有哪些键」这种保守描述。
  */
 function customSummary(node) {
-  const payload = node.payload
+  const payload = asObjectPayload(node.payload)
   if (Array.isArray(payload)) return `数组（${payload.length} 项）`
   if (!payload || typeof payload !== 'object') {
     return payload === undefined ? '⚠️ 没有 payload' : String(payload)
   }
   const bits = []
+  // road：createRoadAdapter() 导出的单条道路快照（RoadState）
+  if (node.kind === 'road') return roadSummary(payload)
   if (node.kind === 'video') {
     if (payload.name) bits.push(payload.name)
     if (payload.density) bits.push(`密度 ${payload.density}`)
@@ -365,6 +433,14 @@ export function sceneMarkdown(input) {
     if (customs.some((node) => node.kind === 'tiles')) {
       lines.push('> `tiles` 节点存的是样式与抬高量，套在**已存在**的 tileset 上；v0 不按 url 新建 tileset。', '')
     }
+    if (customs.some((node) => node.kind === 'road')) {
+      lines.push(
+        '> `road` 节点存的是 `road.captureState()` 的完整道路快照（控制点 / surface / vehicles / junctions / mergeRef / fusionRecords）；' +
+          '导入时由 `createRoadAdapter()` 调 `road.applyState()` 重建，融合关系与岔路口随节点一起还原。' +
+          '用 `scene_apply` 的 `set-custom` 改 `surface`（只给 `clamp` 等字段时做一层合并）或 `points` 前，先确认点位来自现场导出。',
+        ''
+      )
+    }
   }
 
   if (!doc.nodes.length) {
@@ -506,7 +582,21 @@ function applyEdit(doc, edit) {
         edit.replace || !node.payload || typeof node.payload !== 'object' || Array.isArray(node.payload)
           ? {}
           : node.payload
-      node.payload = { ...base, ...edit.patch }
+      const patch = { ...edit.patch }
+      // 道路节点的 surface 是嵌套对象：只改 clamp 时不该把 width / material 冲掉，做一层合并
+      if (
+        node.kind === 'road' &&
+        !edit.replace &&
+        patch.surface &&
+        typeof patch.surface === 'object' &&
+        !Array.isArray(patch.surface) &&
+        base.surface &&
+        typeof base.surface === 'object' &&
+        !Array.isArray(base.surface)
+      ) {
+        patch.surface = { ...base.surface, ...patch.surface }
+      }
+      node.payload = { ...base, ...patch }
       if (JSON.stringify(node.payload) === before) return 'payload 未变化'
       return `自定义节点 \`${node.id}\` 更新 ${keys.join(' / ')}`
     }
@@ -637,6 +727,12 @@ export function validateScene(input) {
   issues.push(...warnings)
   for (const [type, count] of unknownTypes) issues.push(`${count} 个节点 type=${type} 当前版本不认识`)
   if (duplicates.length) issues.push(`id 重复：${duplicates.join(', ')}`)
+  const roadIds = new Set(
+    doc.nodes
+      .filter((node) => node?.type === 'custom' && node.kind === 'road')
+      .map((node) => node.id)
+      .filter(Boolean)
+  )
   for (const node of doc.nodes) {
     if (node?.type === 'annotation') {
       const need = node.geometry === 'polygon' ? 3 : node.geometry === 'polyline' ? 2 : 1
@@ -645,13 +741,44 @@ export function validateScene(input) {
       }
     }
     if (node?.type === 'custom') {
-      const payload = node.payload
+      const payload = asObjectPayload(node.payload)
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
         issues.push(`自定义节点 ${node.id} 缺少 payload，导入时会被跳过`)
       } else if (node.kind === 'video' && !payload.url) {
         issues.push(`视频节点 ${node.id} 没有 url，导入后不会重建（stream / element 源需业务侧重接）`)
       } else if (node.kind === 'water' && !Array.isArray(payload.scopes)) {
         issues.push(`水域节点 ${node.id} 缺少 scopes 数组，导入后无法恢复水体`)
+      } else if (node.kind === 'road') {
+        const points = Array.isArray(payload.points) ? payload.points : []
+        if (points.length < 2) {
+          issues.push(`道路节点 ${node.id} 控制点不足 2 个，导入后无法生成路面`)
+        } else if (points.some((p) => !p || !isFiniteNumber(p.lng) || !isFiniteNumber(p.lat))) {
+          issues.push(`道路节点 ${node.id} 存在缺少合法 lng / lat 的控制点`)
+        }
+        const surface = payload.surface
+        if (!surface || typeof surface !== 'object' || Array.isArray(surface)) {
+          issues.push(`道路节点 ${node.id} 缺少 surface 配置，导入后会回退默认贴地方式`)
+        } else {
+          if (surface.clamp !== undefined && !ROAD_CLAMP_MODES.has(surface.clamp)) {
+            issues.push(
+              `道路节点 ${node.id} 的贴地方式 "${surface.clamp}" 不认识（应为 terrain / ground / model / mixed / absolute）`
+            )
+          }
+          const mixed = surface.mixed
+          if (surface.clamp === 'mixed' && mixed && typeof mixed === 'object' && mixed.mode && !ROAD_MIXED_MODES.has(mixed.mode)) {
+            issues.push(`道路节点 ${node.id} 的混合贴地策略 "${mixed.mode}" 不认识（应为 model-first / by-point）`)
+          }
+        }
+        for (const junction of Array.isArray(payload.junctions) ? payload.junctions : []) {
+          const host = junction?.hostRoadId
+          if (host && !roadIds.has(host)) {
+            issues.push(`道路节点 ${node.id} 的岔路口指向不存在的主干道路 ${host}，导入后岔路关系可能无法还原`)
+          }
+        }
+        const ref = payload.mergeRef
+        if (ref && typeof ref === 'object' && ref.hostRoadId && !roadIds.has(ref.hostRoadId)) {
+          issues.push(`道路节点 ${node.id} 挂接的主干道路 ${ref.hostRoadId} 不在文档中，导入后可能成为孤立支路`)
+        }
       } else if (node.kind === 'terrain') {
         if (payload.version === 2 && !Array.isArray(payload.regions)) {
           issues.push(`多区域地形节点 ${node.id}（version=2）缺少 regions 数组`)

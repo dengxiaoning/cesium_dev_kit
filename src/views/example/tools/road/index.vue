@@ -2205,8 +2205,9 @@ export default defineComponent({
         }
       }
       this.refreshList()
-      if (firstId)
-        window.setTimeout(() => this.kit?.road.focusVehicle(firstId, 45), 300)
+      const focusId = firstId
+      if (focusId)
+        window.setTimeout(() => this.kit?.road.focusVehicle(focusId, 45), 300)
       return true
     },
 

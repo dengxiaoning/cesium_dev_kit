@@ -3,6 +3,8 @@
 > 道路是 `cesium_dev_kit` 里交互最重的一块：点几个点就能贴地铺出道路，
 > 拖切线杆调弧度、换材质贴图、分左右车道，再把 glTF 模型绑上去沿路行走。
 > 走 three.js 后端时，它和地形编辑器共用同一套场景与深度，编辑过的地形上也照样贴合。
+> 还支持**道路融合**（端对端直连 / 斜边岔路，可连续多次融合与取消融合）与
+> **贴模型 / 混合贴地**（同一条路一部分贴模型、一部分贴地面）。
 > 适用场景：矿区运输道路、园区路网、施工便道、巡检 / 运输车仿真。
 
 ## 原理一句话
@@ -55,8 +57,9 @@ kit.road.setSurfacePicker((win) => kit.terrainEdit.pickSurface(win))
 ```ts
 kit.road.on('create', ({ road }) => console.log('道路落定', road.id, road.points.length))
 
-kit.road.startDraw({ width: 8, material: { color: '#3f444c' }, clampToGround: true })
+kit.road.startDraw({ width: 8, material: { color: '#3f444c' }, clamp: 'terrain' })
 // 左键连续点地面加点，移动鼠标看预览，右键结束落定
+// clamp 可取 terrain（跟随地形，默认）/ ground / model / mixed / absolute，详见「用法十」
 kit.road.select(roadId)      // 选中后出现控制点手柄
 ```
 
@@ -188,10 +191,14 @@ kit.road.setVehicleAnimation(bindingId, 'Walk') // 运行时切换，不重新�
 
 ```ts
 const json = kit.road.exportJson(roadId)          // 单条道路（含车道 / 起点 / 反转 / 朝向）
-const all = kit.road.captureState()               // 全部道路快照
-const result = kit.road.applyState(all)           // 还原，含模型重新绑定
+const all = kit.road.captureState()               // 全部道路快照（含 junctions / mergeRef / fusionRecords / 车辆 route）
+const result = kit.road.applyState(all)           // 还原，含模型重新绑定、岔路口与融合关系
 const glb = kit.road.exportGlb(roadId)            // 路面网格 → GLB
 ```
+
+道路快照通过 `createRoadAdapter()` 接入 `TwinScene`：`kit.twinScene.exportScene()` 会为每条道路
+生成一个 `kind: 'road'` 的自定义节点（`payload` 就是 `RoadState`），`importScene()` 时由
+`road.applyState()` 批量还原，融合记录、岔路口、支路挂接与车辆多段路线都会一起恢复。
 
 `exportGlb()` 输出的是**局部 ENU 网格**：原点经纬度写在 `asset.extras.origin`，
 回场景用 `eastNorthUpToFixedFrame(origin)` 摆回去即可，方便直出给 UE / 建模软件。
@@ -237,6 +244,132 @@ await kit.terrainEdit.setArea({ lng, lat }, { size: 2400, segments: 160 })
 
   仍保留老写法 `setHeightProvider(同一个函数)`（等价于全量重烘），但不再必需。
 
+## 用法九：道路融合（端对端 / 斜边岔路 / 连续融合 / 取消融合）
+
+`mergeRoad(sourceId, targetId)` 会把两条路自动识别成两种形态：
+
+- **端对端（直边）融合** `kind: 'end-to-end'`：两条路端点靠近且方向顺接，合并成一条路，
+  保留发起融合的 `sourceId`；目标路的控制点、车辆、支路挂接都会迁移到主路，
+  接缝位置记在 `fusionRecords` 里（取消时按接缝拆回两条路）。
+- **斜边（岔路）融合** `kind: 'oblique'`：支路端点斜搭到主干中心线上（或端接但夹角过大），
+  支路端点吸附到主干锚点，主干上生成一个 `RoadJunction` 岔路口，
+  支路 `mergeRef` 记录自己接在哪个岔路口、哪个端点。
+
+```ts
+// ① 直接调用：自动判断端对端还是斜边
+const res = kit.road.mergeRoad(sourceId, targetId, {
+  endTolerance: 12,       // 端点—端点视为直连的距离容差（米）
+  snapTolerance: 20,      // 端点—中线视为可接入的距离容差（米）
+  straightAngleDeg: 35    // 端对端顺接的最大夹角（度）
+})
+// res: { ok, kind, fusionId, junctionId?, sourceRoadId, targetRoadId, affectedBindings, code?, message? }
+
+// ② 交互式：进入选择态，等待用户点击另一条目标道路（点地图或列表都可以）
+kit.road.beginMerge(sourceId)
+kit.road.exitMerge()      // 取消选择态，不执行融合
+
+// 查询与取消
+kit.road.getFusions()    // RoadFusionInfo[]：{ id, kind, status, canUnmerge, sourceRoadId, targetRoadId, junctionId? }
+kit.road.getJunctions()   // RoadJunction[]：{ id, hostRoadId, anchor, hostArcLength, branches:[{ roadId, end }] }
+const undo = kit.road.unmergeRoad(res.fusionId)
+// undo: { ok, restoredRoadIds, affectedBindings, code?, message? }
+```
+
+- **可以连续融合**：已融合的道路还能继续融合 —— 端对端延长（接在后面或前面）、
+  作为支路再并入另一条主干、或把带岔路口的主干作为支路挂走（链式合并）。
+  每次融合都会追加一条 `fusionRecords`，历史记录会按新道路重新映射，
+  失效的记录标记为 `status: 'stale'`（`canUnmerge: false`），不能直接取消。
+- **取消融合按记录从新到旧**：`unmergeRoad(fusionId)` 只接受 `getFusions()` 里 `canUnmerge === true`
+  的记录，按融合前快照完整还原两条道路（控制点 / 路面配置 / 车辆），
+  支路挂接被迁移过的也会还原回原来的主干。取消失败会返回 `code`：
+  `NOT_FOUND` / `STALE` / `NOT_LATEST`。
+- **车辆需要重新指定路线**：融合会触发 `merge` 事件并给出 `affectedBindings`；
+  斜边融合后出现岔路口，原来的车辆无法判断走主干还是支路，插件会在 `affectedBindings`
+  对应的绑定上发出 `routeRequired` 事件，`bindings[].options` 列出可选路线：
+
+```ts
+kit.road.on('routeRequired', ({ bindings }) => {
+  for (const item of bindings) {
+    // item.options 是一组 RoadRouteLeg[]，每项形如 [{ roadId: 主干 }, { roadId: 支路 }]
+    console.log(item.bindingId, item.options)
+  }
+})
+
+// 指定路线（按顺序经过的道路段，reverse 表示该段反向走）
+kit.road.setVehicleRoute(bindingId, [
+  { roadId: hostRoadId },
+  { roadId: branchRoadId, reverse: false }
+])
+kit.road.getVehicleRoute(bindingId)
+```
+
+端对端融合后原本指向被合并道路的路线段会自动改指存活主路并重建绑定；
+岔路口上的多段路线会沿 `route` 顺序拼接各段车道点并按 `startOffset` 统一取起点。
+相关事件：`merge` / `unmerge` / `routeRequired` / `routeChange`。
+
+## 用法十：贴模型 `clamp: 'model'` 与混合贴地 `clamp: 'mixed'`
+
+`RoadSurfaceConfig.clamp` 支持五种贴地方式：
+
+| clamp | 含义 |
+| --- | --- |
+| `'terrain'`（默认） | 跟随 Cesium 地形 / 编辑后的地形高程 |
+| `'ground'` | 贴地面 |
+| `'model'` | 整条路贴到场景里的模型 / 3D Tileset 表面 |
+| `'mixed'` | **同一条路一部分贴模型、一部分贴地面**（按采样点逐点判定） |
+| `'absolute'` | 使用控制点自带高程，不采样 |
+
+### 整条路贴模型
+
+```ts
+kit.road.setSurface(roadId, {
+  clamp: 'model',
+  model: { id: 'foundation-test-model', source: 'scene' } // id 省略表示任意场景模型
+})
+```
+
+- 默认 `source: 'scene'`：用 Cesium 场景深度采样，逐采样点取模型顶面高程并烘焙进路面
+  （采样时会先把经纬度映射到当前地表高程再投屏，山地场景也不会投影落空）；
+- 也可以注入自定义采样器 `setModelHeightProvider(provider)`：
+  `sampleHeight(lng, lat)` 同步取高，建议同时实现 `sampleHeightWithSource()` /
+  `sampleHeightsDetailedWithSource()` 返回 `{ height, source: 'model' | 'terrain' }`；
+  传 `null` 退回 Cesium 深度采样 / 控制点高程兜底；
+- 绘制时也可以用 `startDraw({ clamp: 'model' })` 直接画贴模型道路；外部拾取器
+  `setSurfacePicker((win, clamp) => { ... })` 的第二个参数就是当前拾取贴地方式，
+  `clamp` 为 `'model'` / `'mixed'` 时优先返回模型表面的命中点。
+
+### 混合贴地：一部分贴模型、一部分贴地面
+
+```ts
+kit.road.startDraw({
+  width: 6,
+  clamp: 'mixed',
+  mixed: {
+    mode: 'by-point',       // 'model-first'（默认，逐采样点检测，命中模型用模型否则贴地面）
+                            // 或 'by-point'（以控制点 clamp 标记为准，未标记点仍模型优先）
+    modelId: 'foundation-test-model', // 可选：只把该模型当贴合目标
+    blendMeters: 3,         // 模型 ↔ 地面切换的过渡距离（米），0 为硬切换
+    maxBlendStep: 1.5,      // 过渡带允许的最大高差（米），超过则硬切并告警
+    fallback: 'terrain'     // 未命中模型时兜底表面：'terrain' | 'ground'
+  }
+})
+
+// 给单个控制点指定期望来源（'model' | 'terrain' | 'auto'；index 传 'all' 表示全部）
+kit.road.setPointClamp(roadId, 2, 'model')
+kit.road.setPointClamp(roadId, 0, 'terrain')
+
+// 诊断：查看每个加密采样点的高程、实际来源、所属控制点区间与期望来源
+const samples = kit.road.getClampSamples(roadId)
+// [{ lng, lat, height, source: 'model' | 'terrain', segmentIndex, desired: 'model' | 'terrain' | 'auto' }, ...]
+```
+
+- 控制点自身可写 `{ lng, lat, clamp: 'model' | 'terrain' | 'auto' }`，存档会保留；
+- 平坦路段用模型高程、下坡接地面时，把 `blendMeters` 调大让高程平滑过渡；
+  落差超过 `maxBlendStep` 的地方自动硬切，避免把路面拉成斜坡；
+- 模型异步高精度采样完成前先按地表兜底，采样完成后自动重烘；
+- 示例页 `roadTerrain` 里提供了 `addFoundationModel()` 测试辅助，会把
+  `public/static/data/model/foundation.glb` 放到初始编辑区中心，方便直接验证贴模型 / 混合贴地。
+
 ## 常见问题
 
 - **模型看不见 / 全黑**：确认已 `attachThreeRenderer()`；three 后端自带半球光 + 平行光，
@@ -249,6 +382,15 @@ await kit.terrainEdit.setArea({ lng, lat }, { size: 2400, segments: 160 })
 - **地形编辑后道路陷进山里**：没接 `setHeightProvider`，道路还在按 Cesium 原生地形取高。
 - **黄线横穿路面**：贴图 UV 轴向不对，`uv: { swap: true }` 起手，再 `rotate: 90` 微调。
 - **黄虚线变成小方块、沥青糊成一片**：平铺长度没按原图比例算，用 `suggestTextureTile()` 重算 `repeat.x`。
+- **融合后车辆不动 / 只剩主干可走**：斜边融合产生了岔路口，监听 `routeRequired` 并用
+  `setVehicleRoute(bindingId, route)` 明确走主干还是支路；端对端融合的车辆路线会自动改指存活主路。
+- **取消融合报错 `STALE` / `NOT_LATEST`**：只允许按融合记录从新到旧取消；
+  先 `getFusions()` 找到 `canUnmerge: true` 的最新记录再调 `unmergeRoad(fusionId)`。
+- **贴模型道路旋转视角后像「浮起来 / 偏出去」**：先确认模型已加载、`clamp: 'model'` 或 `mixed` 已生效，
+  并在采样完成后重新 `refreshSurface()`；混合贴地可用 `getClampSamples(roadId)` 看每个点实际来源是
+  `model` 还是 `terrain`，判断是否命中模型。
+- **混合贴地一半贴模型一半还是地面**：`mode: 'by-point'` 时检查控制点是否标了 `clamp: 'model'`；
+  `model-first` 时检查 `mixed.modelId` 是否和场景里模型实体 id 一致，以及模型是否在采样时可见。
 
 ## 完整示例
 
