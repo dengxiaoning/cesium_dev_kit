@@ -85,4 +85,72 @@ describe('RoadThreeLayer.setRoad 顶点清洗（路面带整条消失加固）',
     expect(span(posAfter)).toBeGreaterThan(span(posBefore))
   })
 
+})
+
+describe('RoadThreeLayer.updateVehiclePath 原地替换路径', () => {
+  it('替换 samples 并按原进度比例保留 distance，不重建 root', () => {
+    const layer = makeLayer()
+    const root = new THREE.Group()
+    const runtime: any = {
+      id: 'v1',
+      root,
+      mixer: null,
+      action: null,
+      samples: [
+        { lng: 117.1, lat: 36.25, height: 1000 },
+        { lng: 117.101, lat: 36.25, height: 1000 }
+      ],
+      cumulative: [0, 90],
+      total: 90,
+      speed: 5,
+      distance: 45,
+      loop: true,
+      animation: undefined,
+      loaded: true,
+      forward: 'X',
+      modelScale: 1,
+      modelUrl: '/m/a.glb',
+      orientation: { yaw: 0, pitch: 0, roll: 0 },
+      size: new THREE.Vector3(2, 2, 4),
+      clips: [],
+      animationName: null,
+      clipObjects: [],
+      mixerTime: 0,
+      localBox: null
+    }
+    ;(layer as any).vehicles.set('v1', runtime)
+    const nextSamples = [
+      { lng: 117.1, lat: 36.25, height: 1000 },
+      { lng: 117.102, lat: 36.25, height: 1000 },
+      { lng: 117.104, lat: 36.25, height: 1000 }
+    ]
+    const ok = layer.updateVehiclePath('v1', nextSamples, false)
+    expect(ok).toBe(true)
+    expect(runtime.samples).toHaveLength(3)
+    expect(runtime.loop).toBe(false)
+    expect(runtime.total).toBeGreaterThan(90)
+    // 原进度 50% 保留：distance ≈ 新总长的一半
+    expect(runtime.distance).toBeCloseTo(runtime.total * 0.5, 5)
+    expect((layer as any).vehicles.get('v1').root).toBe(root)
   })
+
+  it('车辆不存在或新路径少于 2 点时返回 false', () => {
+    const layer = makeLayer()
+    expect(layer.updateVehiclePath('missing', [
+      { lng: 117.1, lat: 36.25, height: 1000 },
+      { lng: 117.102, lat: 36.25, height: 1000 }
+    ])).toBe(false)
+    const runtime: any = {
+      id: 'v2',
+      root: new THREE.Group(),
+      samples: [],
+      cumulative: [],
+      total: 1,
+      distance: 0,
+      loop: true,
+      speed: 5
+    }
+    ;(layer as any).vehicles.set('v2', runtime)
+    expect(layer.updateVehiclePath('v2', [{ lng: 117.1, lat: 36.25, height: 1000 }])).toBe(false)
+  })
+})

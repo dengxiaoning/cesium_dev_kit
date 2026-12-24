@@ -1252,6 +1252,40 @@ export class RoadThreeLayer {
     }
   }
 
+  /**
+   * 原地替换车辆路径（道路融合 / 取消融合 / 多段路线切换时用）：
+   * 不重建 root、不重新加载 glTF，只重算里程并按原进度比例保留当前位置。
+   * 返回 false 表示该车辆不存在或新路径无效，调用方可回退 addVehicle。
+   */
+  updateVehiclePath (
+    id: string,
+    samples: RoadThreePoint[],
+    loop?: boolean
+  ): boolean {
+    if (this.disposed) return false
+    const runtime = this.vehicles.get(id)
+    if (!runtime) return false
+    if (!Array.isArray(samples) || samples.length < 2) return false
+    const cumulative: number[] = [0]
+    for (let i = 1; i < samples.length; i++) {
+      const prev = samples[i - 1]
+      const cur = samples[i]
+      cumulative.push(
+        cumulative[i - 1] + distanceMeters(prev.lng, prev.lat, cur.lng, cur.lat)
+      )
+    }
+    const total = cumulative[cumulative.length - 1] || 1
+    const oldTotal = runtime.total > 0 ? runtime.total : 1
+    const ratio = Math.max(0, Math.min(1, runtime.distance / oldTotal))
+    runtime.samples = samples
+    runtime.cumulative = cumulative
+    runtime.total = total
+    runtime.distance = ratio * total
+    if (typeof loop === 'boolean') runtime.loop = loop
+    this.placeVehicle(runtime)
+    return true
+  }
+
   removeVehicle (id: string): void {
     const runtime = this.vehicles.get(id)
     if (!runtime) return

@@ -38,6 +38,8 @@
         <el-select v-model="clamp" size="mini" style="flex: 1" popper-class="dark-popper">
           <el-option label="跟随地形" value="terrain" />
           <el-option label="贴地面" value="ground" />
+          <el-option label="贴模型表面" value="model" />
+          <el-option label="混合贴地（模型优先）" value="mixed" />
           <el-option label="绝对高程" value="absolute" />
         </el-select>
       </div>
@@ -83,12 +85,14 @@
 
       <div v-if="!roads.length" class="empty">还没有道路，先在地图上画一条。</div>
 
-      <div v-for="road in roads" :key="road.id" class="road-item" :class="{ active: road.id === selectedId }" @click="selectRoad(road.id)">
+      <div v-for="road in roads" :key="road.id" class="road-item" :class="{ active: road.id === selectedId }" @click="handleRoadListClick(road.id)">
         <div class="road-main">
           <span class="road-name">{{ roadLabel(road) }}</span>
           <span class="road-meta">{{ road.points.length }} 点 · {{ road.surface.width ?? 8 }} m</span>
+          <span v-for="tag in roadTags(road.id)" :key="tag" class="road-tag">{{ tag }}</span>
         </div>
         <div class="road-actions" @click.stop>
+          <el-button v-if="hasUnmergeable(road.id)" size="mini" link type="warning" @click="unmergeLatest(road.id)">取消融合</el-button>
           <el-button size="mini" link type="danger" @click="removeRoad(road.id)">删除</el-button>
         </div>
       </div>
@@ -108,6 +112,8 @@
           <el-select :model-value="selected.surface.clamp ?? 'terrain'" size="mini" style="flex: 1" popper-class="dark-popper" @update:model-value="applyClamp">
             <el-option label="跟随地形" value="terrain" />
             <el-option label="贴地面" value="ground" />
+            <el-option label="贴模型表面" value="model" />
+            <el-option label="混合贴地（模型优先）" value="mixed" />
             <el-option label="绝对高程" value="absolute" />
           </el-select>
         </div>
@@ -118,10 +124,71 @@
           <b>m</b>
         </div>
 
+        <!-- 混合贴地：部分贴模型、部分贴地面，按控制点期望来源 + 过渡距离控制 -->
+        <div v-if="selected.surface.clamp === 'mixed'" class="mixed-box">
+          <div class="mixed-head">混合贴地参数</div>
+          <div class="form-row">
+            <label>过渡距离</label>
+            <input :value="mixedBlendMeters" type="number" min="0" step="0.5" style="flex: 1" @change="onMixedBlendChange" />
+            <b>m</b>
+          </div>
+          <div class="form-row">
+            <label>最大高差</label>
+            <input :value="mixedMaxBlendStep" type="number" min="0" step="0.1" style="flex: 1" @change="onMixedMaxStepChange" />
+            <b>m</b>
+          </div>
+          <div class="btn-row">
+            <el-button size="mini" @click="setAllPointClamp('auto')">全部自动</el-button>
+            <el-button size="mini" @click="setAllPointClamp('terrain')">全部贴地面</el-button>
+            <el-button size="mini" @click="refreshClampSamples">刷新诊断</el-button>
+          </div>
+          <div class="mixed-head">控制点来源（自动 / 贴模型 / 贴地面）</div>
+          <div v-for="(p, i) in selected.points" :key="i" class="form-row">
+            <label>点 {{ i + 1 }}</label>
+            <el-select :model-value="p.clamp ?? 'auto'" size="mini" style="flex: 1" popper-class="dark-popper" @update:model-value="applyPointClamp(i, $event)">
+              <el-option label="自动" value="auto" />
+              <el-option label="贴模型" value="model" />
+              <el-option label="贴地面" value="terrain" />
+            </el-select>
+          </div>
+          <div class="tip">{{ mixedDiagText }}</div>
+          <div v-if="mixedWarning" class="tip warn">{{ mixedWarning }}</div>
+        </div>
+
         <div class="form-row">
           <label>平滑</label>
           <el-switch :model-value="selected.surface.smooth !== false" size="mini" @change="applySmooth" />
           <span class="sub">曲线走向</span>
+        </div>
+
+        <!-- 道路融合：开启后选择另一条道路，自动识别端对端 / 斜边；取消融合始终可用 -->
+        <div class="fusion-box">
+          <div class="form-row">
+            <label>道路融合</label>
+            <el-switch :model-value="mergeMode" size="mini" @change="onMergeSwitch" />
+            <span class="sub wide">{{ mergeMode ? '选择另一条道路完成融合' : '开启后选择目标道路' }}</span>
+          </div>
+          <div v-if="mergeMode" class="tip">
+            融合源：{{ roadName(selected.id) }}。点击地图上另一条道路直接融合；或点击下方列表中的目标道路，先识别形态再确认。
+          </div>
+          <div v-if="pendingMerge" class="merge-confirm">
+            <div class="merge-confirm-text">{{ pendingMerge.message }}</div>
+            <div class="btn-row">
+              <el-button size="mini" type="primary" @click="confirmPendingMerge">确认融合</el-button>
+              <el-button size="mini" @click="cancelPendingMerge">取消</el-button>
+            </div>
+          </div>
+          <div v-if="selectedFusions.length" class="fusion-list">
+            <div class="fusion-head">融合关系（{{ selectedFusions.length }}）</div>
+            <div v-for="f in selectedFusions" :key="f.id" class="fusion-item">
+              <span class="fusion-name">{{ fusionTitle(f) }}</span>
+              <el-tooltip :disabled="f.canUnmerge" :content="fusionUnmergeReason(f)" placement="top">
+                <span>
+                  <el-button size="mini" link type="danger" :disabled="!f.canUnmerge" @click="confirmUnmerge(f)">取消融合</el-button>
+                </span>
+              </el-tooltip>
+            </div>
+          </div>
         </div>
 
         <div class="btn-row">
@@ -265,7 +332,31 @@
             <span class="bind-meta">{{ item.speed ?? 5 }} m/s</span>
             <el-button size="mini" link type="primary" @click="focusBinding(item)">定位</el-button>
             <el-button size="mini" link type="danger" @click="stopBinding(item)">解除</el-button>
+            <div class="bind-diag">路线：{{ bindingRouteText(item) }}</div>
+            <div v-if="bindingRouteOptions(bindingKey(item)).length > 1" class="form-row">
+              <label>切换路线</label>
+              <el-select :model-value="routeKey(bindingRouteById(bindingKey(item)))" size="mini" style="flex: 1" popper-class="dark-popper" @update:model-value="changeBindingRoute(bindingKey(item), $event)">
+                <el-option v-for="(opt, i) in bindingRouteOptions(bindingKey(item))" :key="i" :label="routeText(opt)" :value="routeKey(opt)" />
+              </el-select>
+            </div>
             <div class="bind-diag">{{ diag[bindingKey(item)] || '—' }}</div>
+          </div>
+        </div>
+
+        <!-- 融合 / 取消融合后需要重新指定车辆路线时展示 -->
+        <div v-if="routePrompt" class="fusion-box route-prompt">
+          <div class="fusion-head">车辆路线需要重新指定（{{ routePrompt.reason === 'merge' ? '道路融合' : '取消融合' }}）</div>
+          <div v-if="!routePrompt.bindings.length" class="tip">已全部指定完成。</div>
+          <div v-for="b in routePrompt.bindings" :key="b.bindingId" class="route-pick">
+            <div class="route-pick-head">{{ bindingLabel(b.bindingId) }} · 当前道路 {{ roadName(b.roadId) }}</div>
+            <div class="route-options">
+              <el-button v-for="(opt, i) in b.options" :key="i" size="mini" @click="applyRouteOption(b.bindingId, opt)">
+                {{ routeText(opt) }}
+              </el-button>
+            </div>
+          </div>
+          <div class="btn-row">
+            <el-button size="mini" @click="clearRoutePrompt">关闭</el-button>
           </div>
         </div>
 
@@ -326,6 +417,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader'
 import { defineComponent, markRaw } from 'vue'
 import {
   createKit,
+  detectRoadMerge,
   roadLength,
   suggestTextureTile
 } from '@/utils/cesiumPluginsExtends/index'
@@ -333,6 +425,11 @@ import { staticUrl } from '@/utils/staticUrl'
 import type {
   ResModulesType,
   RoadClampMode,
+  RoadClampSampleInfo,
+  RoadFusionInfo,
+  RoadMergeKind,
+  RoadPointClamp,
+  RoadRouteLeg,
   RoadState,
   RoadStateInput,
   RoadSurfaceMaterial,
@@ -372,6 +469,24 @@ function defaultRoadTexture(): string {
   return DEFAULT_ROAD_TEXTURE
 }
 
+/** 待确认的融合识别结果（列表选择目标道路时先展示，再确认执行） */
+interface MergePrompt {
+  sourceId: string
+  targetId: string
+  kind: RoadMergeKind
+  message: string
+}
+
+/** 车辆路线待指定面板（merge / unmerge 后由 routeRequired 事件填充） */
+interface RoutePrompt {
+  reason: 'merge' | 'unmerge'
+  bindings: Array<{
+    bindingId: string
+    roadId: string
+    options: RoadRouteLeg[][]
+  }>
+}
+
 /** catch 变量在 strict 下是 unknown，统一收口取文案 */
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -403,6 +518,14 @@ export default defineComponent({
       drawing: false,
       roads: [] as RoadState[],
       selectedId: null as string | null,
+      /** 道路融合选择态（开关关闭时正常编辑，开启后点击另一条道路） */
+      mergeMode: false,
+      pendingMerge: null as MergePrompt | null,
+      /** 当前全部融合记录概要（列表标签 / 融合关系 / 取消融合按钮） */
+      fusions: [] as RoadFusionInfo[],
+      /** 混合贴地采样诊断（选中道路 clamp === 'mixed' 时刷新） */
+      clampSamples: [] as RoadClampSampleInfo[],
+      routePrompt: null as RoutePrompt | null,
       activePointIndex: 0,
       // 绘制参数
       width: 8,
@@ -463,6 +586,13 @@ export default defineComponent({
     selected(): RoadState | null {
       return this.roads.find((road) => road.id === this.selectedId) ?? null
     },
+    /** 与当前选中道路相关的融合记录（主干 / 支路 / 合并路） */
+    selectedFusions(): RoadFusionInfo[] {
+      if (!this.selectedId) return []
+      return this.fusions.filter(
+        (f) => f.sourceRoadId === this.selectedId || f.targetRoadId === this.selectedId
+      )
+    },
     bindings(): VehicleBindConfig[] {
       return this.selected?.vehicles ?? []
     },
@@ -484,6 +614,29 @@ export default defineComponent({
     activeCurve(): number {
       const p = this.selected?.points[this.activePointIndexSafe]
       return p && typeof p.curve === 'number' ? p.curve : 1
+    },
+    mixedBlendMeters(): number {
+      return this.selected?.surface.mixed?.blendMeters ?? 3
+    },
+    mixedMaxBlendStep(): number {
+      return this.selected?.surface.mixed?.maxBlendStep ?? 1.5
+    },
+    mixedDiagText(): string {
+      if (!this.selected || this.selected.surface.clamp !== 'mixed') return ''
+      const total = this.clampSamples.length
+      if (!total) return '暂无采样诊断：当前道路还没有可用的模型 / 地面混合采样点'
+      const model = this.clampSamples.filter((s) => s.source === 'model').length
+      const terrain = this.clampSamples.filter((s) => s.source === 'terrain').length
+      return `采样诊断：贴模型 ${model} 点 / 贴地面 ${terrain} 点（共 ${total} 点）`
+    },
+    mixedWarning(): string {
+      if (!this.selected || this.selected.surface.clamp !== 'mixed') return ''
+      const miss = this.clampSamples.filter(
+        (s) => s.desired === 'model' && s.source === 'terrain'
+      ).length
+      return miss
+        ? `有 ${miss} 个采样点「强制贴模型」未命中模型，已回退贴地面`
+        : ''
     },
     /** 道路总长（米），用作起点里程的上限 */
     roadLengthMeters(): number {
@@ -695,6 +848,12 @@ export default defineComponent({
       })
       kit.road.on('select', (payload) => {
         if (payload.type === 'select') {
+          // 切换选中道路时退出融合选择态并收起待确认结果，避免误融合到新选中道路
+          if (this.mergeMode) {
+            this.kit?.road.exitMerge()
+            this.mergeMode = false
+            this.pendingMerge = null
+          }
           this.selectedId = payload.road ? payload.road.id : null
           this.activePointIndex = 0
           this.inserting = false
@@ -733,6 +892,44 @@ export default defineComponent({
             '（检查 glb 地址是否可跨域访问）'
         }
       })
+      // 道路融合 / 取消融合 / 车辆路线联动刷新
+      kit.road.on('merge', (payload) => {
+        if (payload.type !== 'merge') return
+        this.mergeMode = false
+        this.pendingMerge = null
+        this.routePrompt = null
+        this.kit?.road.exitMerge()
+        this.error = ''
+        this.tip =
+          payload.kind === 'oblique'
+            ? '斜边融合完成：已生成岔路口，请为相关车辆指定运行路线'
+            : '端对端融合完成：两条道路已合并为一条'
+        this.refreshList()
+      })
+      kit.road.on('unmerge', (payload) => {
+        if (payload.type !== 'unmerge') return
+        this.routePrompt = null
+        this.error = ''
+        this.tip =
+          payload.kind === 'oblique'
+            ? '已取消斜边融合：岔路口移除，支路恢复为独立道路'
+            : '已取消端对端融合：已还原为两条独立道路'
+        this.refreshList()
+      })
+      kit.road.on('routeRequired', (payload) => {
+        if (payload.type !== 'routeRequired') return
+        this.routePrompt = {
+          reason: payload.reason,
+          bindings: payload.bindings.map((item) => ({
+            bindingId: item.bindingId,
+            roadId: item.roadId,
+            options: item.options.map((legs) => legs.map((leg) => ({ ...leg })))
+          }))
+        }
+        this.tip = '道路融合关系变化：请为受影响车辆重新指定运行路线'
+        this.refreshList()
+      })
+      kit.road.on('routeChange', () => this.refreshList())
 
       // 铺一块可编辑的地表：three 地形网格 + 道路取高用的格网
       await this.buildArea()
@@ -903,8 +1100,8 @@ export default defineComponent({
         return false
       }
       this.kit.road.setHeightProvider(heightProvider)
-      this.kit.road.setSurfacePicker((position: { x: number; y: number }) =>
-        this.pickSurfaceAt(position)
+      this.kit.road.setSurfacePicker((position: { x: number; y: number }, clamp?: RoadClampMode) =>
+        this.pickSurfaceAt(position, clamp)
       )
     },
 
@@ -915,7 +1112,12 @@ export default defineComponent({
      * 高度也是射线交点自己的高度 —— 投回屏幕必然在光标下。这里不能再因为二次投影
      * 超过几像素就退回 `globe.pick`：那会命中编辑区底下被裁掉的原地形，落点会偏出去。
      */
-    pickSurfaceAt(position: { x: number; y: number }) {
+    pickSurfaceAt(position: { x: number; y: number }, clamp?: RoadClampMode) {
+      // 贴模型 / 混合贴地：光标命中 3D 模型时优先取模型表面，避免 three 地形网格挡住模型
+      if (clamp === 'model' || clamp === 'mixed') {
+        const modelHit = this.pickModelSurfaceAt(position)
+        if (modelHit) return modelHit
+      }
       let hit: { lng: number; lat: number; height: number } | null = null
       try {
         hit = this.terrainEdit?.pickSurface(position) ?? null
@@ -946,6 +1148,41 @@ export default defineComponent({
       // 路面是按 heightProvider（编辑格网，纯内存）画的，控制点必须落到同一套高度上，
       // 否则落点掉到 0 高程、和路面差出四百多米。这里沿射线迭代收敛，只为和路面保持一致。
       return ray ? this.rayRefinedHit(ray) : null
+    },
+
+    /** 光标命中 Cesium 模型实体时返回模型表面经纬度 / 高程；没命中返回 null */
+    pickModelSurfaceAt(position: { x: number; y: number }) {
+      const viewer = this.viewer
+      if (!viewer) return null
+      try {
+        const win = new Cesium.Cartesian2(position.x, position.y)
+        const picked: any = viewer.scene.pick(win)
+        if (!picked) return null
+        const id = picked.id
+        const primitive = picked.primitive
+        const isEntityModel = !!(id && (id.model || id.entity?.model))
+        const isModelPrimitive =
+          primitive?.isModel === true ||
+          (typeof Cesium.Model === 'function' && primitive instanceof Cesium.Model)
+        if (!isEntityModel && !isModelPrimitive) return null
+        const cartesian = viewer.scene.pickPosition?.(win)
+        if (!cartesian) return null
+        const carto = Cesium.Cartographic.fromCartesian(cartesian)
+        if (!carto) return null
+        const lng = Cesium.Math.toDegrees(carto.longitude)
+        const lat = Cesium.Math.toDegrees(carto.latitude)
+        if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null
+        return {
+          lng,
+          lat,
+          height:
+            typeof carto.height === 'number' && Number.isFinite(carto.height)
+              ? carto.height
+              : undefined
+        }
+      } catch (err) {
+        return null
+      }
     },
 
     /** 取得到的地表高度：编辑格网优先（纯内存、不等瓦片），区外退回 Cesium 原生地形 */
@@ -1081,12 +1318,339 @@ export default defineComponent({
     refreshList() {
       if (!this.kit) return
       this.roads = this.kit.road.getAllRoads()
+      this.fusions = this.kit.road.getFusions()
       if (
         this.selectedId &&
         !this.roads.some((road) => road.id === this.selectedId)
       ) {
         this.selectedId = null
       }
+      if (
+        this.mergeMode &&
+        (!this.selectedId ||
+          !this.roads.some((road) => road.id === this.selectedId))
+      ) {
+        this.kit.road.exitMerge()
+        this.mergeMode = false
+        this.pendingMerge = null
+      }
+      this.refreshClampSamples()
+    },
+
+    /** 读取选中混合道路的逐点采样诊断（非混合道路清空） */
+    refreshClampSamples() {
+      if (!this.kit || !this.selectedId) {
+        this.clampSamples = []
+        return
+      }
+      const road = this.roads.find((item) => item.id === this.selectedId)
+      this.clampSamples =
+        road?.surface.clamp === 'mixed'
+          ? this.kit.road.getClampSamples(this.selectedId)
+          : []
+    },
+
+    refreshFusions() {
+      this.fusions = this.kit ? this.kit.road.getFusions() : []
+    },
+
+    roadName(id: string): string {
+      const road = this.roads.find((item) => item.id === id)
+      return road ? this.roadLabel(road) : id ? id.slice(-6) : '道路'
+    },
+
+    /** 道路列表标签：岔路口 / 岔路支路 / 已融合 */
+    roadTags(id: string): string[] {
+      const tags = new Set<string>()
+      for (const f of this.fusions) {
+        if (f.sourceRoadId !== id && f.targetRoadId !== id) continue
+        if (f.kind === 'end-to-end') tags.add('已融合')
+        else tags.add(f.sourceRoadId === id ? '岔路口' : '岔路支路')
+      }
+      return [...tags]
+    },
+
+    /** 该道路最近一条可取消的融合记录 */
+    latestUnmergeableFusion(id: string): RoadFusionInfo | null {
+      const list = this.fusions.filter(
+        (f) => f.canUnmerge && (f.sourceRoadId === id || f.targetRoadId === id)
+      )
+      return list.length ? list[list.length - 1] : null
+    },
+
+    hasUnmergeable(id: string): boolean {
+      return this.latestUnmergeableFusion(id) !== null
+    },
+
+    unmergeLatest(id: string) {
+      const fusion = this.latestUnmergeableFusion(id)
+      if (fusion) this.confirmUnmerge(fusion)
+    },
+
+    fusionTitle(f: RoadFusionInfo): string {
+      const peerId =
+        f.sourceRoadId === this.selectedId ? f.targetRoadId : f.sourceRoadId
+      const kind =
+        f.kind === 'oblique' ? '斜边融合（岔路口）' : '端对端融合（直边）'
+      return `${kind} · 与 ${this.roadName(peerId)}`
+    },
+
+    fusionUnmergeReason(f: RoadFusionInfo): string {
+      if (f.status !== 'active') return f.staleReason || '融合记录已失效，无法取消'
+      if (!f.canUnmerge) return '请先取消最近一次融合（后进先出）'
+      return '取消融合并恢复融合前道路与车辆绑定'
+    },
+
+    handleRoadListClick(id: string) {
+      if (this.mergeMode && this.selectedId && id !== this.selectedId) {
+        this.previewMergeTarget(id)
+        return
+      }
+      this.selectRoad(id)
+    },
+
+    onMergeSwitch(value: boolean) {
+      if (!this.kit || !this.selected) {
+        this.mergeMode = false
+        return
+      }
+      if (value) {
+        this.kit.road.exitMerge()
+        this.kit.road.beginMerge(this.selected.id)
+        this.mergeMode = true
+        this.pendingMerge = null
+        this.error = ''
+        this.tip =
+          '已进入道路融合选择态：点击地图上另一条道路直接融合，或点击列表中目标道路识别形态后确认'
+      } else {
+        this.pendingMerge = null
+        this.kit.road.exitMerge()
+        this.mergeMode = false
+        this.tip = '已退出道路融合选择态'
+      }
+    },
+
+    previewMergeTarget(targetId: string) {
+      if (!this.kit || !this.selected) return
+      const target = this.roads.find((road) => road.id === targetId)
+      if (!target || target.id === this.selected.id) return
+      const detection = detectRoadMerge(this.selected, target)
+      if (!detection.ok) {
+        this.error = detection.message || '两条道路无法融合'
+        this.pendingMerge = null
+        return
+      }
+      this.error = ''
+      const angle = Math.round(detection.angleDeg)
+      this.pendingMerge = {
+        sourceId: this.selected.id,
+        targetId: target.id,
+        kind: detection.kind,
+        message:
+          detection.kind === 'oblique'
+            ? `检测结果：斜边融合（将形成岔路口，夹角 ${angle}°，吸附距离 ${detection.distance.toFixed(1)} m）`
+            : `检测结果：端对端融合（顺接，夹角 ${angle}°，接缝距离 ${detection.distance.toFixed(1)} m）`
+      }
+      this.tip = '请确认识别结果：确认后执行融合，取消则留在融合选择态'
+    },
+
+    confirmPendingMerge() {
+      const pending = this.pendingMerge
+      if (!pending || !this.kit) return
+      this.kit.road.exitMerge()
+      const result = this.kit.road.mergeRoad(pending.sourceId, pending.targetId)
+      this.pendingMerge = null
+      this.mergeMode = false
+      if (!result.ok) {
+        this.error = result.message || '道路融合失败'
+        return
+      }
+      this.error = ''
+      this.tip =
+        result.kind === 'oblique'
+          ? '斜边融合完成：已生成岔路口，请为相关车辆指定运行路线'
+          : '端对端融合完成：两条道路已合并为一条'
+      this.refreshList()
+    },
+
+    cancelPendingMerge() {
+      this.pendingMerge = null
+      this.tip = this.mergeMode
+        ? '已取消本次识别，可继续选择其他目标道路'
+        : ''
+    },
+
+    confirmUnmerge(f: RoadFusionInfo) {
+      if (!this.kit) return
+      if (!f.canUnmerge) {
+        this.error = this.fusionUnmergeReason(f)
+        return
+      }
+      const related = this.roads.filter(
+        (road) => road.id === f.sourceRoadId || road.id === f.targetRoadId
+      )
+      const vehicleCount = related.reduce(
+        (n, road) => n + (road.vehicles?.length ?? 0),
+        0
+      )
+      const summary =
+        f.kind === 'end-to-end'
+          ? `将恢复为 2 条独立道路，${vehicleCount} 辆车的运行路线需要重新确认`
+          : `将移除岔路口并恢复支路控制点，${vehicleCount} 辆绑定车辆需要重新确认运行路线`
+      if (!window.confirm(`${summary}，确定取消这次融合吗？`)) return
+      const result = this.kit.road.unmergeRoad(f.id)
+      if (!result.ok) {
+        this.error = result.message || '取消融合失败'
+        return
+      }
+      this.error = ''
+      this.pendingMerge = null
+      this.mergeMode = false
+      this.tip = '已取消融合：道路与车辆绑定已恢复到融合前状态'
+      this.refreshList()
+    },
+
+    routeText(legs: RoadRouteLeg[]): string {
+      if (!legs || !legs.length) return '默认单段'
+      return legs
+        .map(
+          (leg) =>
+            `${this.roadName(leg.roadId)}${leg.reverse ? '（反向）' : ''}`
+        )
+        .join(' → ')
+    },
+
+    bindingRouteText(item: VehicleBindConfig): string {
+      const bindingId = item.meta?.bindingId
+      const route =
+        typeof bindingId === 'string' && this.kit
+          ? this.kit.road.getVehicleRoute(bindingId)
+          : undefined
+      if (route && route.length) return this.routeText(route)
+      if (Array.isArray(item.route) && item.route.length) {
+        return this.routeText(item.route)
+      }
+      return this.routeText([{ roadId: this.selectedId ?? '', reverse: item.reverse === true }])
+    },
+
+    bindingLabel(bindingId: string): string {
+      for (const road of this.roads) {
+        for (const vehicle of road.vehicles ?? []) {
+          if (vehicle.meta?.bindingId === bindingId) {
+            const name = vehicle.model.split('/').pop() || '模型'
+            return `${name} @ ${this.roadName(road.id)}`
+          }
+        }
+      }
+      return `车辆 ${bindingId.slice(-4)}`
+    },
+
+    /** 读取实时道路状态（绑定 / 融合后 this.roads 可能还没刷新） */
+    liveRoads(): RoadState[] {
+      return this.kit ? this.kit.road.getAllRoads() : this.roads
+    },
+
+    /** 车辆绑定所属道路 id */
+    bindingRoadId(bindingId: string): string | null {
+      for (const road of this.liveRoads()) {
+        for (const vehicle of road.vehicles ?? []) {
+          if (vehicle.meta?.bindingId === bindingId) return road.id
+        }
+      }
+      return null
+    },
+
+    routeKey(legs: RoadRouteLeg[]): string {
+      return JSON.stringify(legs.map((leg) => ({ roadId: leg.roadId, reverse: leg.reverse === true })))
+    },
+
+    /** 绑定车辆当前生效路线（供列表内的切换下拉回显） */
+    bindingRouteById(bindingId: string): RoadRouteLeg[] {
+      const route = this.kit ? this.kit.road.getVehicleRoute(bindingId) : undefined
+      if (route && route.length) return route
+      const roadId = this.bindingRoadId(bindingId)
+      return roadId ? [{ roadId }] : []
+    },
+
+    /**
+     * 根据融合岔路口生成该车辆可选路线：单路两个方向 + 主干 / 支路在岔路口可连续衔接的组合。
+     * 支路方向按 mergeRef.end 过滤，确保组合路线确实从岔路口出发 / 到达岔路口。
+     */
+    bindingRouteOptions(bindingId: string): RoadRouteLeg[][] {
+      const id = this.bindingRoadId(bindingId)
+      if (!id || !this.kit) return []
+      const options: RoadRouteLeg[][] = []
+      const push = (legs: RoadRouteLeg[]) => {
+        const key = this.routeKey(legs)
+        if (!options.some((item) => this.routeKey(item) === key)) options.push(legs)
+      }
+      push([{ roadId: id }])
+      push([{ roadId: id, reverse: true }])
+      const roads = this.liveRoads()
+      const road = roads.find((item) => item.id === id)
+      const junctions = this.kit.road.getJunctions()
+      for (const junction of junctions) {
+        if (junction.hostRoadId === id) {
+          for (const branch of junction.branches) {
+            const branchRoad = roads.find((item) => item.id === branch.roadId)
+            const seam = branchRoad?.mergeRef?.end ?? branch.end
+            const startsAtSeam: RoadRouteLeg =
+              seam === 'start'
+                ? { roadId: branch.roadId }
+                : { roadId: branch.roadId, reverse: true }
+            for (const hostReverse of [false, true]) {
+              push([{ roadId: id, reverse: hostReverse }, { ...startsAtSeam }])
+            }
+          }
+        } else {
+          const branch = junction.branches.find((item) => item.roadId === id)
+          if (!branch) continue
+          const seam = road?.mergeRef?.end ?? branch.end
+          const endsAtSeam: RoadRouteLeg =
+            seam === 'start'
+              ? { roadId: id, reverse: true }
+              : { roadId: id }
+          for (const hostReverse of [false, true]) {
+            push([{ ...endsAtSeam }, { roadId: junction.hostRoadId, reverse: hostReverse }])
+          }
+        }
+      }
+      return options
+    },
+
+    changeBindingRoute(bindingId: string, key: string) {
+      if (!this.kit) return
+      const option = this.bindingRouteOptions(bindingId).find(
+        (legs) => this.routeKey(legs) === key
+      )
+      if (option) this.applyRouteOption(bindingId, option)
+    },
+
+    applyRouteOption(bindingId: string, option: RoadRouteLeg[]) {
+      if (!this.kit) return
+      const ok = this.kit.road.setVehicleRoute(
+        bindingId,
+        option.map((leg) => ({ ...leg }))
+      )
+      if (!ok) {
+        this.error = '路线指定失败：道路不存在或路线无效'
+        return
+      }
+      this.error = ''
+      this.tip = `已指定车辆路线：${this.routeText(option)}`
+      if (this.routePrompt) {
+        this.routePrompt = {
+          ...this.routePrompt,
+          bindings: this.routePrompt.bindings.filter(
+            (item) => item.bindingId !== bindingId
+          )
+        }
+      }
+      this.refreshList()
+    },
+
+    clearRoutePrompt() {
+      this.routePrompt = null
     },
 
     selectRoad(id: string) {
@@ -1094,6 +1658,7 @@ export default defineComponent({
       this.kit.road.select(id)
       this.selectedId = id
       this.activePointIndex = 0
+      this.refreshClampSamples()
     },
 
     onWidthChange(event: Event) {
@@ -1116,6 +1681,40 @@ export default defineComponent({
     applyClamp(clamp: RoadClampMode) {
       if (!this.selected || !this.kit) return
       this.kit.road.setSurface(this.selected.id, { clamp })
+      this.refreshClampSamples()
+    },
+
+    /** 修改混合贴地参数（过渡距离 / 最大过渡高差） */
+    applyMixedConfig(patch: { blendMeters?: number; maxBlendStep?: number }) {
+      if (!this.selected || !this.kit) return
+      const current = this.selected.surface.mixed ?? {}
+      this.kit.road.setSurface(this.selected.id, {
+        mixed: { ...current, ...patch }
+      })
+      this.refreshClampSamples()
+    },
+
+    onMixedBlendChange(event: Event) {
+      const value = Number((event.target as HTMLInputElement).value)
+      this.applyMixedConfig({ blendMeters: Number.isFinite(value) ? Math.max(0, value) : 0 })
+    },
+
+    onMixedMaxStepChange(event: Event) {
+      const value = Number((event.target as HTMLInputElement).value)
+      this.applyMixedConfig({ maxBlendStep: Number.isFinite(value) ? Math.max(0, value) : 0 })
+    },
+
+    /** 设置某个控制点（或全部控制点）的期望来源 */
+    applyPointClamp(index: number, clamp: RoadPointClamp) {
+      if (!this.selected || !this.kit) return
+      this.kit.road.setPointClamp(this.selected.id, index, clamp)
+      this.refreshClampSamples()
+    },
+
+    setAllPointClamp(clamp: RoadPointClamp) {
+      if (!this.selected || !this.kit) return
+      this.kit.road.setPointClamp(this.selected.id, 'all', clamp)
+      this.refreshClampSamples()
     },
 
     applySmooth(value: boolean) {
@@ -1730,17 +2329,28 @@ export default defineComponent({
 
     removeRoad(id: string) {
       if (!this.kit) return
+      if (this.mergeMode && this.selectedId === id) {
+        this.kit.road.exitMerge()
+        this.mergeMode = false
+        this.pendingMerge = null
+      }
       this.kit.road.remove(id)
       if (this.selectedId === id) this.selectedId = null
       this.inserting = false
+      this.refreshList()
     },
 
     clearAll() {
       if (!this.kit) return
+      this.kit.road.exitMerge()
       this.kit.road.clear()
+      this.mergeMode = false
+      this.pendingMerge = null
+      this.routePrompt = null
       this.selectedId = null
       this.drawing = false
       this.inserting = false
+      this.refreshList()
       this.tip = '已清空全部道路'
     },
 
@@ -1842,6 +2452,9 @@ export default defineComponent({
         return
       }
       const result = this.kit.road.applyState(this.resolveStateUrls(states))
+      this.mergeMode = false
+      this.pendingMerge = null
+      this.routePrompt = null
       this.refreshList()
       this.tip =
         `还原成功 ${result.restored} 条` +
@@ -2126,5 +2739,92 @@ export default defineComponent({
 }
 .tip {
   color: #7ddfa6;
+}
+.road-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 10px;
+  line-height: 16px;
+  color: #ffe08a;
+  background: rgba(255, 196, 61, 0.16);
+  border: 1px solid rgba(255, 208, 102, 0.35);
+}
+.mixed-box {
+  margin: 8px 0;
+  padding: 8px;
+  border: 1px solid rgba(147, 197, 253, 0.28);
+  border-radius: 6px;
+  background: rgba(14, 28, 48, 0.72);
+}
+.mixed-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: #b7dcff;
+  margin: 4px 0 6px;
+}
+.mixed-box .tip.warn {
+  color: #ffd27a;
+  border-color: rgba(255, 196, 61, 0.4);
+}
+.fusion-box {
+  margin: 8px 0;
+  padding: 8px;
+  border: 1px solid rgba(110, 226, 255, 0.22);
+  border-radius: 6px;
+  background: rgba(10, 30, 44, 0.72);
+}
+.fusion-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: #9fe6ff;
+  margin-bottom: 6px;
+}
+.fusion-list {
+  margin-top: 6px;
+}
+.fusion-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  border-top: 1px dashed rgba(110, 226, 255, 0.14);
+}
+.fusion-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: #d9f4ff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.merge-confirm {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid rgba(255, 208, 102, 0.38);
+  border-radius: 6px;
+  background: rgba(44, 34, 10, 0.55);
+}
+.merge-confirm-text {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #ffe08a;
+}
+.route-pick {
+  padding: 6px 0;
+  border-top: 1px dashed rgba(110, 226, 255, 0.14);
+}
+.route-pick-head {
+  font-size: 12px;
+  color: #d9f4ff;
+  margin-bottom: 4px;
+}
+.route-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 </style>

@@ -29,7 +29,18 @@ export interface RoadExtendsApi {
  */
 export const Road = createSingleImport<RoadExtendsApi>([], RoadCom, 'road') as SingleImportConstructor<RoadExtendsApi>
 
-export { createRoadAdapter } from '../libs/Road'
+export {
+  createRoadAdapter,
+  detectRoadMerge,
+  resolveMixedClampConfig,
+  isMixedClampConfigEqual,
+  resolveMixedDesiredSource,
+  resolveSampleSegmentInfo,
+  resolveSampleSegmentIndex,
+  resolveMixedDesiredSources,
+  resolveMixedSamples,
+  blendMixedSources
+} from '../libs/Road'
 export type {
   RoadInstance,
   RoadConstructor,
@@ -42,6 +53,20 @@ export type {
   RoadStateInput,
   RoadSurfaceConfig,
   RoadSurfaceMaterial,
+  RoadSurfaceSample,
+  RoadMixedClampConfig,
+  RoadMixedClampMode,
+  RoadPointClamp,
+  RoadClampSampleInfo,
   VehicleBindConfig,
-  RoadClampMode
+  RoadClampMode,
+  RoadMergeKind,
+  RoadMergeResult,
+  RoadUnmergeResult,
+  RoadFusionInfo,
+  RoadRouteLeg,
+  RoadJunction,
+  RoadFusionRecord,
+  RoadMergeOptions,
+  MergeDetectionResult
 } from '../libs/Road'

@@ -6,9 +6,17 @@
  */
 import type {
   RoadApplyResult,
+  RoadFusionRecord,
+  RoadJunction,
   RoadLngLat,
+  RoadMergeKind,
+  RoadMixedClampConfig,
+  RoadMixedClampMode,
+  RoadPointClamp,
+  RoadRouteLeg,
   RoadState,
-  RoadStateInput
+  RoadStateInput,
+  RoadSurfaceSample
 } from './types'
 
 /** 判断是否为有限数值（过滤 NaN / Infinity / undefined） */
@@ -48,6 +56,9 @@ export function normalizePoints(input: Array<unknown> | undefined): RoadLngLat[]
     }
     const point: RoadLngLat = { lng: item.lng, lat: item.lat }
     if (isFiniteNumber(item.height)) point.height = item.height
+    if (item.clamp === 'model' || item.clamp === 'terrain' || item.clamp === 'auto') {
+      point.clamp = item.clamp
+    }
     if (isFiniteNumber(item.curve)) point.curve = item.curve
     if (item.tangent && isFiniteNumber(item.tangent.lng) && isFiniteNumber(item.tangent.lat)) {
       point.tangent = { lng: item.tangent.lng, lat: item.tangent.lat }
@@ -57,20 +68,54 @@ export function normalizePoints(input: Array<unknown> | undefined): RoadLngLat[]
   return out
 }
 
+/** 深拷贝车辆绑定配置（含 route / meta / 三轴校准） */
+function cloneVehicleConfig(v: NonNullable<RoadState['vehicles']>[number]) {
+  return {
+    ...v,
+    meta: v.meta ? { ...v.meta } : undefined,
+    modelOrientation: v.modelOrientation ? { ...v.modelOrientation } : undefined,
+    route: Array.isArray(v.route) ? v.route.map((leg) => ({ ...leg })) : undefined
+  }
+}
+
+/** 深拷贝岔路口 */
+function cloneJunction(j: RoadJunction): RoadJunction {
+  return {
+    ...j,
+    anchor: { ...j.anchor },
+    branches: Array.isArray(j.branches) ? j.branches.map((b) => ({ ...b })) : []
+  }
+}
+
+/** 深拷贝融合记录（before 里的道路快照递归深拷贝） */
+function cloneFusionRecord(r: RoadFusionRecord): RoadFusionRecord {
+  return {
+    ...r,
+    before: {
+      source: cloneRoadState(r.before.source),
+      target: cloneRoadState(r.before.target)
+    }
+  }
+}
+
 /** 深拷贝一条道路状态（避免外部引用篡改内部数据） */
 export function cloneRoadState(road: RoadState): RoadState {
   return {
     id: road.id,
-    points: road.points.map((p) => ({ ...p })),
-    surface: road.surface ? { ...road.surface } : {},
-    vehicles: road.vehicles
-      ? road.vehicles.map((v) => ({
-          ...v,
-          meta: v.meta ? { ...v.meta } : undefined,
-          modelOrientation: v.modelOrientation ? { ...v.modelOrientation } : undefined
-        }))
-      : undefined,
+    points: road.points.map((p) => ({ ...p, tangent: p.tangent ? { ...p.tangent } : undefined })),
+    surface: road.surface
+      ? {
+          ...road.surface,
+          material: road.surface.material ? { ...road.surface.material } : undefined,
+          model: road.surface.model ? { ...road.surface.model } : undefined,
+          mixed: road.surface.mixed ? { ...road.surface.mixed } : undefined
+        }
+      : {},
+    vehicles: road.vehicles ? road.vehicles.map(cloneVehicleConfig) : undefined,
     meta: road.meta ? { ...road.meta } : undefined,
+    junctions: road.junctions ? road.junctions.map(cloneJunction) : undefined,
+    mergeRef: road.mergeRef ? { ...road.mergeRef } : undefined,
+    fusionRecords: road.fusionRecords ? road.fusionRecords.map(cloneFusionRecord) : undefined,
     createdAt: road.createdAt
   }
 }
@@ -985,6 +1030,429 @@ export function pickLocomotionAnimation<T extends AnimationLike>(
 }
 
 /**
+ * 归一化车辆路线：过滤非法段、合并连续重复段；为空时回退到所属道路单段。
+ */
+export function normalizeRoute(
+  route: unknown,
+  fallbackRoadId: string
+): RoadRouteLeg[] {
+  const out: RoadRouteLeg[] = []
+  if (Array.isArray(route)) {
+    for (const item of route) {
+      if (!item || typeof item !== 'object') continue
+      const leg = item as { roadId?: unknown; reverse?: unknown }
+      if (typeof leg.roadId !== 'string' || !leg.roadId) continue
+      const next: RoadRouteLeg = { roadId: leg.roadId }
+      if (leg.reverse === true) next.reverse = true
+      const last = out[out.length - 1]
+      if (last && last.roadId === next.roadId && Boolean(last.reverse) === Boolean(next.reverse)) {
+        continue
+      }
+      out.push(next)
+    }
+  }
+  if (!out.length) out.push({ roadId: fallbackRoadId })
+  return out
+}
+
+/** 判断两段路线是否完全一致 */
+export function sameRoute(a: RoadRouteLeg[] | undefined, b: RoadRouteLeg[] | undefined): boolean {
+  const ra = a ?? []
+  const rb = b ?? []
+  if (ra.length !== rb.length) return false
+  for (let i = 0; i < ra.length; i++) {
+    if (ra[i].roadId !== rb[i].roadId || Boolean(ra[i].reverse) !== Boolean(rb[i].reverse)) {
+      return false
+    }
+  }
+  return true
+}
+
+/** 两个局部平面米向量的夹角（度，0~180） */
+function angleBetweenMeterVectors(a: { x: number; y: number }, b: { x: number; y: number }): number {
+  const la = Math.hypot(a.x, a.y)
+  const lb = Math.hypot(b.x, b.y)
+  if (la < 1e-9 || lb < 1e-9) return 0
+  const dot = Math.min(1, Math.max(-1, (a.x * b.x + a.y * b.y) / (la * lb)))
+  return (Math.acos(dot) * 180) / Math.PI
+}
+
+/** 点在中心线上的投影结果 */
+export interface MergePointProjection {
+  /** 最近投影点 */
+  point: RoadLngLat
+  /** 所在的中心线段索引（0..n-2） */
+  segmentIndex: number
+  /** 段内比例 0~1 */
+  t: number
+  /** 到中心线的距离（米） */
+  distance: number
+  /** 距中心线起点的弧长（米） */
+  arcLength: number
+}
+
+/**
+ * 把点投影到中心线上（最近点）。
+ * 使用点所在纬度做局部平面投影，距离单位为米；点数不足返回 undefined。
+ */
+export function projectPointToCenterline(
+  centerline: RoadLngLat[],
+  target: RoadLngLat
+): MergePointProjection | undefined {
+  if (!Array.isArray(centerline) || centerline.length < 2 || !isValidLngLat(target)) return undefined
+  const refLat = target.lat
+  const pt = projectMeters(target, refLat)
+  let acc = 0
+  let best: MergePointProjection | undefined
+  for (let i = 0; i < centerline.length - 1; i++) {
+    const a = centerline[i]
+    const b = centerline[i + 1]
+    const pa = projectMeters(a, refLat)
+    const pb = projectMeters(b, refLat)
+    const dx = pb.x - pa.x
+    const dy = pb.y - pa.y
+    const lenSq = dx * dx + dy * dy
+    let t = lenSq > 1e-12 ? ((pt.x - pa.x) * dx + (pt.y - pa.y) * dy) / lenSq : 0
+    t = Math.min(1, Math.max(0, t))
+    const cx = pa.x + dx * t
+    const cy = pa.y + dy * t
+    const distance = Math.hypot(pt.x - cx, pt.y - cy)
+    if (!best || distance < best.distance) {
+      const point: RoadLngLat = {
+        lng: a.lng + (b.lng - a.lng) * t,
+        lat: a.lat + (b.lat - a.lat) * t
+      }
+      const height = lerpHeight(a, b, t)
+      if (height !== undefined) point.height = height
+      best = {
+        point,
+        segmentIndex: i,
+        t,
+        distance,
+        arcLength: acc + haversineDistance(a, point)
+      }
+    }
+    acc += haversineDistance(a, b)
+  }
+  return best
+}
+
+export interface RoadMergeOptions {
+  /** 端点—端点视为直连的距离容差（米） */
+  endTolerance?: number
+  /** 端点—中心线视为可接入的距离容差（米） */
+  snapTolerance?: number
+  /** 端对端顺接的最大夹角（度） */
+  straightAngleDeg?: number
+}
+
+export type MergeDetectionResult =
+  | {
+      ok: true
+      kind: 'end-to-end'
+      sourceEnd: 'start' | 'end'
+      targetEnd: 'start' | 'end'
+      distance: number
+      angleDeg: number
+    }
+  | {
+      ok: true
+      kind: 'oblique'
+      branchRoadId: string
+      branchEnd: 'start' | 'end'
+      hostRoadId: string
+      anchor: RoadLngLat
+      hostSegmentIndex: number
+      hostArcLength: number
+      distance: number
+      angleDeg: number
+    }
+  | { ok: false; code: 'TOO_FAR' | 'SAME_ROAD' | 'INVALID'; message: string }
+
+/** 取一条道路用于检测的中心线（按 surface.smooth 做样条加密） */
+function mergeCenterline(road: RoadState): RoadLngLat[] {
+  const points = normalizePoints(road.points)
+  if (points.length < 2) return points
+  return smoothPoints(points, resolveSmoothSamples(road.surface?.smooth))
+}
+
+/** 端点向外方向（局部米平面向量）：从道路内部指向端点 */
+function outwardVector(centerline: RoadLngLat[], end: 'start' | 'end'): { x: number; y: number } {
+  const n = centerline.length
+  if (n < 2) return { x: 0, y: 0 }
+  const p = end === 'start' ? centerline[0] : centerline[n - 1]
+  const inner = end === 'start' ? centerline[1] : centerline[n - 2]
+  return deltaMeters(inner, p)
+}
+
+/** 从接缝进入道路的方向（局部米平面向量）：start = 起点→第二点，end = 终点→倒数第二点 */
+function intoRoadVector(centerline: RoadLngLat[], end: 'start' | 'end'): { x: number; y: number } {
+  const n = centerline.length
+  if (n < 2) return { x: 0, y: 0 }
+  const p = end === 'start' ? centerline[0] : centerline[n - 1]
+  const next = end === 'start' ? centerline[1] : centerline[n - 2]
+  return deltaMeters(p, next)
+}
+
+/** 投影处的主干切线方向（局部米平面向量） */
+function centerlineTangentAt(
+  centerline: RoadLngLat[],
+  segmentIndex: number
+): { x: number; y: number } {
+  const a = centerline[Math.min(segmentIndex, centerline.length - 2)]
+  const b = centerline[Math.min(segmentIndex + 1, centerline.length - 1)]
+  return deltaMeters(a, b)
+}
+
+/**
+ * 自动识别两条道路的融合形态：
+ * - 端对端（直边）：源端点与目标端点距离 ≤ endTolerance，且方向顺接夹角 ≤ straightAngleDeg；
+ * - 斜边（岔路）：源端点投影到目标中心线距离 ≤ snapTolerance（中段，或端点但夹角大）。
+ * 若源端点未命中，会再对称检测一次（目标端点投影到源中心线）。
+ */
+export function detectRoadMerge(
+  source: RoadState,
+  target: RoadState,
+  options: RoadMergeOptions = {}
+): MergeDetectionResult {
+  if (!source || !target || !Array.isArray(source.points) || !Array.isArray(target.points)) {
+    return { ok: false, code: 'INVALID', message: '道路状态无效' }
+  }
+  if (source.id && target.id && source.id === target.id) {
+    return { ok: false, code: 'SAME_ROAD', message: '不能与自身融合' }
+  }
+  const clSource = mergeCenterline(source)
+  const clTarget = mergeCenterline(target)
+  if (clSource.length < 2 || clTarget.length < 2) {
+    return { ok: false, code: 'INVALID', message: '道路控制点不足' }
+  }
+  const widthA = clampWidth(source.surface?.width)
+  const widthB = clampWidth(target.surface?.width)
+  const maxWidth = Math.max(widthA, widthB)
+  const endTolerance =
+    typeof options.endTolerance === 'number' && options.endTolerance > 0
+      ? options.endTolerance
+      : Math.max(3, 0.5 * maxWidth)
+  const snapTolerance =
+    typeof options.snapTolerance === 'number' && options.snapTolerance > 0
+      ? options.snapTolerance
+      : Math.max(5, 0.75 * maxWidth)
+  const straightAngleDeg =
+    typeof options.straightAngleDeg === 'number' && options.straightAngleDeg > 0
+      ? options.straightAngleDeg
+      : 40
+  const tolAngle = (straightAngleDeg * Math.PI) / 180
+
+  const ends: Array<'start' | 'end'> = ['start', 'end']
+  type EndToEndCandidate = {
+    kind: 'end-to-end'
+    sourceEnd: 'start' | 'end'
+    targetEnd: 'start' | 'end'
+    distance: number
+    angleDeg: number
+  }
+  type ObliqueCandidate = {
+    kind: 'oblique'
+    branchRoadId: string
+    branchEnd: 'start' | 'end'
+    hostRoadId: string
+    anchor: RoadLngLat
+    hostSegmentIndex: number
+    hostArcLength: number
+    distance: number
+    angleDeg: number
+  }
+  const endCandidates: EndToEndCandidate[] = []
+  const obliqueCandidates: ObliqueCandidate[] = []
+
+  // 1) 端点—端点：端对端
+  for (const se of ends) {
+    const sp = se === 'start' ? clSource[0] : clSource[clSource.length - 1]
+    const sVec = outwardVector(clSource, se)
+    for (const te of ends) {
+      const tp = te === 'start' ? clTarget[0] : clTarget[clTarget.length - 1]
+      const distance = haversineDistance(sp, tp)
+      if (distance > endTolerance) continue
+      const tInto = intoRoadVector(clTarget, te)
+      const angle = angleBetweenMeterVectors(sVec, tInto)
+      if (angle <= tolAngle) {
+        endCandidates.push({ kind: 'end-to-end', sourceEnd: se, targetEnd: te, distance, angleDeg: angle })
+      }
+    }
+  }
+
+  // 2) 源端点 → 目标中心线：斜边
+  const targetTotal = roadLength(clTarget)
+  for (const se of ends) {
+    const sp = se === 'start' ? clSource[0] : clSource[clSource.length - 1]
+    const proj = projectPointToCenterline(clTarget, sp)
+    if (!proj || proj.distance > snapTolerance) continue
+    const nearEnd = proj.arcLength <= endTolerance || targetTotal - proj.arcLength <= endTolerance
+    const sVec = outwardVector(clSource, se)
+    const tVec = centerlineTangentAt(clTarget, proj.segmentIndex)
+    const lineAngle = angleBetweenMeterVectors(sVec, tVec)
+    const acute = Math.min(lineAngle, 180 - lineAngle)
+    // 端点附近且方向顺接：按端对端处理（即使端点缺口略大于 endTolerance 但在吸附容差内，
+    // 也优先直连延伸，避免被误判成“目标整条路作为支路挂到源路上”的斜边分支）
+    if (nearEnd && acute <= straightAngleDeg) {
+      const targetEnd: 'start' | 'end' = proj.arcLength <= endTolerance ? 'start' : 'end'
+      const tp = targetEnd === 'start' ? clTarget[0] : clTarget[clTarget.length - 1]
+      endCandidates.push({
+        kind: 'end-to-end',
+        sourceEnd: se,
+        targetEnd,
+        distance: haversineDistance(sp, tp),
+        angleDeg: acute
+      })
+      continue
+    }
+    obliqueCandidates.push({
+      kind: 'oblique',
+      branchRoadId: source.id,
+      branchEnd: se,
+      hostRoadId: target.id,
+      anchor: proj.point,
+      hostSegmentIndex: proj.segmentIndex,
+      hostArcLength: proj.arcLength,
+      distance: proj.distance,
+      angleDeg: acute
+    })
+  }
+
+  // 3) 对称兜底：目标端点 → 源中心线（用户可能把主干当成了发起道路）
+  if (!endCandidates.length && !obliqueCandidates.length) {
+    const sourceTotal = roadLength(clSource)
+    for (const te of ends) {
+      const tp = te === 'start' ? clTarget[0] : clTarget[clTarget.length - 1]
+      const proj = projectPointToCenterline(clSource, tp)
+      if (!proj || proj.distance > snapTolerance) continue
+      const tVec = outwardVector(clTarget, te)
+      const sTan = centerlineTangentAt(clSource, proj.segmentIndex)
+      const lineAngle = angleBetweenMeterVectors(tVec, sTan)
+      const acute = Math.min(lineAngle, 180 - lineAngle)
+      const nearSourceEnd =
+        proj.arcLength <= endTolerance || sourceTotal - proj.arcLength <= endTolerance
+      // 对称方向同样是端点顺接时按端对端，不能把已有岔路口的主干当成支路挂上去
+      if (nearSourceEnd && acute <= straightAngleDeg) {
+        const sourceEnd: 'start' | 'end' = proj.arcLength <= endTolerance ? 'start' : 'end'
+        const sp = sourceEnd === 'start' ? clSource[0] : clSource[clSource.length - 1]
+        endCandidates.push({
+          kind: 'end-to-end',
+          sourceEnd,
+          targetEnd: te,
+          distance: haversineDistance(sp, tp),
+          angleDeg: acute
+        })
+        continue
+      }
+      obliqueCandidates.push({
+        kind: 'oblique',
+        branchRoadId: target.id,
+        branchEnd: te,
+        hostRoadId: source.id,
+        anchor: proj.point,
+        hostSegmentIndex: proj.segmentIndex,
+        hostArcLength: proj.arcLength,
+        distance: proj.distance,
+        angleDeg: acute
+      })
+    }
+  }
+
+  if (endCandidates.length) {
+    endCandidates.sort((a, b) => a.distance - b.distance)
+    return { ok: true, ...endCandidates[0] }
+  }
+  if (obliqueCandidates.length) {
+    obliqueCandidates.sort((a, b) => a.distance - b.distance)
+    return { ok: true, ...obliqueCandidates[0] }
+  }
+  return { ok: false, code: 'TOO_FAR', message: '两条道路距离过远，无法融合' }
+}
+
+/**
+ * 端对端融合后，把车辆原来的 startOffset / reverse 映射到合并后的道路。
+ *
+ * 约定：
+ * - 合并后道路以合并点列为正方向，总长 totalLength；
+ * - 原道路在合并点列中占据 [mergedStart, mergedEnd]；
+ * - reversedInMerge 表示原道路点列在合并时是否被反转；
+ * - 行进方向在合并后为正方向时：reverse=false，startOffset = 物理起点距合并起点；
+ *   反向时：reverse=true，startOffset = totalLength - 物理起点。
+ */
+export function mapVehicleOffsetAfterMerge(params: {
+  startOffset?: number
+  reverse?: boolean
+  mergedStart: number
+  mergedEnd: number
+  reversedInMerge: boolean
+  totalLength: number
+}): { startOffset: number; reverse: boolean } {
+  const len = Math.max(0, params.mergedEnd - params.mergedStart)
+  const total = Math.max(len, params.totalLength)
+  const raw = typeof params.startOffset === 'number' && Number.isFinite(params.startOffset)
+    ? Math.max(0, Math.min(len, params.startOffset))
+    : 0
+  const reverse = params.reverse === true
+  // 原行进方向在合并正方向上是递增（true）还是递减（false）
+  const travelIncreasing = reverse === params.reversedInMerge
+  if (travelIncreasing) {
+    // 物理行进起点 = mergedStart + raw
+    return { startOffset: params.mergedStart + raw, reverse: false }
+  }
+  // 物理行进起点 = mergedEnd - raw；反向 startOffset = totalLength - 物理起点
+  return { startOffset: total - (params.mergedEnd - raw), reverse: true }
+}
+
+/**
+ * 取消端对端融合时，把合并道路上的车辆按物理行进起点映射回拆分后的原道路。
+ * 返回 undefined 表示起点不落在该原道路区间内。
+ */
+export function mapMergedOffsetToOriginal(params: {
+  /** 合并道路上的 startOffset */
+  startOffset?: number
+  /** 合并道路上的 reverse */
+  reverse?: boolean
+  /** 合并后道路总长（米） */
+  totalLength: number
+  /** 原道路在合并点列中的起止弧长 [mergedStart, mergedEnd] */
+  mergedStart: number
+  mergedEnd: number
+  /** 原道路点列在合并时是否被反转 */
+  reversedInMerge: boolean
+  /** 原道路自身长度（米） */
+  originalLength: number
+}): { startOffset: number; reverse: boolean } | undefined {
+  const total = Math.max(0, params.totalLength)
+  const offset = typeof params.startOffset === 'number' && Number.isFinite(params.startOffset)
+    ? Math.max(0, params.startOffset)
+    : 0
+  // 车辆行进起点在合并道路上的物理坐标（距合并起点，正方向）
+  const physicalStart = params.reverse === true ? total - offset : offset
+  const a = params.mergedStart
+  const b = params.mergedEnd
+  const eps = 1e-3
+  if (physicalStart < a - eps || physicalStart > b + eps) return undefined
+  const mergedForward = params.reverse !== true
+  const d = Math.max(0, Math.min(b - a, physicalStart - a))
+  // 原道路：reversedInMerge=false 时原点序正方向 = 合并正方向；true 时相反
+  let reverse: boolean
+  let startOffset: number
+  if (mergedForward) {
+    // 合并上向正方向走：沿原道路是正向（未反转）还是反向（反转）
+    reverse = params.reversedInMerge
+    startOffset = d
+  } else {
+    reverse = !params.reversedInMerge
+    startOffset = (b - a) - d
+  }
+  if (typeof params.originalLength === 'number' && params.originalLength > 0) {
+    startOffset = Math.max(0, Math.min(params.originalLength, startOffset))
+  }
+  return { startOffset, reverse }
+}
+
+/**
  * 校验并归一化一条待还原的道路状态。
  * 返回校验通过的规范状态，或失败原因（不抛出异常）。
  */
@@ -999,16 +1467,339 @@ export function validateRoadState(
   if (points.length < 2) {
     return { ok: false, message: '控制点至少需要 2 个有效经纬度' }
   }
+  const vehicles = Array.isArray(input.vehicles)
+    ? input.vehicles.map((v) => {
+        const item = cloneVehicleConfig(v)
+        const roadId = typeof input.id === 'string' && input.id ? input.id : ''
+        item.route = v.route ? normalizeRoute(v.route, roadId) : undefined
+        return item
+      })
+    : undefined
   const state: RoadState = {
     id: typeof input.id === 'string' && input.id ? input.id : genRoadId(seq),
     points,
-    surface: input.surface ? { ...input.surface } : {},
-    vehicles: Array.isArray(input.vehicles) ? input.vehicles.map((v) => ({ ...v })) : undefined,
+    surface: input.surface
+      ? {
+          ...input.surface,
+          material: input.surface.material ? { ...input.surface.material } : undefined,
+          model: input.surface.model ? { ...input.surface.model } : undefined,
+          mixed: input.surface.mixed ? { ...input.surface.mixed } : undefined
+        }
+      : {},
+    vehicles,
     meta: input.meta ? { ...input.meta } : undefined,
+    junctions: Array.isArray(input.junctions) ? input.junctions.map(cloneJunction) : undefined,
+    mergeRef:
+      input.mergeRef && typeof input.mergeRef === 'object'
+        ? { ...input.mergeRef }
+        : undefined,
+    fusionRecords: Array.isArray(input.fusionRecords)
+      ? input.fusionRecords.map(cloneFusionRecord)
+      : undefined,
     createdAt:
       typeof input.createdAt === 'string' && input.createdAt
         ? input.createdAt
         : new Date().toISOString()
   }
   return { ok: true, state }
+}
+
+// ============================================================================
+// 混合贴地（clamp: 'mixed'）：来源解析、控制点区间映射、混合过渡与配置比较
+// ============================================================================
+
+/** 混合贴地默认过渡距离（米） */
+export const ROAD_MIXED_DEFAULT_BLEND_METERS = 3
+/** 混合贴地默认允许过渡的最大高差（米） */
+export const ROAD_MIXED_DEFAULT_MAX_BLEND_STEP = 1.5
+
+/** 归一化后的混合贴地配置（缺省值已补齐） */
+export interface NormalizedRoadMixedClampConfig {
+  mode: RoadMixedClampMode
+  modelId?: string
+  blendMeters: number
+  maxBlendStep: number
+  fallback: 'terrain' | 'ground'
+}
+
+/** 补齐混合贴地默认值，非法数值回退默认；不修改入参 */
+export function resolveMixedClampConfig(
+  config?: RoadMixedClampConfig
+): NormalizedRoadMixedClampConfig {
+  const blend = config?.blendMeters
+  const step = config?.maxBlendStep
+  const normalized: NormalizedRoadMixedClampConfig = {
+    mode: config?.mode === 'by-point' ? 'by-point' : 'model-first',
+    modelId: typeof config?.modelId === 'string' && config.modelId ? config.modelId : undefined,
+    blendMeters:
+      isFiniteNumber(blend) && blend >= 0 ? blend : ROAD_MIXED_DEFAULT_BLEND_METERS,
+    maxBlendStep:
+      isFiniteNumber(step) && step >= 0 ? step : ROAD_MIXED_DEFAULT_MAX_BLEND_STEP,
+    fallback: config?.fallback === 'ground' ? 'ground' : 'terrain'
+  }
+  return normalized
+}
+
+/** 判断两条道路的混合贴地配置是否一致（缺省值按默认语义比较） */
+export function isMixedClampConfigEqual(
+  a?: RoadMixedClampConfig,
+  b?: RoadMixedClampConfig
+): boolean {
+  const x = resolveMixedClampConfig(a)
+  const y = resolveMixedClampConfig(b)
+  return (
+    x.mode === y.mode &&
+    x.modelId === y.modelId &&
+    x.blendMeters === y.blendMeters &&
+    x.maxBlendStep === y.maxBlendStep &&
+    x.fallback === y.fallback
+  )
+}
+
+/**
+ * 解析单个控制点 / 采样点的期望来源：
+ * 显式 `model` / `terrain` 直接采用；`auto` / 缺省返回 `auto`（按模型命中检测决定）。
+ * `by-point` 模式下未标记点同样返回 `auto` 作为模型优先兜底。
+ */
+export function resolveMixedDesiredSource(
+  pointClamp?: RoadPointClamp,
+  mode: RoadMixedClampMode = 'model-first'
+): RoadPointClamp {
+  if (pointClamp === 'model' || pointClamp === 'terrain') return pointClamp
+  // mode 目前两种策略对未标记点都走自动检测兜底，保留参数便于后续扩展
+  return mode === 'by-point' ? 'auto' : 'auto'
+}
+
+/** 采样点所属的控制点区间信息 */
+export interface RoadSampleSegmentInfo {
+  /** 所属控制点区间索引（0 ~ controlPoints.length - 2） */
+  segmentIndex: number
+  /** 在区间内的投影比例 0~1 */
+  t: number
+  /** 最近控制点索引；用于继承控制点 clamp 标记（区间中点前归左点，中点后归右点） */
+  nearestControlPointIndex: number
+}
+
+/**
+ * 把加密 / 采样后的点映射回控制点区间。
+ * 采用局部平面坐标投影到控制点折线，取最近区间；用于继承控制点 clamp 标记与诊断信息。
+ */
+export function resolveSampleSegmentInfo(
+  controlPoints: RoadLngLat[],
+  samples: RoadLngLat[]
+): RoadSampleSegmentInfo[] {
+  const out: RoadSampleSegmentInfo[] = []
+  if (!Array.isArray(samples) || !samples.length) return out
+  if (!Array.isArray(controlPoints) || controlPoints.length < 2) {
+    return samples.map(() => ({
+      segmentIndex: 0,
+      t: 0,
+      nearestControlPointIndex: 0
+    }))
+  }
+  const lastSeg = controlPoints.length - 2
+  for (const s of samples) {
+    let bestSeg = 0
+    let bestT = 0
+    let bestDist = Infinity
+    for (let i = 0; i <= lastSeg; i++) {
+      const a = controlPoints[i]
+      const b = controlPoints[i + 1]
+      const cosLat = Math.cos((((a.lat + b.lat) / 2) * Math.PI) / 180) || 1
+      const sx = (b.lng - a.lng) * METER_PER_DEG_LAT * cosLat
+      const sy = (b.lat - a.lat) * METER_PER_DEG_LAT
+      const lenSq = sx * sx + sy * sy
+      const px = (s.lng - a.lng) * METER_PER_DEG_LAT * cosLat
+      const py = (s.lat - a.lat) * METER_PER_DEG_LAT
+      let t = lenSq > 1e-12 ? (px * sx + py * sy) / lenSq : 0
+      t = Math.max(0, Math.min(1, t))
+      const dx = px - sx * t
+      const dy = py - sy * t
+      const distSq = dx * dx + dy * dy
+      if (distSq < bestDist - 1e-9) {
+        bestDist = distSq
+        bestSeg = i
+        bestT = t
+      }
+    }
+    out.push({
+      segmentIndex: bestSeg,
+      t: bestT,
+      // 中点前归左控制点、中点后归右控制点，使不同标记在区间中点切换
+      nearestControlPointIndex:
+        bestT <= 0.5 ? bestSeg : Math.min(bestSeg + 1, controlPoints.length - 1)
+    })
+  }
+  return out
+}
+
+/** 仅返回每个采样点所属的控制点区间索引 */
+export function resolveSampleSegmentIndex(
+  controlPoints: RoadLngLat[],
+  samples: RoadLngLat[]
+): number[] {
+  return resolveSampleSegmentInfo(controlPoints, samples).map((info) => info.segmentIndex)
+}
+
+/** 按控制点 clamp 标记解析每个采样点的期望来源 */
+export function resolveMixedDesiredSources(
+  controlPoints: RoadLngLat[],
+  samples: RoadLngLat[],
+  mode: RoadMixedClampMode = 'model-first'
+): RoadPointClamp[] {
+  const infos = resolveSampleSegmentInfo(controlPoints, samples)
+  return infos.map((info) => {
+    const cp = controlPoints[info.nearestControlPointIndex]
+    return resolveMixedDesiredSource(cp?.clamp, mode)
+  })
+}
+
+/** 混合采样结果：逐点高程、实际来源与告警 */
+export interface RoadMixedResolution {
+  heights: Array<number | undefined>
+  sources: Array<'model' | 'terrain' | undefined>
+  warnings: string[]
+}
+
+/**
+ * 根据显式标记 / 自动结果，从「模型样本 + 地形样本」中为每个采样点选高程与来源。
+ * - `model`：模型命中用它；未命中回退地形并产生告警；
+ * - `terrain`：只用地形高程；
+ * - `auto`：模型命中用模型，否则用地形。
+ */
+export function resolveMixedSamples(
+  modelSamples: Array<RoadSurfaceSample | null | undefined>,
+  terrainSamples: Array<number | null | undefined>,
+  desiredSources: RoadPointClamp[],
+  config?: RoadMixedClampConfig
+): RoadMixedResolution {
+  const n = Math.max(
+    Array.isArray(modelSamples) ? modelSamples.length : 0,
+    Array.isArray(terrainSamples) ? terrainSamples.length : 0,
+    Array.isArray(desiredSources) ? desiredSources.length : 0
+  )
+  const heights: Array<number | undefined> = new Array(n)
+  const sources: Array<'model' | 'terrain' | undefined> = new Array(n)
+  const warnings: string[] = []
+  const normalized = resolveMixedClampConfig(config)
+  const fallbackLabel = normalized.fallback === 'ground' ? '地面' : '地形'
+  for (let i = 0; i < n; i++) {
+    const desired = resolveMixedDesiredSource(desiredSources?.[i], normalized.mode)
+    const model = modelSamples?.[i]
+    const modelHit =
+      !!model &&
+      isFiniteNumber(model.height) &&
+      model.source === 'model'
+    const terrainRaw = terrainSamples?.[i]
+    const terrainH = isFiniteNumber(terrainRaw) ? terrainRaw : undefined
+    if (desired === 'terrain') {
+      if (terrainH !== undefined) {
+        heights[i] = terrainH
+        sources[i] = 'terrain'
+      } else {
+        warnings.push(`第 ${i} 个采样点强制贴${fallbackLabel}但未取到高程`)
+      }
+      continue
+    }
+    if (desired === 'model') {
+      if (modelHit && model) {
+        heights[i] = model.height
+        sources[i] = 'model'
+      } else if (terrainH !== undefined) {
+        heights[i] = terrainH
+        sources[i] = 'terrain'
+        warnings.push(`第 ${i} 个采样点强制贴模型但未命中模型，已回退${fallbackLabel}`)
+      } else {
+        warnings.push(`第 ${i} 个采样点强制贴模型未命中且无${fallbackLabel}高程`)
+      }
+      continue
+    }
+    // auto：模型优先，未命中走地形
+    if (modelHit && model) {
+      heights[i] = model.height
+      sources[i] = 'model'
+    } else if (terrainH !== undefined) {
+      heights[i] = terrainH
+      sources[i] = 'terrain'
+    } else {
+      warnings.push(`第 ${i} 个采样点未命中模型且无${fallbackLabel}高程`)
+    }
+  }
+  return { heights, sources, warnings }
+}
+
+/** 混合过渡结果 */
+export interface RoadMixedBlendResult {
+  heights: Array<number | undefined>
+  /** 因高差超过 maxBlendStep 而未做过渡的来源切换边界（后一个采样点索引） */
+  blockedBoundaries: number[]
+}
+
+/** 缓动函数，保证过渡带两端斜率为 0 */
+function smoothStep01(t: number): number {
+  const x = Math.max(0, Math.min(1, t))
+  return x * x * (3 - 2 * x)
+}
+
+/**
+ * 在模型 / 地面来源切换点附近按沿程里程做高度过渡。
+ * - `blendMeters <= 0` 或切换高差 > `maxBlendStep`：保持硬切换，并记录 blockedBoundaries；
+ * - 过渡带以相邻来源切换的两个采样点中点为界，前后各 `blendMeters / 2`。
+ * 不修改入参 heights / sources，返回新的高度数组。
+ */
+export function blendMixedSources(
+  samples: RoadLngLat[],
+  heights: Array<number | undefined>,
+  sources: Array<'model' | 'terrain' | undefined>,
+  blendMeters: number = ROAD_MIXED_DEFAULT_BLEND_METERS,
+  maxBlendStep: number = ROAD_MIXED_DEFAULT_MAX_BLEND_STEP
+): RoadMixedBlendResult {
+  const result = heights.slice()
+  const blockedBoundaries: number[] = []
+  const n = Math.min(samples?.length ?? 0, result.length)
+  if (n < 2) return { heights: result, blockedBoundaries }
+  const blend =
+    isFiniteNumber(blendMeters) && blendMeters > 0
+      ? blendMeters
+      : 0
+  const maxStep =
+    isFiniteNumber(maxBlendStep) && maxBlendStep >= 0
+      ? maxBlendStep
+      : ROAD_MIXED_DEFAULT_MAX_BLEND_STEP
+  // 累计沿程里程
+  const dist: number[] = new Array(n)
+  dist[0] = 0
+  for (let i = 1; i < n; i++) {
+    dist[i] = dist[i - 1] + haversineDistance(samples[i - 1], samples[i])
+  }
+  for (let i = 1; i < n; i++) {
+    const s0 = sources?.[i - 1]
+    const s1 = sources?.[i]
+    const h0 = heights?.[i - 1]
+    const h1 = heights?.[i]
+    if (
+      !s0 ||
+      !s1 ||
+      s0 === s1 ||
+      !isFiniteNumber(h0) ||
+      !isFiniteNumber(h1)
+    ) {
+      continue
+    }
+    if (blend <= 0 || Math.abs(h1 - h0) > maxStep) {
+      blockedBoundaries.push(i)
+      continue
+    }
+    const boundary = (dist[i - 1] + dist[i]) / 2
+    const start = boundary - blend / 2
+    const end = boundary + blend / 2
+    const span = end - start || 1
+    for (let j = 0; j < n; j++) {
+      if (dist[j] <= start || dist[j] >= end) continue
+      if (!isFiniteNumber(result[j])) continue
+      const u = smoothStep01((dist[j] - start) / span)
+      result[j] = h0 + (h1 - h0) * u
+    }
+  }
+  return { heights: result, blockedBoundaries }
 }

@@ -6,6 +6,17 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.16.0 - 2026-12-24
+
+### 新增 / 变更（Added / Changed）
+
+- - Road 道路模块新增道路融合能力：支持端对端（直边）与斜边（岔路口）自动识别融合，新增 `beginMerge / exitMerge / mergeRoad / unmergeRoad / getFusions / getJunctions` 与 `merge / unmerge / routeRequired` 事件；每次融合保存完整快照，支持按 LIFO 取消融合并还原道路与车辆绑定；已融合道路锁定几何编辑并在删除时级联清理关联。
+  - Road 新增车辆多段路线：`VehicleBindConfig.route / routePolicy`、`setVehicleRoute / getVehicleRoute / routeChange`，支持跨岔路口拼接多段路径，`RoadThreeLayer.updateVehiclePath` 原地替换 three 车辆路径且保留进度。
+  - Road 贴地方式新增 `clamp: 'model'`（贴模型表面）：支持外部 `RoadModelHeightProvider` 与 Cesium 深度 / `CLAMP_TO_3D_TILE` 采样、异步高精度重烘焙、`pickPosition` 拾取与 `perPositionHeight` 路面渲染。
+  - 示例页 `road` / `road-terrain` 增加「贴模型表面」选项、道路融合开关、融合关系与取消融合操作、车辆路线指派面板；`roadCore` 新增 `detectRoadMerge / projectPointToCenterline / normalizeRoute / sameRoute / mapVehicleOffsetAfterMerge / mapMergedOffsetToOriginal` 纯函数。
+  - Road 贴地方式新增 `clamp: 'mixed'`（混合贴地）：同一条道路可按控制点期望来源（`auto / model / terrain`）与 `surface.mixed`（`mode / blendMeters / maxBlendStep / fallback`）在模型与地面之间多次切换，支持平滑过渡、高差保护硬切换、`getClampSamples` 采样诊断、`setPointClamp` 控制点来源编辑；车辆路径、多段路线、端对端融合配置校验、斜边融合与取消融合快照、存档往返均联动；示例页增加混合贴地参数、控制点来源列表与采样诊断告警。
+  - Road 融合支持连续多次融合：已融合（含岔路口 / 历史融合记录）的道路可继续端对端延伸或作为支路再并入其他主干 / 挂接新支路；端对端合并迁移目标路岔路口、支路引用与融合记录，取消融合时按 `branchTransfer` 还原原挂接与岔路口；`detectRoadMerge` 对端点顺接的小缺口优先判为端对端，不再把已有岔路口的主干误判为斜边支路。
+
 ## 1.15.1 - 2026-12-23
 
 ### 修复（Fixed）

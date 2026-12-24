@@ -201,7 +201,7 @@ let customLoader = null
 /** 默认观察位置：泰山一带，地形起伏明显，适合演示开挖 */
 const DEFAULT_CENTER = [117.1, 36.25]
 
-const TDT_KEY = '7eb11c0c503429878691ac917238f87f'
+const TDT_KEY = '65a5f62a964c1d5b23fa81bc34147973'
 const TDT_SUBDOMAINS = ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7']
 
 /**
@@ -1148,7 +1148,7 @@ export default {
 .panel {
   position: absolute;
   left: 16px;
-  bottom: 16px;
+  top: 16px;
   z-index: 20;
   width: 300px;
   /* 顶部 50px 是全局固定 Header（layout/component/header.vue），

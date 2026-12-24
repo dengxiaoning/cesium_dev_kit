@@ -35,7 +35,22 @@ import {
   reversePath,
   suggestTextureTile,
   transformUv,
-  deltaMeters
+  deltaMeters,
+  detectRoadMerge,
+  projectPointToCenterline,
+  normalizeRoute,
+  sameRoute,
+  mapVehicleOffsetAfterMerge,
+  mapMergedOffsetToOriginal,
+  resolveMixedClampConfig,
+  isMixedClampConfigEqual,
+  resolveMixedDesiredSource,
+  resolveSampleSegmentInfo,
+  resolveSampleSegmentIndex,
+  resolveMixedDesiredSources,
+  resolveMixedSamples,
+  blendMixedSources,
+  cloneRoadState
 } from '../src/utils/cesiumPluginsExtends/libs/road/roadCore'
 import {
   buildRibbonMesh,
@@ -1206,13 +1221,20 @@ describe('Road M2 沿程绑定', () => {
     road.destroy()
   })
 
-  it('setSurfacePicker 命中时优先用于取点', () => {
+  it('setSurfacePicker 命中时优先用于取点，并把当前贴地方式传给拾取器', () => {
     const road: any = new Road(makeViewer(), makeCesium())
-    road.setSurfacePicker(() => ({ lng: 118.5, lat: 31.25, height: 12 }))
+    const seen: Array<string | undefined> = []
+    road.setSurfacePicker((_pos: any, clamp: any) => {
+      seen.push(clamp)
+      return { lng: 118.5, lat: 31.25, height: 12 }
+    })
     const picked = road._pickLngLat({ x: 10, y: 10 })
     expect(picked.lng).toBeCloseTo(118.5, 6)
     expect(picked.lat).toBeCloseTo(31.25, 6)
     expect(picked.height).toBe(12)
+    road._pickLngLat({ x: 10, y: 10 }, 'mixed')
+    expect(seen[0]).toBeUndefined()
+    expect(seen[1]).toBe('mixed')
     road.destroy()
   })
 
@@ -1783,6 +1805,1832 @@ describe('three 后端中心线高程缓存（改路宽不再重采地形）', (
       }
     }
     expect(differs).toBe(true)
+    road.destroy()
+  })
+})
+
+describe('Road Step0：融合识别与路线纯函数', () => {
+  const makeRoad = (id: string, points: Array<{ lng: number; lat: number }>, surface: any = { width: 8 }) =>
+    ({ id, points, surface, createdAt: '2026-01-01T00:00:00.000Z' }) as any
+
+  it('projectPointToCenterline：投影到中段，返回距离与弧长', () => {
+    const centerline = [
+      { lng: 104, lat: 30 },
+      { lng: 104.02, lat: 30 }
+    ]
+    const proj = projectPointToCenterline(centerline, { lng: 104.01, lat: 30.0005 })!
+    expect(proj).toBeTruthy()
+    expect(proj.segmentIndex).toBe(0)
+    expect(proj.t).toBeGreaterThan(0.4)
+    expect(proj.t).toBeLessThan(0.6)
+    expect(proj.distance).toBeGreaterThan(40)
+    expect(proj.distance).toBeLessThan(70)
+    expect(proj.arcLength).toBeGreaterThan(900)
+    expect(proj.point.lng).toBeCloseTo(104.01, 5)
+  })
+
+  it('detectRoadMerge：端点顺接 → end-to-end', () => {
+    const a = makeRoad('a', [
+      { lng: 104, lat: 30 },
+      { lng: 104.01, lat: 30 }
+    ])
+    const b = makeRoad('b', [
+      { lng: 104.01002, lat: 30 },
+      { lng: 104.02, lat: 30 }
+    ])
+    const res = detectRoadMerge(a, b)
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.kind).toBe('end-to-end')
+      if (res.kind === 'end-to-end') {
+        expect(res.sourceEnd).toBe('end')
+        expect(res.targetEnd).toBe('start')
+        expect(res.angleDeg).toBeLessThan(5)
+      }
+    }
+  })
+
+  it('detectRoadMerge：端对端可处理反转方向（A.head 对 B.tail）', () => {
+    const a = makeRoad('a', [
+      { lng: 104, lat: 30 },
+      { lng: 104.01, lat: 30 }
+    ])
+    const b = makeRoad('b', [
+      { lng: 104.01002, lat: 30 },
+      { lng: 104.02, lat: 30 }
+    ])
+    // 把 B 点序反过来：B 的 end（104.01002,30）贴着 A 的 end
+    const bReversed = makeRoad('b', b.points.slice().reverse())
+    const res = detectRoadMerge(a, bReversed)
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.kind).toBe('end-to-end')
+      if (res.kind === 'end-to-end') {
+        expect(res.sourceEnd).toBe('end')
+        expect(res.targetEnd).toBe('end')
+      }
+    }
+  })
+
+  it('detectRoadMerge：支路端点落在主干中段 → oblique', () => {
+    const host = makeRoad('host', [
+      { lng: 104, lat: 30 },
+      { lng: 104.02, lat: 30 }
+    ])
+    const branch = makeRoad('branch', [
+      { lng: 104.01, lat: 29.995 },
+      { lng: 104.01, lat: 30 }
+    ])
+    const res = detectRoadMerge(branch, host)
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.kind).toBe('oblique')
+      if (res.kind === 'oblique') {
+        expect(res.branchRoadId).toBe('branch')
+        expect(res.hostRoadId).toBe('host')
+        expect(res.branchEnd).toBe('end')
+        expect(res.anchor.lng).toBeCloseTo(104.01, 5)
+        expect(res.anchor.lat).toBeCloseTo(30, 5)
+        expect(res.angleDeg).toBeGreaterThan(70)
+      }
+    }
+  })
+
+  it('detectRoadMerge：目标端点落在源中段时对称兜底为 oblique', () => {
+    const host = makeRoad('host', [
+      { lng: 104, lat: 30 },
+      { lng: 104.02, lat: 30 }
+    ])
+    const branch = makeRoad('branch', [
+      { lng: 104.01, lat: 29.995 },
+      { lng: 104.01, lat: 30 }
+    ])
+    // 反过来传参：source 是 host
+    const res = detectRoadMerge(host, branch)
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.kind).toBe('oblique')
+      if (res.kind === 'oblique') {
+        expect(res.branchRoadId).toBe('branch')
+        expect(res.hostRoadId).toBe('host')
+      }
+    }
+  })
+
+  it('detectRoadMerge：端点处大夹角（Y 型分叉）按 oblique 处理', () => {
+    const host = makeRoad('host', [
+      { lng: 104, lat: 30 },
+      { lng: 104.02, lat: 30 }
+    ])
+    const branch = makeRoad('branch', [
+      { lng: 104, lat: 30.002 },
+      { lng: 104, lat: 30 }
+    ])
+    const res = detectRoadMerge(branch, host)
+    expect(res.ok).toBe(true)
+    if (res.ok) expect(res.kind).toBe('oblique')
+  })
+
+  it('detectRoadMerge：距离过远 / 同一条路 返回错误', () => {
+    const a = makeRoad('a', [
+      { lng: 104, lat: 30 },
+      { lng: 104.01, lat: 30 }
+    ])
+    const far = makeRoad('far', [
+      { lng: 105, lat: 31 },
+      { lng: 105.01, lat: 31 }
+    ])
+    const r1 = detectRoadMerge(a, far)
+    expect(r1.ok).toBe(false)
+    if (!r1.ok) expect(r1.code).toBe('TOO_FAR')
+    const r2 = detectRoadMerge(a, a)
+    expect(r2.ok).toBe(false)
+    if (!r2.ok) expect(r2.code).toBe('SAME_ROAD')
+  })
+
+  it('normalizeRoute / sameRoute：过滤非法段、回退单段、连续重复折叠', () => {
+    expect(normalizeRoute(undefined, 'r1')).toEqual([{ roadId: 'r1' }])
+    expect(normalizeRoute([], 'r1')).toEqual([{ roadId: 'r1' }])
+    expect(normalizeRoute([{ roadId: '' }, null, { roadId: 'r2' }], 'r1')).toEqual([{ roadId: 'r2' }])
+    expect(
+      normalizeRoute([{ roadId: 'r1' }, { roadId: 'r1' }, { roadId: 'r2', reverse: true }], 'r1')
+    ).toEqual([{ roadId: 'r1' }, { roadId: 'r2', reverse: true }])
+    expect(sameRoute([{ roadId: 'r1' }], [{ roadId: 'r1' }])).toBe(true)
+    expect(sameRoute([{ roadId: 'r1' }], [{ roadId: 'r1', reverse: true }])).toBe(false)
+  })
+
+  it('mapVehicleOffsetAfterMerge / mapMergedOffsetToOriginal：四种方向组合往返一致', () => {
+    // 合并后总长 300，原道路占 [100, 200]（长 100）
+    const total = 300
+    for (const reversedInMerge of [false, true]) {
+      for (const reverse of [false, true]) {
+        for (const offset of [0, 30, 100]) {
+          const mapped = mapVehicleOffsetAfterMerge({
+            startOffset: offset,
+            reverse,
+            mergedStart: 100,
+            mergedEnd: 200,
+            reversedInMerge,
+            totalLength: total
+          })
+          // 物理行进起点：reverse=false 为 startOffset；reverse=true 为 total - startOffset
+          const physical = mapped.reverse ? total - mapped.startOffset : mapped.startOffset
+          let expectedPhysical: number
+          if (reverse === reversedInMerge) {
+            // 在合并正方向上递增：物理起点 = mergedStart + offset
+            expectedPhysical = 100 + offset
+          } else {
+            // 递减：物理起点 = mergedEnd - offset
+            expectedPhysical = 200 - offset
+          }
+          expect(physical).toBeCloseTo(expectedPhysical, 6)
+
+          const back = mapMergedOffsetToOriginal({
+            startOffset: mapped.startOffset,
+            reverse: mapped.reverse,
+            totalLength: total,
+            mergedStart: 100,
+            mergedEnd: 200,
+            reversedInMerge,
+            originalLength: 100
+          })!
+          expect(back).toBeTruthy()
+          expect(back.reverse).toBe(reverse)
+          expect(back.startOffset).toBeCloseTo(offset, 6)
+        }
+      }
+    }
+    // 物理起点不在区间内 → undefined
+    expect(
+      mapMergedOffsetToOriginal({
+        startOffset: 20,
+        reverse: false,
+        totalLength: 300,
+        mergedStart: 100,
+        mergedEnd: 200,
+        reversedInMerge: false,
+        originalLength: 100
+      })
+    ).toBeUndefined()
+  })
+
+  it('cloneRoadState / validateRoadState：保留并深拷贝融合与路线字段', () => {
+    const base: any = makeRoad('host', [
+      { lng: 104, lat: 30 },
+      { lng: 104.02, lat: 30 }
+    ])
+    base.surface = { width: 8, clamp: 'model', model: { id: 'm1', source: 'scene' } }
+    base.junctions = [
+      {
+        id: 'j1',
+        kind: 'oblique',
+        hostRoadId: 'host',
+        anchor: { lng: 104.01, lat: 30 },
+        hostSegmentIndex: 0,
+        hostArcLength: 100,
+        branches: [{ roadId: 'branch', end: 'end' }],
+        createdAt: '2026-01-01T00:00:00.000Z'
+      }
+    ]
+    base.mergeRef = { junctionId: 'j1', hostRoadId: 'host', end: 'end' }
+    base.vehicles = [
+      {
+        model: '/a.glb',
+        route: [{ roadId: 'host' }, { roadId: 'branch', reverse: true }]
+      }
+    ]
+    base.fusionRecords = [
+      {
+        id: 'f1',
+        kind: 'oblique',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        sourceRoadId: 'host',
+        targetRoadId: 'branch',
+        junctionId: 'j1',
+        before: {
+          source: makeRoad('host', base.points),
+          target: makeRoad('branch', [
+            { lng: 104.01, lat: 29.99 },
+            { lng: 104.01, lat: 29.995 }
+          ])
+        },
+        status: 'active'
+      }
+    ]
+    const validated = validateRoadState(base, 0)
+    expect(validated.ok).toBe(true)
+    if (!validated.ok) return
+    const state = validated.state
+    expect(state.surface.clamp).toBe('model')
+    expect(state.surface.model?.id).toBe('m1')
+    expect(state.junctions).toHaveLength(1)
+    expect(state.mergeRef?.junctionId).toBe('j1')
+    expect(state.fusionRecords).toHaveLength(1)
+    expect(state.fusionRecords![0].before.target.points).toHaveLength(2)
+    expect(state.vehicles![0].route).toEqual([{ roadId: 'host' }, { roadId: 'branch', reverse: true }])
+
+    // 深拷贝隔离
+    state.junctions![0].anchor.lng = 0
+    state.fusionRecords![0].before.target.points[0].lng = 0
+    state.vehicles![0].route![0].roadId = 'x'
+    expect(base.junctions[0].anchor.lng).toBe(104.01)
+    expect(base.fusionRecords[0].before.target.points[0].lng).toBe(104.01)
+    expect(base.vehicles[0].route[0].roadId).toBe('host')
+  })
+})
+
+describe("Road Step1：clamp: 'model' 取高与渲染", () => {
+  const MODEL_ROAD = {
+    points: [
+      { lng: 104.06, lat: 30.67 },
+      { lng: 104.1, lat: 30.7 }
+    ],
+    surface: { width: 8, clamp: 'model' }
+  }
+  const makeCesiumWith3d = () => {
+    const Cesium: any = makeCesium()
+    Cesium.HeightReference.CLAMP_TO_3D_TILE = 3
+    return Cesium
+  }
+
+  it('模型 provider 取高：渲染为 perPositionHeight 多边形而非 corridor，并叠加 heightOffset', () => {
+    const Cesium = makeCesiumWith3d()
+    const viewer = makeViewer()
+    const road: any = new Road(viewer, Cesium)
+    const provider = vi.fn((lng: number, lat: number) => 50 + lng - 104)
+    road.setModelHeightProvider({ sampleHeight: provider })
+    road.applyState([
+      {
+        ...MODEL_ROAD,
+        surface: { width: 8, clamp: 'model', heightOffset: 2 }
+      }
+    ])
+    expect(provider).toHaveBeenCalled()
+    const [state] = road.getAllRoads()
+    const entity = layerOf(road).entities.getById(state.id)
+    expect(entity.polygon).toBeTruthy()
+    expect(entity.polygon.perPositionHeight).toBe(true)
+    expect(entity.corridor).toBeFalsy()
+
+    const positions = road._positionsFromLngLat(road._centerlineLngLat(state), state)
+    expect(positions.length).toBeGreaterThan(2)
+    // provider 返回 50 + (lng-104)，加 heightOffset 2；贴近 52
+    for (const p of positions) {
+      expect(p.height).toBeGreaterThan(50)
+      expect(p.height).toBeLessThan(60)
+    }
+    // 场景地形高程 10 不应参与（provider 优先）
+    expect(positions.every((p: any) => Math.abs(p.height - 10) > 20)).toBe(true)
+    road.destroy()
+  })
+
+  it('无外部 provider 时走 scene.sampleHeight 深度采样', () => {
+    const Cesium = makeCesiumWith3d()
+    const viewer = makeViewer()
+    const sampleHeight = vi.fn(() => 77)
+    ;(viewer.scene as any).sampleHeight = sampleHeight
+    ;(viewer.scene as any).sampleHeightSupported = true
+    const road: any = new Road(viewer, Cesium)
+    road.applyState([MODEL_ROAD])
+    const [state] = road.getAllRoads()
+    expect(sampleHeight).toHaveBeenCalled()
+    const positions = road._positionsFromLngLat(road._centerlineLngLat(state), state)
+    for (const p of positions) expect(p.height).toBeCloseTo(77, 6)
+    road.destroy()
+  })
+
+  it('scene.sampleHeight 不可用时回退 scene.getHeight(..., CLAMP_TO_3D_TILE)', () => {
+    const Cesium = makeCesiumWith3d()
+    const viewer = makeViewer()
+    const getHeight = vi.fn((_carto: any, ref: any) => (ref === 3 ? 88 : undefined))
+    ;(viewer.scene as any).sampleHeightSupported = false
+    ;(viewer.scene as any).sampleHeight = vi.fn(() => 999)
+    ;(viewer.scene as any).getHeight = getHeight
+    const road: any = new Road(viewer, Cesium)
+    road.applyState([MODEL_ROAD])
+    const [state] = road.getAllRoads()
+    expect(getHeight).toHaveBeenCalled()
+    expect(getHeight.mock.calls.some((c: any[]) => c[1] === 3)).toBe(true)
+    const positions = road._positionsFromLngLat(road._centerlineLngLat(state), state)
+    for (const p of positions) expect(p.height).toBeCloseTo(88, 6)
+    road.destroy()
+  })
+
+  it('所有模型采样失败时回退控制点高程，不落到 0', () => {
+    const Cesium = makeCesiumWith3d()
+    const viewer = makeViewer()
+    ;(viewer.scene as any).sampleHeightSupported = false
+    ;(viewer.scene as any).getHeight = () => undefined
+    ;(viewer.scene.globe as any).sampleHeight = () => undefined
+    const road: any = new Road(viewer, Cesium)
+    road.applyState([
+      {
+        points: [
+          { lng: 104.06, lat: 30.67, height: 210 },
+          { lng: 104.1, lat: 30.7, height: 212 }
+        ],
+        surface: { width: 8, clamp: 'model' }
+      }
+    ])
+    const [state] = road.getAllRoads()
+    const positions = road._positionsFromLngLat(road._centerlineLngLat(state), state)
+    expect(positions.length).toBeGreaterThan(2)
+    for (const p of positions) {
+      expect(p.height).toBeGreaterThan(200)
+    }
+    road.destroy()
+  })
+
+  it('异步高精度采样 sampleHeightsDetailed 结果优先命中缓存并触发重渲染', async () => {
+    const Cesium = makeCesiumWith3d()
+    const viewer = makeViewer()
+    const road: any = new Road(viewer, Cesium)
+    const detailed = vi.fn(async (points: any[]) => points.map(() => 123))
+    road.setModelHeightProvider({
+      sampleHeight: () => 40,
+      sampleHeightsDetailed: detailed
+    })
+    road.applyState([MODEL_ROAD])
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(detailed).toHaveBeenCalled()
+    const [state] = road.getAllRoads()
+    const positions = road._positionsFromLngLat(road._centerlineLngLat(state), state)
+    expect(positions.length).toBeGreaterThan(2)
+    for (const p of positions) expect(p.height).toBeCloseTo(123, 3)
+    road.destroy()
+  })
+
+  it('贴模型落点拾取优先 scene.pickPosition；非模型模式仍走 globe.pick', () => {
+    const Cesium = makeCesiumWith3d()
+    const viewer = makeViewer()
+    const pickPosition = vi.fn(() => ({ longitude: 104.1, latitude: 30.2, height: 66 }))
+    const globePick = vi.fn((ray: any) => ({
+      longitude: ray.position?.x,
+      latitude: ray.position?.y,
+      height: 10
+    }))
+    ;(viewer.scene as any).pickPosition = pickPosition
+    ;(viewer.scene as any).globe.pick = globePick
+    const road: any = new Road(viewer, Cesium)
+
+    const modelPoint = road._pickLngLat({ x: 1, y: 2 }, 'model')
+    expect(pickPosition).toHaveBeenCalled()
+    expect(globePick).not.toHaveBeenCalled()
+    expect(modelPoint).toEqual({ lng: 104.1, lat: 30.2, height: 66 })
+
+    const terrainPoint = road._pickLngLat({ x: 1, y: 2 }, 'terrain')
+    expect(globePick).toHaveBeenCalled()
+    expect(pickPosition).toHaveBeenCalledTimes(1)
+    expect(terrainPoint).toMatchObject({ lng: 1, lat: 2 })
+    road.destroy()
+  })
+
+  it('模型模式车辆位置不再逐帧重采样（使用烘焙路径高程）', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.applyState([MODEL_ROAD])
+    const [state] = road.getAllRoads()
+    const raw = { lng: 104.08, lat: 30.68, height: 55 }
+    const pos = road._vehiclePosition({ roadId: state.id }, raw)
+    expect(pos).toBe(raw)
+    road.destroy()
+  })
+
+  it('setModelHeightProvider 切换后缓存失效并触发重渲染', () => {
+    const Cesium = makeCesiumWith3d()
+    const viewer = makeViewer()
+    const road: any = new Road(viewer, Cesium)
+    const p1 = vi.fn(() => 30)
+    const p2 = vi.fn(() => 90)
+    road.setModelHeightProvider({ sampleHeight: p1 })
+    road.applyState([MODEL_ROAD])
+    const [state] = road.getAllRoads()
+    expect(road._positionsFromLngLat(road._centerlineLngLat(state), state)[0].height).toBeCloseTo(30, 6)
+    p1.mockClear()
+    road.setModelHeightProvider({ sampleHeight: p2 })
+    expect(p2).toHaveBeenCalled()
+    expect(road._positionsFromLngLat(road._centerlineLngLat(state), state)[0].height).toBeCloseTo(90, 6)
+    road.destroy()
+  })
+})
+
+describe('Road Step2：道路融合与取消融合', () => {
+  const line = (id: string, from: [number, number], to: [number, number]) => ({
+    id,
+    points: [
+      { lng: from[0], lat: from[1] },
+      { lng: to[0], lat: to[1] }
+    ],
+    surface: { width: 8 },
+    createdAt: '2026-01-01T00:00:00.000Z'
+  })
+
+  it('端对端融合：合并为一条路、保留主路 id、迁移车辆并广播 merge', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([
+      line('a', [104.0, 30.0], [104.01, 30.0]),
+      line('b', [104.0100005, 30.0], [104.02, 30.0])
+    ])
+    const va = road.attachVehicle('a', { model: '/m/a.glb', speed: 5, startOffset: 100 })
+    const vb = road.attachVehicle('b', { model: '/m/b.glb', speed: 5, startOffset: 50 })
+    let mergeEvt: any = null
+    road.on('merge', (e: any) => (mergeEvt = e))
+
+    const result = road.mergeRoad('a', 'b')
+    expect(result.ok).toBe(true)
+    expect(result.kind).toBe('end-to-end')
+    expect(result.fusionId).toBeTruthy()
+    expect(mergeEvt).toBeTruthy()
+    expect(mergeEvt.kind).toBe('end-to-end')
+
+    // 只剩主路 a；接缝重合点已去重
+    expect(road.getAllRoads().map((r: any) => r.id)).toEqual(['a'])
+    const merged = road.getRoad('a')
+    expect(merged.points).toHaveLength(3)
+    expect(merged.points[1].lng).toBeCloseTo(104.01, 6)
+    // 融合记录可查
+    const fusions = road.getFusions('a')
+    expect(fusions).toHaveLength(1)
+    expect(fusions[0].kind).toBe('end-to-end')
+    expect(fusions[0].canUnmerge).toBe(true)
+    // 两条原路上的车辆都迁到合并路且绑定仍有效
+    expect(va).toBeTruthy()
+    expect(vb).toBeTruthy()
+    expect(road._vehicles.size).toBe(2)
+    for (const b of road._vehicles.values()) {
+      expect(b.roadId).toBe('a')
+      expect(road._roads.has(b.roadId)).toBe(true)
+    }
+    // 合并后的 startOffset 都落在合并路总长范围内
+    const offsets = [...road._vehicles.values()].map((b: any) => b.config.startOffset ?? 0).sort((x, y) => x - y)
+    expect(offsets[0]).toBeCloseTo(100, 2)
+    expect(offsets[1]).toBeGreaterThan(1000)
+
+    // 取消融合：恢复两条道路与车辆
+    let unmergeEvt: any = null
+    road.on('unmerge', (e: any) => (unmergeEvt = e))
+    const back = road.unmergeRoad(result.fusionId!)
+    expect(back.ok).toBe(true)
+    expect(back.restoredRoadIds!.sort()).toEqual(['a', 'b'])
+    expect(unmergeEvt).toBeTruthy()
+    expect(road.getAllRoads().map((r: any) => r.id).sort()).toEqual(['a', 'b'])
+    expect(road.getRoad('a').points).toHaveLength(2)
+    expect(road.getRoad('b').points).toHaveLength(2)
+    expect(road.getFusions()).toHaveLength(0)
+    expect(road._vehicles.size).toBe(2)
+    const byRoad: Record<string, any[]> = { a: [], b: [] }
+    for (const b of road._vehicles.values()) byRoad[b.roadId].push(b.config)
+    expect(byRoad.a).toHaveLength(1)
+    expect(byRoad.b).toHaveLength(1)
+    expect(byRoad.a[0].startOffset).toBeCloseTo(100, 2)
+    expect(byRoad.a[0].reverse).toBe(false)
+    expect(byRoad.b[0].startOffset).toBeCloseTo(50, 2)
+    expect(byRoad.b[0].reverse).toBe(false)
+    // 幂等：再次取消返回 NOT_FOUND
+    expect(road.unmergeRoad(result.fusionId!).code).toBe('NOT_FOUND')
+    road.destroy()
+  })
+
+  it('端对端融合：目标路反向拼接时可往返映射车辆 startOffset / reverse', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    // b 的点序反向：b.start 在 104.02，b.end 在 104.0100005 贴着 a.end
+    road.applyState([
+      line('a', [104.0, 30.0], [104.01, 30.0]),
+      line('b', [104.02, 30.0], [104.0100005, 30.0])
+    ])
+    road.attachVehicle('b', { model: '/m/b.glb', speed: 5, startOffset: 30, reverse: false })
+    const res = road.mergeRoad('a', 'b')
+    expect(res.ok).toBe(true)
+    const merged = road.getRoad('a')
+    // 合并后点序：a.start -> a.end -> b 原点序倒放（104.01.. -> 104.02）
+    expect(merged.points[0].lng).toBeCloseTo(104.0, 6)
+    expect(merged.points[merged.points.length - 1].lng).toBeCloseTo(104.02, 6)
+    const binding = [...road._vehicles.values()][0] as any
+    expect(binding.roadId).toBe('a')
+    // 物理起点：原 b.start 在 104.02（合并后道路末端），减 30m 后落在主干后半段；
+    // 原行进方向（向西）与合并正方向相反 → reverse=true，startOffset 仍为 30
+    const total = road._polylineLength(merged.points)
+    expect(binding.config.reverse).toBe(true)
+    expect(binding.config.startOffset).toBeCloseTo(30, 2)
+    const physical = total - binding.config.startOffset
+    const lenA = road._polylineLength(road.getRoad('a').points.slice(0, 2))
+    expect(physical).toBeGreaterThan(lenA)
+    expect(physical).toBeLessThan(total)
+
+    const back = road.unmergeRoad(res.fusionId!)
+    expect(back.ok).toBe(true)
+    const bBinding = [...road._vehicles.values()].find((b: any) => b.roadId === 'b') as any
+    expect(bBinding).toBeTruthy()
+    expect(bBinding.config.startOffset).toBeCloseTo(30, 2)
+    expect(bBinding.config.reverse).toBe(false)
+    road.destroy()
+  })
+
+  it('斜边融合：生成岔路口、支路端点吸附主干、主干控制点保持不变并抛出 routeRequired', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([
+      line('host', [104.0, 30.0], [104.02, 30.0]),
+      // 支路末端距离主干中心线约 4.4m（在 6m 吸附容差内），融合时会被吸附到主干
+      line('branch', [104.01, 29.995], [104.01, 29.99996])
+    ])
+    road.attachVehicle('host', { model: '/m/host.glb', speed: 5, startOffset: 10 })
+    road.attachVehicle('branch', { model: '/m/branch.glb', speed: 5, startOffset: 5 })
+    const hostBefore = road.getRoad('host')
+    let mergeEvt: any = null
+    let routeEvt: any = null
+    road.on('merge', (e: any) => (mergeEvt = e))
+    road.on('routeRequired', (e: any) => (routeEvt = e))
+
+    const res = road.mergeRoad('branch', 'host')
+    expect(res.ok).toBe(true)
+    expect(res.kind).toBe('oblique')
+    expect(res.junctionId).toBeTruthy()
+    expect(res.sourceRoadId).toBe('host')
+    expect(res.targetRoadId).toBe('branch')
+    expect(mergeEvt.kind).toBe('oblique')
+    expect(mergeEvt.junctionId).toBe(res.junctionId)
+    expect(routeEvt).toBeTruthy()
+    expect(routeEvt.reason).toBe('merge')
+    // 至少包含主干 / 支路的车辆路线候选
+    expect(routeEvt.bindings.length).toBe(2)
+    expect(routeEvt.bindings.every((b: any) => b.options.length >= 2)).toBe(true)
+
+    // 两条路都保留
+    expect(road.getAllRoads().map((r: any) => r.id).sort()).toEqual(['branch', 'host'])
+    const hostAfter = road.getRoad('host')
+    expect(hostAfter.points).toEqual(hostBefore.points)
+    expect(hostAfter.junctions).toHaveLength(1)
+    expect(hostAfter.junctions[0].anchor.lng).toBeCloseTo(104.01, 5)
+    expect(hostAfter.junctions[0].anchor.lat).toBeCloseTo(30, 5)
+    // 支路接入端吸附到锚点
+    const branchAfter = road.getRoad('branch')
+    expect(branchAfter.points[1].lng).toBeCloseTo(104.01, 5)
+    expect(branchAfter.points[1].lat).toBeCloseTo(30, 5)
+    expect(branchAfter.mergeRef).toBeTruthy()
+    expect(branchAfter.mergeRef.hostRoadId).toBe('host')
+    expect(road.getJunctions()).toHaveLength(1)
+    expect(road.getFusions('host')).toHaveLength(1)
+    expect(road.getFusions('branch')).toHaveLength(1)
+
+    // 已融合道路禁止几何编辑
+    road.moveRoad('host', 0.01, 0.01)
+    expect(road.getRoad('host').points).toEqual(hostBefore.points)
+    road.rotateRoad('branch', 30)
+    expect(road.getRoad('branch').points[1].lat).toBeCloseTo(30, 5)
+
+    // 取消融合：支路恢复原点列、岔路口移除、仍可编辑
+    let unmergeEvt: any = null
+    road.on('unmerge', (e: any) => (unmergeEvt = e))
+    const back = road.unmergeRoad(res.fusionId!)
+    expect(back.ok).toBe(true)
+    expect(unmergeEvt.kind).toBe('oblique')
+    expect(road.getJunctions()).toHaveLength(0)
+    expect(road.getFusions()).toHaveLength(0)
+    const hostRestored = road.getRoad('host')
+    expect(hostRestored.junctions).toBeUndefined()
+    const branchRestored = road.getRoad('branch')
+    expect(branchRestored.points[1].lat).toBeCloseTo(29.99996, 5)
+    expect(branchRestored.mergeRef).toBeUndefined()
+    // 支路车辆仍绑定在支路
+    expect(road._vehicles.size).toBe(2)
+    expect([...road._vehicles.values()].some((b: any) => b.roadId === 'branch')).toBe(true)
+    // 取消后可正常编辑
+    road.moveRoad('host', 0.001, 0)
+    expect(road.getRoad('host').points[0].lng).toBeCloseTo(104.001, 5)
+    road.destroy()
+  })
+
+  it('同一主干多次斜边融合：只允许 LIFO 取消最近一次', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([
+      line('host', [104.0, 30.0], [104.02, 30.0]),
+      line('b1', [104.008, 29.995], [104.008, 30.0]),
+      line('b2', [104.012, 29.995], [104.012, 30.0])
+    ])
+    const r1 = road.mergeRoad('b1', 'host')
+    const r2 = road.mergeRoad('b2', 'host')
+    expect(r1.ok && r2.ok).toBe(true)
+    const fusions = road.getFusions('host')
+    expect(fusions).toHaveLength(2)
+    expect(fusions.find((f: any) => f.id === r1.fusionId)!.canUnmerge).toBe(false)
+    expect(fusions.find((f: any) => f.id === r2.fusionId)!.canUnmerge).toBe(true)
+    expect(road.unmergeRoad(r1.fusionId!).code).toBe('NOT_LATEST')
+    expect(road.unmergeRoad(r2.fusionId!).ok).toBe(true)
+    expect(road.getFusions('host')[0].canUnmerge).toBe(true)
+    expect(road.unmergeRoad(r1.fusionId!).ok).toBe(true)
+    expect(road.getFusions()).toHaveLength(0)
+    road.destroy()
+  })
+
+  it('融合失败与非法场景：过远 TOO_FAR、不存在 ROAD_NOT_FOUND、已融合主干可继续端对端延伸', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([
+      line('a', [104.0, 30.0], [104.01, 30.0]),
+      line('far', [105.0, 31.0], [105.01, 31.0]),
+      line('host', [104.0, 30.0], [104.02, 30.0]),
+      line('branch', [104.01, 29.995], [104.01, 30.0]),
+      // 位于主干西侧、端点与主干起点顺接的独立道路（用于验证已融合主干可继续端对端融合）
+      line('c', [103.98, 30.0], [103.99999, 30.0])
+    ])
+    expect(road.mergeRoad('a', 'far').code).toBe('TOO_FAR')
+    expect(road.mergeRoad('a', 'missing').code).toBe('ROAD_NOT_FOUND')
+    expect(road.mergeRoad('a', 'a').code).toBe('SAME_ROAD')
+    const r = road.mergeRoad('branch', 'host')
+    expect(r.ok).toBe(true)
+    const extended = road.mergeRoad('c', 'host')
+    expect(extended.ok).toBe(true)
+    expect(road.getAllRoads().map((item: any) => item.id).sort()).toEqual(['a', 'branch', 'c', 'far'])
+    // 合并后的主路保留原主干岔路口，支路引用改挂到存活主路
+    expect(road.getJunctions('c')).toHaveLength(1)
+    expect(road._roads.get('branch').mergeRef.hostRoadId).toBe('c')
+    // 取消端对端融合恢复原主干，且原有斜边融合不受影响
+    expect(road.unmergeRoad(extended.fusionId!).ok).toBe(true)
+    expect(road.getAllRoads().map((item: any) => item.id).sort()).toEqual(['a', 'branch', 'c', 'far', 'host'])
+    expect(road.getFusions('host')).toHaveLength(1)
+    expect(road._roads.get('branch').mergeRef.hostRoadId).toBe('host')
+    road.destroy()
+  })
+
+  it('beginMerge / exitMerge：进入融合选择态、点击目标道路完成融合后自动退出', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    const road: any = new Road(viewer, Cesium)
+    road.applyState([
+      line('a', [104.0, 30.0], [104.01, 30.0]),
+      line('b', [104.0100005, 30.0], [104.02, 30.0])
+    ])
+    road.beginMerge('a')
+    expect(road._mergeSourceId).toBe('a')
+    expect(road._mergeHandler).toBeTruthy()
+    const handler = Cesium._handlers[Cesium._handlers.length - 1]
+    ;(viewer.scene as any).pick = () => ({ id: { id: 'b' } })
+    handler.actions[1]({ position: { x: 1, y: 1 } })
+    expect(road.getAllRoads().map((r: any) => r.id)).toEqual(['a'])
+    expect(road._mergeHandler).toBeNull()
+    expect(road._mergeSourceId).toBeNull()
+    // 再次进入后退出（不融合）
+    road.beginMerge('a')
+    road.exitMerge()
+    expect(road._mergeHandler).toBeNull()
+    road.destroy()
+  })
+
+  it('删除已融合道路会级联清理对端的岔路口与挂接引用', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([
+      line('host', [104.0, 30.0], [104.02, 30.0]),
+      line('branch', [104.01, 29.995], [104.01, 30.0])
+    ])
+    const r = road.mergeRoad('branch', 'host')
+    expect(r.ok).toBe(true)
+    road.remove('host')
+    expect(road.getJunctions()).toHaveLength(0)
+    const branch = road.getRoad('branch')
+    expect(branch.mergeRef).toBeUndefined()
+    expect(branch.junctions).toBeUndefined()
+    road.destroy()
+  })
+})
+
+describe('Road Step3：车辆多段路线', () => {
+  const line = (id: string, from: [number, number], to: [number, number]) => ({
+    id,
+    points: [
+      { lng: from[0], lat: from[1] },
+      { lng: to[0], lat: to[1] }
+    ],
+    surface: { width: 8 },
+    createdAt: '2026-01-01T00:00:00.000Z'
+  })
+
+  function setupOblique () {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([
+      line('host', [104.0, 30.0], [104.02, 30.0]),
+      line('branch', [104.01, 29.995], [104.01, 29.99996])
+    ])
+    const hostBinding = road.attachVehicle('host', { model: '/m/host.glb', speed: 5, startOffset: 10 })
+    road.attachVehicle('branch', { model: '/m/branch.glb', speed: 5, startOffset: 5 })
+    const res = road.mergeRoad('branch', 'host')
+    expect(res.ok).toBe(true)
+    // 斜边融合会重建绑定，这里取当前有效的 host / branch 绑定 id
+    const bindings = [...road._vehicles.values()] as any[]
+    const nextHostBinding = bindings.find((b) => b.roadId === 'host')!.id
+    const branchBinding = bindings.find((b) => b.roadId === 'branch')!.id
+    expect(hostBinding).toBeTruthy()
+    return { road, res, hostBinding: nextHostBinding, branchBinding }
+  }
+
+  it('setVehicleRoute 拼接跨岔路口多段路径，抛出 routeChange 并校验非法路线', () => {
+    const { road, hostBinding } = setupOblique()
+    const bindingBefore = road._vehicles.get(hostBinding)
+    const singleCount = bindingBefore.positionProperty.samples.length
+    expect(road.getVehicleRoute(hostBinding)).toEqual([{ roadId: 'host' }])
+
+    let evt: any = null
+    road.on('routeChange', (e: any) => (evt = e))
+    const hostThenBranch = [
+      { roadId: 'host' },
+      { roadId: 'branch', reverse: true }
+    ]
+    expect(road.setVehicleRoute(hostBinding, hostThenBranch)).toBe(true)
+    expect(evt).toBeTruthy()
+    expect(evt.bindingId).toBe(hostBinding)
+    expect(evt.route).toEqual(hostThenBranch)
+    expect(road.getVehicleRoute(hostBinding)).toEqual(hostThenBranch)
+
+    const bindingAfter = road._vehicles.get(hostBinding)
+    // 主干只走到岔路口即拐入支路，再到支路南端：路径连续无瞬移，末点到达支路南端
+    const samplesAfter = bindingAfter.positionProperty.samples
+    expect(samplesAfter.length).toBeGreaterThan(100)
+    const lats = samplesAfter.map((s: any) => s.position.lat)
+    expect(Math.min(...lats)).toBeLessThan(29.996)
+    expect(Math.max(...lats)).toBeGreaterThan(29.9995)
+    // 源路径（startOffset=0）连续：主干西端 → 岔路口 → 支路南端，拐弯处没有跨段瞬移
+    const rawRoute = road._vehicleRoutePoints(road.getRoad('host'), {
+      ...bindingAfter.config,
+      startOffset: 0
+    })
+    expect(rawRoute[0].lng).toBeLessThan(104.001)
+    expect(rawRoute[rawRoute.length - 1].lng).toBeCloseTo(104.01, 4)
+    expect(rawRoute[rawRoute.length - 1].lat).toBeCloseTo(29.995, 4)
+    let maxGap = 0
+    for (let i = 1; i < rawRoute.length; i++) {
+      const a = rawRoute[i - 1]
+      const b = rawRoute[i]
+      maxGap = Math.max(
+        maxGap,
+        Math.hypot((b.lng - a.lng) * 96000 * Math.cos((30 * Math.PI) / 180), (b.lat - a.lat) * 111000)
+      )
+    }
+    expect(maxGap).toBeLessThan(25)
+
+    // 非法路线：引用不存在的道路 → 拒绝并保持原路线
+    expect(road.setVehicleRoute(hostBinding, [{ roadId: 'missing' }])).toBe(false)
+    expect(road.getVehicleRoute(hostBinding)).toEqual(hostThenBranch)
+
+    // 空路线 = 恢复默认单段（绑定道路），不抛错
+    expect(road.setVehicleRoute(hostBinding, [])).toBe(true)
+    expect(road.getVehicleRoute(hostBinding)).toEqual([{ roadId: 'host' }])
+    expect(road._vehicles.get(hostBinding).positionProperty.samples.length).toBe(singleCount)
+    road.destroy()
+  })
+
+  it('支路车辆可指定「支路 → 反向主干」的多段路线', () => {
+    const { road, branchBinding } = setupOblique()
+    const route = [
+      { roadId: 'branch' },
+      { roadId: 'host', reverse: true }
+    ]
+    expect(road.setVehicleRoute(branchBinding, route)).toBe(true)
+    expect(road.getVehicleRoute(branchBinding)).toEqual(route)
+    const samples = road._vehicles.get(branchBinding).positionProperty.samples
+    const lngs = samples.map((s: any) => s.position.lng)
+    // 反向主干覆盖到 host 西端 104.0
+    expect(Math.min(...lngs)).toBeLessThan(104.001)
+    road.destroy()
+  })
+
+  it('applyState 两阶段恢复：先恢复全部道路再挂车辆，支持引用后序道路的多段路线', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    const hostState = {
+      ...line('host', [104.0, 30.0], [104.02, 30.0]),
+      vehicles: [
+        {
+          model: '/m/host.glb',
+          speed: 5,
+          route: [
+            { roadId: 'host' },
+            { roadId: 'branch', reverse: true }
+          ]
+        }
+      ]
+    }
+    const branchState = line('branch', [104.01, 29.995], [104.01, 30.0])
+    const result = road.applyState([hostState, branchState])
+    expect(result.restored).toBe(2)
+    expect(result.failed).toHaveLength(0)
+    expect(road._vehicles.size).toBe(1)
+    const binding = [...road._vehicles.values()][0] as any
+    expect(binding.roadId).toBe('host')
+    expect(binding.config.route).toEqual([
+      { roadId: 'host' },
+      { roadId: 'branch', reverse: true }
+    ])
+    expect(binding.positionProperty.samples.length).toBeGreaterThan(2)
+    road.destroy()
+  })
+
+  it('取消斜边融合后主干跨路多段路线回退为干道单段并重建路径', () => {
+    const { road, res, hostBinding } = setupOblique()
+    expect(
+      road.setVehicleRoute(hostBinding, [
+        { roadId: 'host' },
+        { roadId: 'branch', reverse: true }
+      ])
+    ).toBe(true)
+    const back = road.unmergeRoad(res.fusionId!)
+    expect(back.ok).toBe(true)
+    expect(road.getVehicleRoute(hostBinding)).toEqual([{ roadId: 'host' }])
+    const after = road._vehicles.get(hostBinding)
+    expect(after).toBeTruthy()
+    // 跨路路线在岔路口被裁剪（主干中段 + 支路）通常比整条主干短，取消融合后应恢复完整主干
+    const afterSamples = after.positionProperty.samples
+    expect(afterSamples.length).toBeGreaterThan(2)
+    const afterLats = afterSamples.map((s: any) => s.position.lat)
+    const afterLngs = afterSamples.map((s: any) => s.position.lng)
+    // 回退后路径只剩主干（lat 恒为 30 附近），且覆盖主干东西两端
+    expect(Math.min(...afterLats)).toBeGreaterThan(29.9995)
+    expect(Math.min(...afterLngs)).toBeLessThan(104.001)
+    expect(Math.max(...afterLngs)).toBeGreaterThan(104.019)
+    road.destroy()
+  })
+})
+
+describe('Road 修复：融合地图点选、岔路路线与手柄缩放', () => {
+  const line = (id: string, from: [number, number], to: [number, number]) => ({
+    id,
+    points: [
+      { lng: from[0], lat: from[1] },
+      { lng: to[0], lat: to[1] }
+    ],
+    surface: { width: 8 },
+    createdAt: '2026-01-01T00:00:00.000Z'
+  })
+
+  it('three 叠加渲染下 scene.pick 拾取不到路面时，按点击经纬度最近道路兜底选中融合目标', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    ;(viewer.scene as any).pick = vi.fn(() => null)
+    const road: any = new Road(viewer, Cesium)
+    road.applyState([
+      line('host', [104.0, 30.0], [104.01, 30.0]),
+      line('branch', [104.01, 29.995], [104.01, 30.0])
+    ])
+    road.setSurfacePicker(() => ({ lng: 104.01, lat: 29.997, height: 10 }))
+    expect(road._pickMergeTarget({ x: 100, y: 100 }, 'host')).toBe('branch')
+    // 点得很远（超出路面宽度 / 2 + 4m）时不误选
+    road.setSurfacePicker(() => ({ lng: 104.02, lat: 30.0, height: 10 }))
+    expect(road._pickMergeTarget({ x: 100, y: 100 }, 'host')).toBeUndefined()
+    road.destroy()
+  })
+
+  it('three 手柄缩放按相机相对路面高度计算，高海拔近景不再被放大', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    ;(viewer as any).camera = { positionCartographic: { height: 1300 } }
+    const road: any = new Road(viewer, Cesium)
+    road.applyState([
+      {
+        id: 'high',
+        points: [
+          { lng: 104.0, lat: 30, height: 1200 },
+          { lng: 104.01, lat: 30, height: 1200 }
+        ],
+        surface: { width: 8 },
+        createdAt: '2026-01-01T00:00:00.000Z'
+      }
+    ])
+    road.select('high')
+    // (1300 - 1200) * 0.009 = 0.9；按绝对高度会算成 11.7（放大 13 倍）
+    expect(road._threeHandleScale()).toBeCloseTo(0.9, 5)
+    road.destroy()
+  })
+
+  it('岔路口路线候选只提供能衔接岔路口的支路方向，车辆沿主干到岔路口再拐入支路', () => {
+    const Cesium = makeCesium()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.applyState([
+      line('host', [104.0, 30.0], [104.02, 30.0]),
+      // 支路末端贴近主干 → 吸附后 seam 在支路 end
+      line('branch', [104.01, 29.995], [104.01, 29.99996])
+    ])
+    road.attachVehicle('host', { model: '/m/host.glb', speed: 5, startOffset: 0 })
+    const events: any[] = []
+    road.on('routeRequired', (e: any) => events.push(e))
+    const res = road.mergeRoad('branch', 'host')
+    expect(res.ok).toBe(true)
+    expect(res.kind).toBe('oblique')
+    expect(events).toHaveLength(1)
+    const hostOpts: any[] = events[0].bindings.find((b: any) => b.roadId === 'host').options
+    const combined = hostOpts.filter((opt) => opt.length === 2)
+    expect(combined.length).toBeGreaterThan(0)
+    // seam 在支路末端 → 从岔路口出发必须 reverse 进入支路
+    expect(combined.every((opt) => opt[1].roadId === 'branch' && opt[1].reverse === true)).toBe(true)
+
+    const bindingId = [...road._vehicles.values()][0].id
+    expect(
+      road.setVehicleRoute(bindingId, [
+        { roadId: 'host' },
+        { roadId: 'branch', reverse: true }
+      ])
+    ).toBe(true)
+    const pts = road._vehicleRoutePoints(road.getRoad('host'), road._vehicles.get(bindingId).config)
+    const lngs = pts.map((p: any) => p.lng)
+    const lats = pts.map((p: any) => p.lat)
+    // 起点为 host 西端；中点附近已到岔路口（104.01,30），随后沿支路向南
+    expect(lngs[0]).toBeLessThan(104.001)
+    expect(Math.max(...lngs)).toBeLessThan(104.011)
+    expect(Math.min(...lats)).toBeLessThan(29.9955)
+    // 路径连续：不相邻的点之间不应跨过主干东半段（说明没有走完整条主干再瞬移）
+    expect(Math.max(...lngs)).toBeGreaterThan(104.0095)
+    road.destroy()
+  })
+})
+
+describe('Road Step6：混合贴地类型与纯函数', () => {
+  const pt = (lng: number, lat = 30, extra: Record<string, unknown> = {}) => ({
+    lng,
+    lat,
+    ...extra
+  })
+
+  it('混合配置补齐默认值并支持一致性比较', () => {
+    expect(resolveMixedClampConfig()).toEqual({
+      mode: 'model-first',
+      modelId: undefined,
+      blendMeters: 3,
+      maxBlendStep: 1.5,
+      fallback: 'terrain'
+    })
+    expect(
+      resolveMixedClampConfig({
+        mode: 'by-point',
+        modelId: 'deck',
+        blendMeters: 8,
+        maxBlendStep: 2.5,
+        fallback: 'ground'
+      })
+    ).toEqual({
+      mode: 'by-point',
+      modelId: 'deck',
+      blendMeters: 8,
+      maxBlendStep: 2.5,
+      fallback: 'ground'
+    })
+    // 非法数值回退默认
+    expect(
+      resolveMixedClampConfig({ blendMeters: -1, maxBlendStep: NaN })
+    ).toMatchObject({ blendMeters: 3, maxBlendStep: 1.5 })
+    expect(isMixedClampConfigEqual(undefined, { mode: 'model-first' })).toBe(true)
+    expect(
+      isMixedClampConfigEqual({ blendMeters: 5 }, { blendMeters: 8 })
+    ).toBe(false)
+    expect(
+      isMixedClampConfigEqual({ modelId: 'a' }, { modelId: 'b' })
+    ).toBe(false)
+    expect(
+      isMixedClampConfigEqual({ mode: 'by-point' }, { mode: 'model-first' })
+    ).toBe(false)
+  })
+
+  it('resolveMixedDesiredSource：显式标记优先，auto/缺省自动检测', () => {
+    expect(resolveMixedDesiredSource('model')).toBe('model')
+    expect(resolveMixedDesiredSource('terrain', 'by-point')).toBe('terrain')
+    expect(resolveMixedDesiredSource('auto')).toBe('auto')
+    expect(resolveMixedDesiredSource(undefined, 'model-first')).toBe('auto')
+    expect(resolveMixedDesiredSource(undefined, 'by-point')).toBe('auto')
+  })
+
+  it('采样点映射回控制点区间并在区间中点切换继承的 clamp 标记', () => {
+    const controls = [
+      pt(104.0, 30, { clamp: 'model' }),
+      pt(104.01, 30, { clamp: 'terrain' }),
+      pt(104.02, 30)
+    ]
+    const samples = [
+      pt(104.0, 30),
+      pt(104.004, 30),
+      pt(104.0065, 30),
+      pt(104.01, 30),
+      pt(104.016, 30),
+      pt(104.02, 30)
+    ]
+    const infos = resolveSampleSegmentInfo(controls, samples)
+    expect(infos.map((i) => i.segmentIndex)).toEqual([0, 0, 0, 0, 1, 1])
+    // 中点前归左点（0 → model），中点后归右点（1 → terrain）
+    expect(infos[1].nearestControlPointIndex).toBe(0)
+    expect(infos[2].nearestControlPointIndex).toBe(1)
+    expect(infos[3].nearestControlPointIndex).toBe(1)
+
+    expect(resolveSampleSegmentIndex(controls, samples)).toEqual([0, 0, 0, 0, 1, 1])
+    expect(resolveMixedDesiredSources(controls, samples)).toEqual([
+      'model',
+      'model',
+      'terrain',
+      'terrain',
+      'auto',
+      'auto'
+    ])
+  })
+
+  it('resolveMixedSamples：auto / 显式 model / 显式 terrain 与回退告警', () => {
+    const model = [
+      { height: 20, source: 'model' as const },
+      null,
+      { height: 30, source: 'model' as const },
+      null
+    ]
+    const terrain = [5, 6, 7, null]
+    const res = resolveMixedSamples(model, terrain, [
+      'auto',
+      'model',
+      'terrain',
+      'auto'
+    ])
+    expect(res.heights).toEqual([20, 6, 7, undefined])
+    expect(res.sources).toEqual(['model', 'terrain', 'terrain', undefined])
+    // 第 1 点强制模型未命中回退地形；第 3 点无任何高程
+    expect(res.warnings.some((w) => w.includes('第 1 个'))).toBe(true)
+    expect(res.warnings.some((w) => w.includes('第 3 个'))).toBe(true)
+
+    // 模型样本来源标成 terrain 时不算命中
+    const res2 = resolveMixedSamples(
+      [{ height: 99, source: 'terrain' }],
+      [8],
+      ['model']
+    )
+    expect(res2.heights).toEqual([8])
+    expect(res2.sources).toEqual(['terrain'])
+    expect(res2.warnings.length).toBe(1)
+  })
+
+  it('blendMixedSources：来源切换带内平滑过渡，超 maxBlendStep 保持硬切换', () => {
+    const samples = [
+      pt(104.0),
+      pt(104.0001),
+      pt(104.0002),
+      pt(104.0003)
+    ] // 每段约 9.6m
+    const heights = [10, 10, 0, 0]
+    const sources = ['model', 'model', 'terrain', 'terrain'] as const
+    const blended = blendMixedSources(samples, heights, [...sources], 20, 20)
+    expect(blended.blockedBoundaries).toEqual([])
+    // 两端保持不变，切换点两侧向中间值过渡
+    expect(blended.heights[0]).toBe(10)
+    expect(blended.heights[3]).toBe(0)
+    expect(blended.heights[1]).toBeLessThan(10)
+    expect(blended.heights[1]).toBeGreaterThan(5)
+    expect(blended.heights[2]).toBeLessThan(5)
+    expect(blended.heights[2]).toBeGreaterThan(0)
+    // 原数组不被修改
+    expect(heights).toEqual([10, 10, 0, 0])
+
+    // 高差 10m > maxBlendStep 1.5 → 不强行过渡，硬切换
+    const blocked = blendMixedSources(samples, heights, [...sources], 20, 1.5)
+    expect(blocked.blockedBoundaries).toEqual([2])
+    expect(blocked.heights).toEqual([10, 10, 0, 0])
+
+    // blendMeters = 0 也不过渡
+    const noBlend = blendMixedSources(samples, [10, 10, 9, 9], [...sources], 0)
+    expect(noBlend.blockedBoundaries).toEqual([2])
+    expect(noBlend.heights).toEqual([10, 10, 9, 9])
+  })
+
+  it('cloneRoadState / validateRoadState / normalizePoints 保留 mixed 配置与控制点 clamp', () => {
+    const raw = {
+      id: 'r-mixed',
+      points: [
+        pt(104.0, 30, { clamp: 'model' }),
+        pt(104.01, 30, { clamp: 'terrain' }),
+        pt(104.02, 30, { clamp: 'bogus' })
+      ],
+      surface: {
+        clamp: 'mixed',
+        mixed: { mode: 'by-point', blendMeters: 6, fallback: 'ground' }
+      },
+      createdAt: '2026-01-01T00:00:00.000Z'
+    }
+    const validated = validateRoadState(raw as any, 1)
+    expect(validated.ok).toBe(true)
+    if (!validated.ok) return
+    expect(validated.state.points.map((p) => p.clamp)).toEqual([
+      'model',
+      'terrain',
+      undefined
+    ])
+    expect(validated.state.surface.clamp).toBe('mixed')
+    expect(validated.state.surface.mixed).toEqual({
+      mode: 'by-point',
+      blendMeters: 6,
+      fallback: 'ground'
+    })
+
+    const cloned = cloneRoadState(validated.state)
+    expect(cloned.surface.mixed).toEqual(validated.state.surface.mixed)
+    expect(cloned.surface.mixed).not.toBe(validated.state.surface.mixed)
+    expect(cloned.points[0].clamp).toBe('model')
+    ;(cloned.surface.mixed as any).blendMeters = 99
+    expect(validated.state.surface.mixed?.blendMeters).toBe(6)
+  })
+})
+
+describe('Road Step7：混合采样、缓存、拾取与渲染', () => {
+  const makeCesiumWith3d = () => {
+    const Cesium: any = makeCesium()
+    Cesium.HeightReference.CLAMP_TO_3D_TILE = 3
+    return Cesium
+  }
+  const mixedRoad = (id: string, surface: any = {}, points?: any[]) => ({
+    id,
+    points: points ?? [
+      { lng: 104.0, lat: 30 },
+      { lng: 104.01, lat: 30 }
+    ],
+    surface: {
+      width: 8,
+      clamp: 'mixed',
+      mixed: { blendMeters: 0 },
+      ...surface
+    },
+    createdAt: '2026-01-01T00:00:00.000Z'
+  })
+
+  it('模型优先自动识别 + 混合渲染 perPositionHeight + getClampSamples 诊断', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 10)
+    road.setModelHeightProvider({
+      sampleHeight: () => 50,
+      sampleHeightWithSource: (lng: number) =>
+        lng < 104.005 ? { height: 50, source: 'model' } : null
+    })
+    road.applyState([
+      mixedRoad('mix', { heightOffset: 1, mixed: { blendMeters: 0 } })
+    ])
+    const state = road.getRoad('mix')
+    const entity = layerOf(road).entities.getById('mix')
+    expect(entity.polygon).toBeTruthy()
+    expect(entity.polygon.perPositionHeight).toBe(true)
+    expect(entity.corridor).toBeFalsy()
+    expect(road._bandEdges.has('mix')).toBe(true)
+
+    const samples = road.getClampSamples('mix')
+    expect(samples.length).toBeGreaterThan(5)
+    expect(samples[0].source).toBe('model')
+    expect(samples[0].height).toBeCloseTo(51, 5)
+    expect(samples[0].desired).toBe('auto')
+    expect(samples[0].segmentIndex).toBe(0)
+    const last = samples[samples.length - 1]
+    expect(last.source).toBe('terrain')
+    expect(last.height).toBeCloseTo(11, 5)
+    expect(samples.some((s: any) => s.source === 'terrain' && s.height < 20)).toBe(true)
+
+    // 与渲染几何同源
+    const positions = road._positionsFromLngLat(road._centerlineLngLat(state), state)
+    expect(positions[0].height).toBeCloseTo(51, 5)
+    expect(positions[positions.length - 1].height).toBeCloseTo(11, 5)
+    road.destroy()
+  })
+
+  it('控制点显式 model / terrain 覆盖，强制模型未命中回退地面并保留 desired 标记', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 10)
+    road.setModelHeightProvider({
+      sampleHeight: () => 60,
+      sampleHeightWithSource: (lng: number) =>
+        lng >= 104.005 ? { height: 60, source: 'model' } : null
+    })
+    road.applyState([
+      mixedRoad(
+        'override',
+        { mixed: { mode: 'by-point', blendMeters: 0 } },
+        [
+          { lng: 104.0, lat: 30, clamp: 'model' },
+          { lng: 104.01, lat: 30, clamp: 'terrain' },
+          { lng: 104.02, lat: 30 }
+        ]
+      )
+    ])
+    const samples = road.getClampSamples('override')
+    // 起点附近：显式 model，但模型未命中 → 回退地形 10，仍标记 desired=model
+    const startMiss = samples.filter(
+      (s: any) => s.lng < 104.002 && s.desired === 'model'
+    )
+    expect(startMiss.length).toBeGreaterThan(0)
+    expect(startMiss.every((s: any) => s.source === 'terrain' && s.height === 10)).toBe(true)
+
+    // 中段：显式 terrain，即使模型命中 60 也必须贴地面
+    const forcedTerrain = samples.filter(
+      (s: any) => s.lng > 104.007 && s.lng < 104.012
+    )
+    expect(forcedTerrain.length).toBeGreaterThan(0)
+    expect(
+      forcedTerrain.every((s: any) => s.desired === 'terrain' && s.source === 'terrain' && s.height === 10)
+    ).toBe(true)
+
+    // 末端：未标记 auto，模型命中 → 贴模型 60
+    const tail = samples.filter((s: any) => s.lng > 104.017)
+    expect(tail.length).toBeGreaterThan(0)
+    expect(tail.every((s: any) => s.desired === 'auto' && s.source === 'model' && s.height === 60)).toBe(true)
+
+    // three 侧取高同样来自混合结果
+    const state = road.getRoad('override')
+    const threePts = road._threePoints(road._centerlineLngLat(state), state)
+    expect(threePts.some((p: any) => Math.abs(p.height - 60) < 1e-6)).toBe(true)
+    expect(threePts.some((p: any) => Math.abs(p.height - 10) < 1e-6)).toBe(true)
+    road.destroy()
+  })
+
+  it('来源切换带平滑过渡；高差超过 maxBlendStep 时保持硬切换', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 10)
+    road.setModelHeightProvider({
+      sampleHeight: () => 12,
+      sampleHeightWithSource: (lng: number) =>
+        lng < 104.005 ? { height: 12, source: 'model' } : null
+    })
+    road.applyState([
+      mixedRoad('smooth', { mixed: { blendMeters: 30, maxBlendStep: 20 } })
+    ])
+    const smooth = road.getClampSamples('smooth')
+    const modelIdx = smooth.findIndex((s: any) => s.source === 'terrain')
+    expect(modelIdx).toBeGreaterThan(0)
+    const intermediate = smooth.filter(
+      (s: any) => s.height > 10.01 && s.height < 11.99
+    )
+    expect(intermediate.length).toBeGreaterThan(0)
+    expect(smooth.every((s: any) => s.height >= 10 - 1e-6 && s.height <= 12 + 1e-6)).toBe(true)
+
+    road.applyState([
+      mixedRoad('step', { mixed: { blendMeters: 30, maxBlendStep: 0.5 } })
+    ])
+    const step = road.getClampSamples('step')
+    expect(
+      step.every(
+        (s: any) => Math.abs(s.height - 12) < 1e-6 || Math.abs(s.height - 10) < 1e-6
+      )
+    ).toBe(true)
+    expect(step[0].source).toBe('model')
+    expect(step[step.length - 1].source).toBe('terrain')
+    road.destroy()
+  })
+
+  it('无模型 provider / 无法判定模型命中时按地形兜底不崩溃；非混合道路 getClampSamples 返回空', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.applyState([
+      mixedRoad('fallback', { mixed: { blendMeters: 0 } })
+    ])
+    const samples = road.getClampSamples('fallback')
+    expect(samples.length).toBeGreaterThan(2)
+    expect(samples.every((s: any) => s.source === 'terrain' && s.height === 10)).toBe(true)
+
+    road.applyState([
+      {
+        id: 'terrain-only',
+        points: [
+          { lng: 104.0, lat: 30 },
+          { lng: 104.01, lat: 30 }
+        ],
+        surface: { width: 8, clamp: 'terrain' },
+        createdAt: '2026-01-01T00:00:00.000Z'
+      }
+    ])
+    expect(road.getClampSamples('terrain-only')).toEqual([])
+    expect(road.getClampSamples('missing')).toEqual([])
+    road.destroy()
+  })
+
+  it('混合模式下配置 / 控制点标记变化使中心线缓存 key 失效；拾取优先模型 pickPosition', () => {
+    const Cesium = makeCesiumWith3d()
+    const viewer = makeViewer()
+    const pickPosition = vi.fn(() => ({ longitude: 104.1, latitude: 30.2, height: 66 }))
+    ;(viewer.scene as any).pickPosition = pickPosition
+    const globePick = vi.fn((ray: any) => ({
+      longitude: ray.position?.x,
+      latitude: ray.position?.y,
+      height: 10
+    }))
+    ;(viewer.scene.globe as any).pick = globePick
+    const road: any = new Road(viewer, Cesium)
+    road.applyState([
+      mixedRoad('cache', {}, [
+        { lng: 104.0, lat: 30, clamp: 'model' },
+        { lng: 104.01, lat: 30 }
+      ])
+    ])
+    const state = road.getRoad('cache')
+    const key1 = road._centerlineCacheKey(state)
+    road.setSurface('cache', {
+      mixed: { blendMeters: 8, maxBlendStep: 2 }
+    })
+    const state2 = road.getRoad('cache')
+    const key2 = road._centerlineCacheKey(state2)
+    expect(key2).not.toBe(key1)
+    expect(key2).toContain('"blendMeters":8')
+
+    const hit = road._pickLngLat({ x: 1, y: 2 }, 'mixed')
+    expect(pickPosition).toHaveBeenCalled()
+    expect(globePick).not.toHaveBeenCalled()
+    expect(hit).toEqual({ lng: 104.1, lat: 30.2, height: 66 })
+    road.destroy()
+  })
+
+  it('异步高精度带来源采样优先命中缓存并触发重渲染', async () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    const detailed = vi.fn(async (points: any[]) =>
+      points.map((p: any) =>
+        p.lng < 104.005
+          ? { height: 77, source: 'model' as const }
+          : { height: 10, source: 'terrain' as const }
+      )
+    )
+    road.setModelHeightProvider({
+      sampleHeight: () => 50,
+      sampleHeightWithSource: () => ({ height: 50, source: 'model' }),
+      sampleHeightsDetailedWithSource: detailed
+    })
+    road.applyState([mixedRoad('async', { mixed: { blendMeters: 0 } })])
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(detailed).toHaveBeenCalled()
+    const samples = road.getClampSamples('async')
+    expect(samples[0].source).toBe('model')
+    expect(samples[0].height).toBeCloseTo(77, 5)
+    expect(samples[samples.length - 1].source).toBe('terrain')
+    road.destroy()
+  })
+})
+
+describe('Road Step8：车辆、融合与存档联动', () => {
+  const makeCesiumWith3d = () => {
+    const Cesium: any = makeCesium()
+    Cesium.HeightReference.CLAMP_TO_3D_TILE = 3
+    return Cesium
+  }
+  const mixedState = (
+    id: string,
+    from: [number, number],
+    to: [number, number],
+    mixed: any = { blendMeters: 0 },
+    extraPoints: any[] = []
+  ) => ({
+    id,
+    points: [
+      { lng: from[0], lat: from[1], ...(extraPoints[0] ?? {}) },
+      { lng: to[0], lat: to[1], ...(extraPoints[1] ?? {}) }
+    ],
+    surface: { width: 6, clamp: 'mixed', mixed },
+    createdAt: '2026-01-01T00:00:00.000Z'
+  })
+
+  it('混合道路车辆沿程高度与 getClampSamples 一致，且 _vehiclePosition 不再逐帧采样', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 10)
+    road.setModelHeightProvider({
+      sampleHeight: () => 50,
+      sampleHeightWithSource: (lng: number) =>
+        lng < 104.005 ? { height: 50, source: 'model' } : null
+    })
+    road.applyState([mixedState('mix', [104.0, 30], [104.01, 30], { blendMeters: 0 })])
+    const bindingId = road.attachVehicle('mix', { model: '/m/car.glb', speed: 5, startOffset: 0 })
+    expect(bindingId).toBeTruthy()
+    const binding = [...road._vehicles.values()][0] as any
+    const raw = { lng: 104.002, lat: 30, height: 33 }
+    expect(road._vehiclePosition(binding, raw)).toBe(raw)
+
+    const canonical = road._centerlineLngLat(road.getRoad('mix'))
+    const centerHeights = canonical.map((p: any) => road._sampleHeightAt(p.lng, p.lat, 'mixed', 'mix'))
+    expect(centerHeights[0]).toBeCloseTo(50, 5)
+    expect(centerHeights[centerHeights.length - 1]).toBeCloseTo(10, 5)
+
+    const lanePoints = road._vehicleRoutePoints(road.getRoad('mix'), binding.config)
+    expect((lanePoints as any).__bandHeights).toBe(true)
+    expect(Math.abs(lanePoints[0].height - 50)).toBeLessThan(3)
+    expect(Math.abs(lanePoints[lanePoints.length - 1].height - 10)).toBeLessThan(3)
+
+    // Cesium 沿程采样属性直接使用带面高程，而非混合重采样二次偏移
+    const samples = binding.positionProperty.samples
+    expect(samples.length).toBeGreaterThan(10)
+    expect(Math.abs(samples[0].position.height - 50)).toBeLessThan(3)
+    expect(Math.abs(samples[samples.length - 1].position.height - 10)).toBeLessThan(3)
+    road.destroy()
+  })
+
+  it('异步高精度重烘焙后混合道路车辆路径同步刷新', async () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 10)
+    road.setModelHeightProvider({
+      sampleHeight: () => 50,
+      sampleHeightWithSource: () => ({ height: 50, source: 'model' }),
+      sampleHeightsDetailedWithSource: async (points: any[]) =>
+        points.map((p: any) =>
+          p.lng < 104.005
+            ? { height: 70, source: 'model' as const }
+            : { height: 10, source: 'terrain' as const }
+        )
+    })
+    road.applyState([mixedState('asyncv', [104.0, 30], [104.01, 30], { blendMeters: 0 })])
+    road.attachVehicle('asyncv', { model: '/m/car.glb', speed: 5, startOffset: 0 })
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    const samples = road.getClampSamples('asyncv')
+    expect(samples[0].height).toBeCloseTo(70, 5)
+    const binding = [...road._vehicles.values()][0] as any
+    const pathSamples = binding.positionProperty.samples
+    expect(Math.abs(pathSamples[0].position.height - 70)).toBeLessThan(3)
+    expect(Math.abs(pathSamples[pathSamples.length - 1].position.height - 10)).toBeLessThan(3)
+    road.destroy()
+  })
+
+  it('跨 mixed / terrain 多段路线各 leg 使用各自道路带面高程', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 10)
+    road.setModelHeightProvider({
+      sampleHeight: () => 50,
+      sampleHeightWithSource: (lng: number) =>
+        lng < 104.005 ? { height: 50, source: 'model' } : null
+    })
+    road.applyState([
+      mixedState('m', [104.0, 30], [104.01, 30], { blendMeters: 0 }),
+      {
+        id: 't',
+        points: [
+          { lng: 104.01, lat: 30 },
+          { lng: 104.02, lat: 30 }
+        ],
+        surface: { width: 6, clamp: 'terrain' },
+        createdAt: '2026-01-01T00:00:00.000Z'
+      }
+    ])
+    const bindingId = road.attachVehicle('t', {
+      model: '/m/car.glb',
+      speed: 5,
+      startOffset: 0,
+      route: [
+        { roadId: 'm' },
+        { roadId: 't' }
+      ]
+    })
+    expect(bindingId).toBeTruthy()
+    const binding = [...road._vehicles.values()][0] as any
+    const lanePoints = road._vehicleRoutePoints(road.getRoad('t'), binding.config)
+    expect((lanePoints as any).__bandHeights).toBe(true)
+    // 路线跨混合路（模型段 50 → 地面段 10）与纯地形路（10）
+    const modelPart = lanePoints.filter((p: any) => p.lng < 104.004)
+    const terrainPart = lanePoints.filter((p: any) => p.lng > 104.015)
+    expect(modelPart.length).toBeGreaterThan(0)
+    expect(terrainPart.length).toBeGreaterThan(0)
+    expect(modelPart.every((p: any) => p.height > 45)).toBe(true)
+    expect(terrainPart.every((p: any) => p.height < 15)).toBe(true)
+
+    const samples = binding.positionProperty.samples
+    expect(Math.abs(samples[0].position.height - 50)).toBeLessThan(3)
+    expect(Math.abs(samples[samples.length - 1].position.height - 10)).toBeLessThan(3)
+    road.destroy()
+  })
+
+  it('端对端融合校验贴地配置：clamp 或 mixed 参数不一致返回 INVALID；一致时保留并在取消后恢复', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.applyState([
+      mixedState('a', [104.0, 30], [104.01, 30], { blendMeters: 1 }, [{ clamp: 'model' }, {}]),
+      mixedState('b', [104.0100005, 30], [104.02, 30], { blendMeters: 1 }, [{}, { clamp: 'terrain' }]),
+      {
+        id: 'c',
+        points: [
+          { lng: 104.0100005, lat: 30 },
+          { lng: 104.02, lat: 30 }
+        ],
+        surface: { width: 6, clamp: 'terrain' },
+        createdAt: '2026-01-01T00:00:00.000Z'
+      },
+      mixedState('d', [104.0100005, 30], [104.02, 30], { blendMeters: 9 })
+    ])
+
+    const mismatchClamp = road.mergeRoad('a', 'c')
+    expect(mismatchClamp.ok).toBe(false)
+    expect(mismatchClamp.code).toBe('INVALID')
+    expect(mismatchClamp.message).toBe('两条道路贴地方式不一致，请先统一贴地方式再融合')
+    expect(road.getAllRoads()).toHaveLength(4)
+
+    // 两条都是 mixed 但混合参数不同
+    const mismatchMixed = road.mergeRoad('a', 'd')
+    expect(mismatchMixed.ok).toBe(false)
+    expect(mismatchMixed.code).toBe('INVALID')
+
+    const res = road.mergeRoad('a', 'b')
+    expect(res.ok).toBe(true)
+    const merged = road.getRoad('a')
+    expect(merged.surface.clamp).toBe('mixed')
+    expect((merged.surface.mixed as any).blendMeters).toBe(1)
+    expect(merged.points[0].clamp).toBe('model')
+    expect(merged.points[merged.points.length - 1].clamp).toBe('terrain')
+
+    const back = road.unmergeRoad(res.fusionId!)
+    expect(back.ok).toBe(true)
+    const a = road.getRoad('a')
+    const b = road.getRoad('b')
+    expect(a.surface.clamp).toBe('mixed')
+    expect((a.surface.mixed as any).blendMeters).toBe(1)
+    expect(a.points[0].clamp).toBe('model')
+    expect(b.surface.clamp).toBe('mixed')
+    expect((b.surface.mixed as any).blendMeters).toBe(1)
+    expect(b.points[b.points.length - 1].clamp).toBe('terrain')
+    road.destroy()
+  })
+
+  it('斜边融合不改各自贴地配置；取消融合按快照恢复支路 mixed 与控制点 clamp', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.applyState([
+      {
+        id: 'host',
+        points: [
+          { lng: 104.0, lat: 30, clamp: 'terrain' },
+          { lng: 104.02, lat: 30, clamp: 'auto' }
+        ],
+        surface: { width: 6, clamp: 'mixed', mixed: { blendMeters: 4 } },
+        createdAt: '2026-01-01T00:00:00.000Z'
+      },
+      {
+        id: 'branch',
+        points: [
+          { lng: 104.01, lat: 29.995, clamp: 'terrain' },
+          { lng: 104.01, lat: 29.99996, clamp: 'model' }
+        ],
+        surface: { width: 6, clamp: 'mixed', mixed: { blendMeters: 7 } },
+        createdAt: '2026-01-01T00:00:00.000Z'
+      }
+    ])
+    const branchBefore = JSON.parse(JSON.stringify(road.getRoad('branch')))
+    const res = road.mergeRoad('branch', 'host')
+    expect(res.ok).toBe(true)
+    expect(res.kind).toBe('oblique')
+    expect(road.getRoad('host').surface.clamp).toBe('mixed')
+    expect((road.getRoad('host').surface.mixed as any).blendMeters).toBe(4)
+    expect(road.getRoad('branch').surface.clamp).toBe('mixed')
+    expect((road.getRoad('branch').surface.mixed as any).blendMeters).toBe(7)
+    expect(road.getRoad('branch').points[0].clamp).toBe('terrain')
+    expect(road.getRoad('branch').points[1].clamp).toBe('model')
+
+    // 融合期间即使修改了支路混合参数，取消融合仍按快照恢复原配置
+    road.setSurface('branch', { mixed: { blendMeters: 99 } })
+    const back = road.unmergeRoad(res.fusionId!)
+    expect(back.ok).toBe(true)
+    const branchAfter = road.getRoad('branch')
+    expect(branchAfter.surface.clamp).toBe('mixed')
+    expect((branchAfter.surface.mixed as any).blendMeters).toBe(7)
+    expect(branchAfter.points.map((p: any) => p.clamp)).toEqual(
+      branchBefore.points.map((p: any) => p.clamp)
+    )
+    expect(branchAfter.points[1].lat).toBeCloseTo(branchBefore.points[1].lat, 8)
+    road.destroy()
+  })
+
+  it('setPointClamp 支持单点 / 全部设置并即时刷新采样与缓存', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 10)
+    road.setModelHeightProvider({
+      sampleHeight: () => 50,
+      sampleHeightWithSource: (lng: number) =>
+        lng < 104.005 ? { height: 50, source: 'model' } : null
+    })
+    road.applyState([
+      mixedState('pc', [104.0, 30], [104.01, 30], { blendMeters: 0 })
+    ])
+    expect(road.getClampSamples('pc')[0].source).toBe('model')
+
+    road.setPointClamp('pc', 'all', 'terrain')
+    expect(road.getRoad('pc').points.every((p: any) => p.clamp === 'terrain')).toBe(true)
+    expect(road.getClampSamples('pc').every((s: any) => s.source === 'terrain')).toBe(true)
+
+    road.setPointClamp('pc', 0, 'model')
+    const state = road.getRoad('pc')
+    expect(state.points[0].clamp).toBe('model')
+    expect(state.points[1].clamp).toBe('terrain')
+    expect(road.getClampSamples('pc')[0].source).toBe('model')
+    expect(road.getClampSamples('pc')[0].desired).toBe('model')
+
+    // 传 auto 会被清除（归一化语义），'all' 全部清空
+    road.setPointClamp('pc', 'all', 'auto')
+    expect(road.getRoad('pc').points.every((p: any) => p.clamp === undefined)).toBe(true)
+    // 越界索引安全忽略
+    road.setPointClamp('pc', 99, 'model')
+    expect(road.getRoad('pc').points[0].clamp).toBeUndefined()
+    road.destroy()
+  })
+
+  it('存档往返保留 mixed 与点 clamp；remove / clear 清理混合采样与来源缓存', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 10)
+    road.setModelHeightProvider({
+      sampleHeight: () => 50,
+      sampleHeightWithSource: (lng: number) =>
+        lng < 104.005 ? { height: 50, source: 'model' } : null
+    })
+    road.applyState([
+      mixedState(
+        'saved',
+        [104.0, 30],
+        [104.01, 30],
+        { mode: 'by-point', blendMeters: 5, maxBlendStep: 2 },
+        [{ clamp: 'model' }, { clamp: 'terrain' }]
+      )
+    ])
+    expect(road.getClampSamples('saved').length).toBeGreaterThan(2)
+    expect(road._mixedSampleInfo.has('saved')).toBe(true)
+
+    const captured = road.captureState()
+    expect(captured[0].surface.clamp).toBe('mixed')
+    expect((captured[0].surface.mixed as any).blendMeters).toBe(5)
+    expect(captured[0].points.map((p: any) => p.clamp)).toEqual(['model', 'terrain'])
+
+    road.remove('saved')
+    expect(road._mixedSampleInfo.has('saved')).toBe(false)
+    expect(road._modelDetailedSource.has('saved')).toBe(false)
+    expect(road._centerlineCache.has('saved')).toBe(false)
+
+    const restored: any = new Road(makeViewer(), Cesium)
+    restored.setHeightProvider(() => 10)
+    restored.setModelHeightProvider({
+      sampleHeight: () => 50,
+      sampleHeightWithSource: (lng: number) =>
+        lng < 104.005 ? { height: 50, source: 'model' } : null
+    })
+    const result = restored.applyState(captured)
+    expect(result.restored).toBe(1)
+    expect(result.failed).toEqual([])
+    const state = restored.getRoad('saved')
+    expect(state.surface.clamp).toBe('mixed')
+    expect((state.surface.mixed as any).mode).toBe('by-point')
+    expect(state.points.map((p: any) => p.clamp)).toEqual(['model', 'terrain'])
+    const samples = restored.getClampSamples('saved')
+    expect(samples.length).toBeGreaterThan(2)
+    expect(samples[0].source).toBe('model')
+    expect(samples[samples.length - 1].source).toBe('terrain')
+
+    restored.clear()
+    expect(restored._mixedSampleInfo.size).toBe(0)
+    expect(restored._modelDetailedSource.size).toBe(0)
+    expect(restored._centerlineCache.size).toBe(0)
+    road.destroy()
+    restored.destroy()
+  })
+})
+
+describe('Road 多次融合：已融合道路继续融合与取消恢复', () => {
+  const line = (id: string, from: [number, number], to: [number, number]) => ({
+    id,
+    points: [
+      { lng: from[0], lat: from[1] },
+      { lng: to[0], lat: to[1] }
+    ],
+    surface: { width: 8 },
+    createdAt: '2026-01-01T00:00:00.000Z'
+  })
+
+  it('已有岔路口的主干可作为支路再并入另一条主干，取消后保留自身岔路口', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([
+      line('top', [104.0, 30.0], [104.02, 30.0]),
+      line('mid', [104.01, 29.99], [104.01, 30.0]),
+      line('sub', [104.015, 29.995], [104.01, 29.995])
+    ])
+    const own = road.mergeRoad('sub', 'mid')
+    expect(own.ok).toBe(true)
+    expect(road.getJunctions('mid')).toHaveLength(1)
+    const attach = road.mergeRoad('mid', 'top')
+    expect(attach.ok).toBe(true)
+    expect(road.getAllRoads().map((item: any) => item.id).sort()).toEqual(['mid', 'sub', 'top'])
+    expect(road._roads.get('mid').mergeRef.hostRoadId).toBe('top')
+    // mid 自身岔路口与 sub 的挂接都保留，并挂到新主干
+    expect(road.getJunctions().filter((j: any) => j.hostRoadId === 'mid')).toHaveLength(1)
+    expect(road._roads.get('sub').mergeRef.hostRoadId).toBe('mid')
+    expect(road.unmergeRoad(attach.fusionId!).ok).toBe(true)
+    expect(road._roads.get('mid').mergeRef).toBeUndefined()
+    expect(road._roads.get('sub').mergeRef.hostRoadId).toBe('mid')
+    expect(road.getJunctions().filter((j: any) => j.hostRoadId === 'mid')).toHaveLength(1)
+    // 自身原有融合记录仍可正常取消
+    expect(road.unmergeRoad(own.fusionId!).ok).toBe(true)
+    expect(road.getFusions()).toHaveLength(0)
+    road.destroy()
+  })
+
+  it('端对端链式合并：已融合链可作为目标继续接长，记录迁移后按 LIFO 取消恢复', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([
+      line('p', [103.98, 30.0], [103.99, 30.0]),
+      line('q', [103.99, 30.0], [104.0, 30.0]),
+      line('r', [104.0, 30.0], [104.01, 30.0])
+    ])
+    const pq = road.mergeRoad('p', 'q')
+    expect(pq.ok).toBe(true)
+    const rp = road.mergeRoad('r', 'p')
+    expect(rp.ok).toBe(true)
+    expect(road.getAllRoads().map((item: any) => item.id)).toEqual(['r'])
+    const fusions = road.getFusions('r')
+    expect(fusions).toHaveLength(2)
+    expect(fusions.find((f: any) => f.id === rp.fusionId)!.canUnmerge).toBe(true)
+    expect(fusions.find((f: any) => f.id === pq.fusionId)!.canUnmerge).toBe(false)
+    expect(road.unmergeRoad(pq.fusionId!).code).toBe('NOT_LATEST')
+    expect(road.unmergeRoad(rp.fusionId!).ok).toBe(true)
+    expect(road.getAllRoads().map((item: any) => item.id).sort()).toEqual(['p', 'r'])
+    expect(road.getFusions('p')).toHaveLength(1)
+    expect(road.unmergeRoad(pq.fusionId!).ok).toBe(true)
+    expect(road.getAllRoads().map((item: any) => item.id).sort()).toEqual(['p', 'q', 'r'])
+    expect(road.getFusions()).toHaveLength(0)
+    road.destroy()
+  })
+
+  it('在已挂主干的支路自由端继续端对端延伸，取消后原岔路口挂接恢复', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([
+      line('host', [104.0, 30.0], [104.02, 30.0]),
+      line('branch', [104.01, 29.99], [104.01, 30.0]),
+      line('ext', [104.01, 29.98], [104.01, 29.99])
+    ])
+    const attached = road.mergeRoad('branch', 'host')
+    expect(attached.ok).toBe(true)
+    const branchEndBefore = road.getJunctions('host')[0].branches[0].end
+    const extended = road.mergeRoad('ext', 'branch')
+    expect(extended.ok).toBe(true)
+    expect(road._roads.has('branch')).toBe(false)
+    expect(road._roads.get('ext').mergeRef.hostRoadId).toBe('host')
+    const junctionAfter = road.getJunctions('host')[0]
+    expect(junctionAfter.branches[0].roadId).toBe('ext')
+    expect(road.unmergeRoad(extended.fusionId!).ok).toBe(true)
+    expect(road._roads.has('branch')).toBe(true)
+    expect(road._roads.get('branch').mergeRef.hostRoadId).toBe('host')
+    expect(road.getJunctions('host')[0].branches[0].roadId).toBe('branch')
+    expect(road.getJunctions('host')[0].branches[0].end).toBe(branchEndBefore)
+    expect(road.getFusions('host')).toHaveLength(1)
+    road.destroy()
+  })
+
+  it('已融合主干与新路端头存在小缺口时仍按端对端延伸，不把主干误判为支路', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.applyState([
+      line('host', [104.0, 30.0], [104.02, 30.0]),
+      line('branch', [104.01, 29.995], [104.01, 30.0]),
+      // 与主干西端顺接、缺口约 4.8m（大于 endTolerance 4m，但在 snapTolerance 6m 内）
+      line('west', [103.98, 30.0], [103.99995, 30.0])
+    ])
+    expect(road.mergeRoad('branch', 'host').ok).toBe(true)
+    const extended = road.mergeRoad('west', 'host')
+    expect(extended.ok).toBe(true)
+    expect(extended.kind).toBe('end-to-end')
+    // 只保留原主干上的 1 个岔路口，没有把整条主干变成 west 的斜边支路
+    expect(road.getAllRoads().map((item: any) => item.id).sort()).toEqual(['branch', 'west'])
+    expect(road.getJunctions()).toHaveLength(1)
+    expect(road._roads.get('branch').mergeRef.hostRoadId).toBe('west')
+    expect(road._roads.get('west').mergeRef).toBeUndefined()
+    expect(road.unmergeRoad(extended.fusionId!).ok).toBe(true)
+    expect(road.getAllRoads().map((item: any) => item.id).sort()).toEqual(['branch', 'host', 'west'])
+    expect(road.getJunctions('host')).toHaveLength(1)
     road.destroy()
   })
 })

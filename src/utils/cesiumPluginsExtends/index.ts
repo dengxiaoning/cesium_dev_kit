@@ -208,6 +208,11 @@ export type {
   RoadStateInput,
   RoadSurfaceConfig,
   RoadSurfaceMaterial,
+  RoadSurfaceSample,
+  RoadMixedClampConfig,
+  RoadMixedClampMode,
+  RoadPointClamp,
+  RoadClampSampleInfo,
   VehicleBindConfig,
   VehicleFollowConfig,
   RoadHeightProvider,
@@ -215,7 +220,16 @@ export type {
   RoadSurfacePick,
   RoadThreeAttachOptions,
   RoadModelOrientation,
-  RoadClampMode
+  RoadClampMode,
+  RoadMergeKind,
+  RoadMergeResult,
+  RoadUnmergeResult,
+  RoadFusionInfo,
+  RoadRouteLeg,
+  RoadJunction,
+  RoadFusionRecord,
+  RoadMergeOptions,
+  MergeDetectionResult
 } from './libs/Road'
 export {
   roadLength,
@@ -224,7 +238,16 @@ export {
   suggestTextureTile,
   rotatePathStart,
   transformUv,
-  densifyPoints
+  densifyPoints,
+  detectRoadMerge,
+  resolveMixedClampConfig,
+  isMixedClampConfigEqual,
+  resolveMixedDesiredSource,
+  resolveSampleSegmentInfo,
+  resolveSampleSegmentIndex,
+  resolveMixedDesiredSources,
+  resolveMixedSamples,
+  blendMixedSources
 } from './libs/Road'
 export {
   compareEarthwork,

@@ -54,7 +54,30 @@ import {
   smoothPoints,
   translatePoints,
   insertMidpoint,
-  validateRoadState
+  validateRoadState,
+  detectRoadMerge,
+  normalizeRoute,
+  sameRoute,
+  mapVehicleOffsetAfterMerge,
+  mapMergedOffsetToOriginal,
+  haversineDistance,
+  projectPointToCenterline,
+  resolveMixedClampConfig,
+  isMixedClampConfigEqual,
+  resolveMixedDesiredSource,
+  resolveSampleSegmentInfo,
+  resolveSampleSegmentIndex,
+  resolveMixedDesiredSources,
+  resolveMixedSamples,
+  blendMixedSources
+} from './road/roadCore'
+import type {
+  MergeDetectionResult,
+  RoadMergeOptions,
+  NormalizedRoadMixedClampConfig,
+  RoadSampleSegmentInfo,
+  RoadMixedResolution,
+  RoadMixedBlendResult
 } from './road/roadCore'
 import { resolveRoamingOrientation } from './roaming'
 import {
@@ -73,6 +96,15 @@ import type {
   RoadState,
   RoadStateInput,
   RoadSurfaceConfig,
+  RoadSurfaceSample,
+  RoadClampMode,
+  RoadMixedClampConfig,
+  RoadPointClamp,
+  RoadClampSampleInfo,
+  RoadMergeKind,
+  RoadRouteLeg,
+  RoadJunction,
+  RoadFusionRecord,
   VehicleBindConfig
 } from './road/types'
 import { RoadThreeLayer } from './road/roadThree'
@@ -130,6 +162,26 @@ export type VehicleFollowConfig = boolean | { heading?: number; pitch?: number; 
 /** 外部地表高程提供者：返回米制高程，取不到返回 undefined 走 Cesium 原生采样 */
 export type RoadHeightProvider = (lng: number, lat: number) => number | undefined | null
 
+/**
+ * 模型表面高程提供者（`clamp: 'model'` 时使用）。
+ * 支持同步逐点采样，可选提供异步高精度批量采样（如 three.js Raycaster / 3D Tiles）。
+ */
+export interface RoadModelHeightProvider {
+  sampleHeight(lng: number, lat: number): number | undefined | null
+  /** 推荐实现：返回高度 + 是否命中模型（混合贴地用）；未实现时返回有限高度即视为命中模型 */
+  sampleHeightWithSource?(
+    lng: number,
+    lat: number
+  ): RoadSurfaceSample | null | undefined
+  sampleHeightsDetailed?(
+    points: RoadLngLat[]
+  ): Promise<Array<number | undefined | null>>
+  /** 推荐实现：异步批量采样并带来源标记（混合贴地用） */
+  sampleHeightsDetailedWithSource?(
+    points: RoadLngLat[]
+  ): Promise<Array<RoadSurfaceSample | null | undefined>>
+}
+
 /** 经纬度范围（与地形编辑 `surfacechange.bounds` 同构） */
 export interface RoadLngLatBounds {
   minLng: number
@@ -158,10 +210,47 @@ export interface RoadSurfacePick {
   height?: number
 }
 
-/** 外部地表拾取器（入参为屏幕坐标 {x,y}，命中不到返回 null） */
+/** 外部地表拾取器（入参为屏幕坐标 {x,y} 与当前拾取贴地方式，命中不到返回 null） */
 export type RoadSurfacePicker = (
-  windowPosition: { x: number; y: number }
+  windowPosition: { x: number; y: number },
+  clamp?: RoadClampMode
 ) => RoadSurfacePick | null | undefined
+
+/** 道路融合执行结果 */
+export interface RoadMergeResult {
+  ok: boolean
+  code?: 'SAME_ROAD' | 'TOO_FAR' | 'INVALID' | 'ROAD_NOT_FOUND'
+  message?: string
+  kind?: RoadMergeKind
+  fusionId?: string
+  junctionId?: string
+  sourceRoadId?: string
+  targetRoadId?: string
+  affectedBindings?: string[]
+}
+
+/** 取消融合执行结果 */
+export interface RoadUnmergeResult {
+  ok: boolean
+  code?: 'NOT_FOUND' | 'STALE' | 'NOT_LATEST'
+  message?: string
+  restoredRoadIds?: string[]
+  affectedBindings?: string[]
+}
+
+/** 融合记录概要（供面板展示融合关系 / 取消融合按钮） */
+export interface RoadFusionInfo {
+  id: string
+  kind: RoadMergeKind
+  createdAt: string
+  sourceRoadId: string
+  targetRoadId: string
+  junctionId?: string
+  status: 'active' | 'stale'
+  staleReason?: string
+  /** 当前是否可执行取消融合 */
+  canUnmerge: boolean
+}
 
 /** three.js 渲染后端参数 */
 export interface RoadThreeAttachOptions {
@@ -239,6 +328,8 @@ export interface RoadInstance {
   cancelInsertPoint(): void
   /** 设置某控制点弧度（0~1，0 尖角 / 1 默认平滑）；仅改该点相邻段弯曲度 */
   setPointCurve(id: string, index: number, curve: number): void
+  /** 设置混合贴地某控制点的期望来源（auto / model / terrain）；index 传 'all' 表示全部控制点 */
+  setPointClamp(id: string, index: number | 'all', clamp: RoadPointClamp): void
   /** 指定当前编辑控制点（展开其切线杆）；传 null 收起切线杆 */
   setActivePoint(index: number | null): void
   /** 显示 / 隐藏控制点手柄（几何调整完成后可收起，选中态保留） */
@@ -282,6 +373,11 @@ export interface RoadInstance {
    */
   setHeightProvider(provider: RoadHeightProvider | null): void
   /**
+   * 注入模型表面高程（`clamp: 'model'` 时使用）。
+   * 传 null 清除外部模型采样，退回 Cesium 场景深度采样 / 控制点高程兜底。
+   */
+  setModelHeightProvider(provider: RoadModelHeightProvider | null): void
+  /**
    * 按当前 `heightProvider` 重新贴地（重烘路面、端点手柄、沿程模型）。
    *
    * 地形的形变 / 重建 / 撤销是外部动作，道路自己不感知——高程在建路那一刻就
@@ -316,6 +412,28 @@ export interface RoadInstance {
   attachVehicle(roadId: string, config: VehicleBindConfig): string | undefined
   /** 停止并解除某一个绑定 */
   stopVehicle(bindingId: string): void
+  /** 进入道路融合选择态：标记发起融合的道路，等待点击另一条目标道路 */
+  beginMerge(sourceRoadId: string): void
+  /** 退出道路融合选择态（尚未执行融合） */
+  exitMerge(): void
+  /** 把 source 融合到 target（自动识别端对端 / 斜边） */
+  mergeRoad(sourceId: string, targetId: string, options?: RoadMergeOptions): RoadMergeResult
+  /** 取消一次已完成的融合，恢复融合前道路与车辆绑定 */
+  unmergeRoad(fusionId: string): RoadUnmergeResult
+  /** 查询融合记录概要（可按道路过滤） */
+  getFusions(roadId?: string): RoadFusionInfo[]
+  /** 查询当前全部岔路口 */
+  getJunctions(): RoadJunction[]
+  /**
+   * 查询某条道路（`clamp === 'mixed'`）的逐点混合采样诊断信息：
+   * 每个加密中心线采样点的高程、实际来源（model / terrain）、所属控制点区间与期望来源。
+   * 非混合贴地道路返回空数组。
+   */
+  getClampSamples(roadId: string): RoadClampSampleInfo[]
+  /** 为某辆绑定车辆指定路线并重建路径（Step 3 实现） */
+  setVehicleRoute(bindingId: string, route: RoadRouteLeg[]): boolean
+  /** 读取某辆绑定车辆的当前路线 */
+  getVehicleRoute(bindingId: string): RoadRouteLeg[] | undefined
   /** 删除道路及其绑定 */
   remove(id: string): void
   /** 清空全部道路，保留模块与事件订阅 */
@@ -328,6 +446,14 @@ export interface RoadInstance {
   on(event: RoadEventType, handler: RoadEventHandler): () => void
   /** 释放监听与图层，幂等 */
   destroy(): void
+}
+
+/** 混合贴地逐点采样记录（内部缓存） */
+interface MixedSampleRecord {
+  height: number
+  source: 'model' | 'terrain'
+  desired: RoadPointClamp
+  segmentIndex: number
 }
 
 /** Road 构造函数类型 */
@@ -363,9 +489,26 @@ export function createRoadModule(): RoadConstructor {
     private _vehicles = new Map<string, VehicleBinding>()
     private _vehicleSeq = 0
 
+    // 道路融合态
+    private _mergeSourceId: string | null = null
+    private _mergeHandler: any = null
+    private _mergeSeq = 0
+
     // 外部地表对接（three.js 地形编辑器场景）
     private _heightProvider: RoadHeightProvider | null = null
     private _surfacePicker: RoadSurfacePicker | null = null
+    // 模型表面采样（clamp: 'model'）
+    private _modelHeightProvider: RoadModelHeightProvider | null = null
+    /** 模型采样器版本：provider / 采样结果变化时自增，用于作废中心线缓存 */
+    private _modelSamplerVersion = 0
+    /** 异步高精度采样结果：roadId -> (lng,lat) -> height */
+    private _modelDetailedHeights = new Map<string, Map<string, number>>()
+    /** 异步高精度采样来源（混合贴地）：roadId -> (lng,lat) -> source */
+    private _modelDetailedSource = new Map<string, Map<string, 'model' | 'terrain'>>()
+    /** 正在异步采样中的道路 id，避免重复发起 */
+    private _modelDetailedPending = new Set<string>()
+    /** 混合贴地逐点采样记录：roadId -> (lng,lat) -> record */
+    private _mixedSampleInfo = new Map<string, Map<string, MixedSampleRecord>>()
     // 地表变更后的重烘合并：地形一笔笔改时，别每次事件都全体重建
     private _surfaceRefreshTimer: any = null
     private _surfaceRefreshAll = false
@@ -488,7 +631,7 @@ export function createRoadModule(): RoadConstructor {
       this._handler = handler
 
       handler.setInputAction((movement: any) => {
-        const point = this._pickLngLat(movement.position)
+        const point = this._pickLngLat(movement.position, this._pendingSurface?.clamp)
         if (!point) return
         const last = this._draftPoints[this._draftPoints.length - 1]
         if (last && this._samePoint(last, point)) return
@@ -497,7 +640,7 @@ export function createRoadModule(): RoadConstructor {
       }, Cesium.ScreenSpaceEventType.LEFT_CLICK)
 
       handler.setInputAction((movement: any) => {
-        this._floating = this._pickLngLat(movement.endPosition)
+        this._floating = this._pickLngLat(movement.endPosition, this._pendingSurface?.clamp)
         this._refreshPreview()
       }, Cesium.ScreenSpaceEventType.MOUSE_MOVE)
 
@@ -598,6 +741,7 @@ export function createRoadModule(): RoadConstructor {
       this._assertAlive()
       const road = this._roads.get(id)
       if (!road || !Number.isFinite(dLng) || !Number.isFinite(dLat)) return
+      if (this._isRoadFusionLocked(road)) return
       road.points = translatePoints(road.points, dLng, dLat, dHeight)
       this._afterGeometryChange(road)
     }
@@ -606,6 +750,7 @@ export function createRoadModule(): RoadConstructor {
       this._assertAlive()
       const road = this._roads.get(id)
       if (!road || !Number.isFinite(angleDeg)) return
+      if (this._isRoadFusionLocked(road)) return
       const center = this._centroid(road.points)
       road.points = rotatePoints(road.points, center, angleDeg)
       this._afterGeometryChange(road)
@@ -615,6 +760,7 @@ export function createRoadModule(): RoadConstructor {
       this._assertAlive()
       const road = this._roads.get(id)
       if (!road) return
+      if (this._isRoadFusionLocked(road)) return
       road.points = insertMidpoint(road.points, index)
       this._afterGeometryChange(road)
     }
@@ -629,6 +775,7 @@ export function createRoadModule(): RoadConstructor {
       }
       const road = this._roads.get(id)
       if (!road) return
+      if (this._isRoadFusionLocked(road)) return
       // 与绘制态、旧拾取态互斥
       this._endDraw(false)
       this._destroyInsertHandler()
@@ -637,7 +784,7 @@ export function createRoadModule(): RoadConstructor {
       const Cesium = this._Cesium
       const handler = new Cesium.ScreenSpaceEventHandler(this._viewer.scene.canvas)
       handler.setInputAction((movement: any) => {
-        const point = this._pickLngLat(movement.position)
+        const point = this._pickLngLat(movement.position, road.surface.clamp)
         if (!point) return
         this._insertPointAtGround(id, point)
         // 单次插入后退出拾取态，避免连续误加点
@@ -656,6 +803,7 @@ export function createRoadModule(): RoadConstructor {
     private _insertPointAtGround(roadId: string, point: RoadLngLat): void {
       const road = this._roads.get(roadId)
       if (!road) return
+      if (this._isRoadFusionLocked(road)) return
       const segmentIndex = findNearestSegmentIndex(road.points, point)
       if (segmentIndex < 0) return
       road.points = insertPointAt(road.points, point, segmentIndex)
@@ -679,9 +827,39 @@ export function createRoadModule(): RoadConstructor {
       this._assertAlive()
       const road = this._roads.get(id)
       if (!road) return
+      if (this._isRoadFusionLocked(road)) return
       if (!Number.isInteger(index) || index < 0 || index >= road.points.length) return
       road.points[index].curve = clampCurve(curve)
       this._afterGeometryChange(road)
+    }
+
+    setPointClamp(id: string, index: number | 'all', clamp: RoadPointClamp): void {
+      this._assertAlive()
+      const road = this._roads.get(id)
+      if (!road) return
+      if (this._isRoadFusionLocked(road)) return
+      const value: RoadPointClamp =
+        clamp === 'model' || clamp === 'terrain' || clamp === 'auto' ? clamp : 'auto'
+      const apply = (p: RoadLngLat): void => {
+        if (value === 'auto') delete p.clamp
+        else p.clamp = value
+      }
+      if (index === 'all') {
+        for (const p of road.points) apply(p)
+      } else {
+        if (!Number.isInteger(index) || index < 0 || index >= road.points.length) return
+        apply(road.points[index])
+      }
+      this._mixedSampleInfo.delete(id)
+      this._afterGeometryChange(road)
+      // 控制点来源变化会改变混合带面高程，同步重建相关车辆路径
+      for (const binding of this._vehicles.values()) {
+        const touches =
+          binding.roadId === id ||
+          (Array.isArray(binding.config.route) &&
+            binding.config.route.some((leg) => leg.roadId === id))
+        if (touches) this._rebuildVehicleBinding(binding)
+      }
     }
 
     setActivePoint(index: number | null): void {
@@ -821,8 +999,8 @@ export function createRoadModule(): RoadConstructor {
       if (!road) return undefined
       if (!config || typeof config.model !== 'string' || !config.model) return undefined
 
-      const lanePoints = this._vehiclePathPoints(road, config)
-      const positions = this._positionsFromLngLat(lanePoints, road)
+      const lanePoints = this._vehicleRoutePoints(road, config)
+      const positions = this._positionsForRouteLngLat(lanePoints, road)
       if (positions.length < 2) return undefined
 
       const Cesium = this._Cesium
@@ -896,6 +1074,1021 @@ export function createRoadModule(): RoadConstructor {
       this._assertAlive()
       const binding = this._vehicles.get(bindingId)
       if (binding) this._removeVehicleBinding(binding, true)
+    }
+
+    // ------------------------------------------------------------------ 道路融合（Step 2）
+
+    /** 道路是否被融合关系锁定（存在生效中的融合记录 / 岔路口 / 支路挂接） */
+    private _isRoadFusionLocked(road: RoadState): boolean {
+      if (!road) return false
+      if (road.mergeRef) return true
+      if (Array.isArray(road.junctions) && road.junctions.length) return true
+      if (Array.isArray(road.fusionRecords) && road.fusionRecords.some((r) => r.status === 'active')) {
+        return true
+      }
+      return false
+    }
+
+    /** 是否已有任何融合关联（端对端 / 斜边执行前校验用） */
+    private _hasAnyFusionLinks(road: RoadState): boolean {
+      return this._isRoadFusionLocked(road)
+    }
+
+    /** 深拷贝单条车辆绑定配置（重绑用） */
+    private _cloneVehicleConfig(config: VehicleBindConfig): VehicleBindConfig {
+      return {
+        ...config,
+        meta: config.meta ? { ...config.meta } : undefined,
+        modelOrientation: config.modelOrientation ? { ...config.modelOrientation } : undefined,
+        route: Array.isArray(config.route) ? config.route.map((leg) => ({ ...leg })) : undefined
+      }
+    }
+
+    /** 中心线折线长度（米，控制点近似） */
+    private _polylineLength(points: RoadLngLat[]): number {
+      const normalized = normalizePoints(points)
+      if (normalized.length < 2) return 0
+      return roadLength(normalized)
+    }
+
+    /** 取某条道路上全部运行中绑定的配置副本，并解除绑定 */
+    private _detachBindingsOnRoads(
+      roadIds: string[]
+    ): Array<{ oldRoadId: string; config: VehicleBindConfig }> {
+      const out: Array<{ oldRoadId: string; config: VehicleBindConfig }> = []
+      for (const binding of Array.from(this._vehicles.values())) {
+        if (!roadIds.includes(binding.roadId)) continue
+        out.push({
+          oldRoadId: binding.roadId,
+          config: this._cloneVehicleConfig(binding.config)
+        })
+        this._removeVehicleBinding(binding, false)
+      }
+      return out
+    }
+
+    /** 收集某条道路上运行中绑定的配置副本（不解除） */
+    private _collectBindingConfigs(
+      roadId: string
+    ): Array<{ bindingId: string; config: VehicleBindConfig }> {
+      const out: Array<{ bindingId: string; config: VehicleBindConfig }> = []
+      for (const binding of this._vehicles.values()) {
+        if (binding.roadId !== roadId) continue
+        out.push({ bindingId: binding.id, config: this._cloneVehicleConfig(binding.config) })
+      }
+      return out
+    }
+
+    /** 进入融合选择态：标记发起融合的道路，等待点击另一条目标道路 */
+    beginMerge(sourceRoadId: string): void {
+      this._assertAlive()
+      if (!this._roads.has(sourceRoadId)) return
+      this.exitMerge()
+      this._mergeSourceId = sourceRoadId
+      const Cesium = this._Cesium
+      const viewer = this._viewer
+      const canvas = viewer?.scene?.canvas
+      if (!Cesium?.ScreenSpaceEventHandler || !Cesium?.ScreenSpaceEventType || !canvas) return
+      try {
+        const handler = new Cesium.ScreenSpaceEventHandler(canvas)
+        handler.setInputAction(
+          (movement: any) => {
+            const sourceId = this._mergeSourceId
+            if (!sourceId) return
+            const targetId = this._pickMergeTarget(movement?.position, sourceId)
+            if (!targetId) return
+            const result = this.mergeRoad(sourceId, targetId)
+            if (result.ok) this.exitMerge()
+          },
+          Cesium.ScreenSpaceEventType.LEFT_CLICK
+        )
+        this._mergeHandler = handler
+      } catch (err) {
+        reportError(err, { scope: 'Road.beginMerge' })
+      }
+    }
+
+    /** 退出融合选择态（不执行融合） */
+    exitMerge(): void {
+      if (this._mergeHandler) {
+        try {
+          this._mergeHandler.destroy()
+        } catch (err) {
+          reportError(err, { scope: 'Road.exitMerge' })
+        }
+        this._mergeHandler = null
+      }
+      this._mergeSourceId = null
+    }
+
+    /** 从屏幕点击结果里拾取目标道路 id */
+    private _pickMergeTarget(position: any, sourceId: string): string | undefined {
+      if (!position) return undefined
+      try {
+        const picked = this._viewer?.scene?.pick?.(position)
+        const rawId = picked?.id?.id ?? picked?.id?.roadId ?? picked?.id
+        if (typeof rawId === 'string' && rawId !== sourceId && this._roads.has(rawId)) {
+          return rawId
+        }
+      } catch (err) {
+        reportError(err, { scope: 'Road.pickMergeTarget' })
+      }
+      // 兜底：three 叠加渲染 / scene.pick 拾取不到路面时，把点击位置反算成经纬度，
+      // 再按到各道路中心线的距离匹配目标道路（宽度 / 2 + 4m 容差）。
+      try {
+        const lngLat = this._pickLngLat(
+          position,
+          this._roads.get(sourceId)?.surface.clamp ?? 'terrain'
+        )
+        if (!lngLat) return undefined
+        let best: { id: string; distance: number } | null = null
+        for (const road of this._roads.values()) {
+          if (road.id === sourceId) continue
+          const proj = projectPointToCenterline(road.points, lngLat)
+          if (!proj) continue
+          const width = clampWidth(road.surface?.width)
+          if (proj.distance > Math.max(4, width / 2 + 4)) continue
+          if (!best || proj.distance < best.distance) {
+            best = { id: road.id, distance: proj.distance }
+          }
+        }
+        return best?.id
+      } catch (err) {
+        reportError(err, { scope: 'Road.pickMergeTargetFallback' })
+      }
+      return undefined
+    }
+
+    getFusions(roadId?: string): RoadFusionInfo[] {
+      const out: RoadFusionInfo[] = []
+      for (const road of this._roads.values()) {
+        const records = road.fusionRecords ?? []
+        records.forEach((record, index) => {
+          if (
+            roadId &&
+            road.id !== roadId &&
+            record.sourceRoadId !== roadId &&
+            record.targetRoadId !== roadId
+          ) {
+            return
+          }
+          out.push({
+            id: record.id,
+            kind: record.kind,
+            createdAt: record.createdAt,
+            sourceRoadId: record.sourceRoadId,
+            targetRoadId: record.targetRoadId,
+            junctionId: record.junctionId,
+            status: record.status,
+            staleReason: record.staleReason,
+            canUnmerge: record.status === 'active' && index === records.length - 1
+          })
+        })
+      }
+      return out
+    }
+
+    getJunctions(): RoadJunction[] {
+      const out: RoadJunction[] = []
+      for (const road of this._roads.values()) {
+        if (Array.isArray(road.junctions)) out.push(...road.junctions.map((j) => ({ ...j })))
+      }
+      return out
+    }
+
+    /** 把 source 融合到 target；自动识别端对端 / 斜边 */
+    mergeRoad(
+      sourceId: string,
+      targetId: string,
+      options?: RoadMergeOptions
+    ): RoadMergeResult {
+      this._assertAlive()
+      const source = this._roads.get(sourceId)
+      const target = this._roads.get(targetId)
+      if (!source || !target) {
+        return { ok: false, code: 'ROAD_NOT_FOUND', message: '道路不存在' }
+      }
+      const detection = detectRoadMerge(source, target, options)
+      if (!detection.ok) {
+        return { ok: false, code: detection.code, message: detection.message }
+      }
+      if (detection.kind === 'oblique') {
+        return this._mergeOblique(detection)
+      }
+      return this._mergeEndToEnd(source, target, detection)
+    }
+
+    /** 端对端融合要求两条道路贴地模式与混合参数一致，避免融合后高程语义混乱 */
+    private _isClampCompatibleForMerge(a: RoadState, b: RoadState): boolean {
+      const ca = a.surface?.clamp ?? 'terrain'
+      const cb = b.surface?.clamp ?? 'terrain'
+      if (ca !== cb) return false
+      if (ca === 'mixed') {
+        return isMixedClampConfigEqual(a.surface.mixed, b.surface.mixed)
+      }
+      return true
+    }
+
+    /** 端对端融合：合并为一条 RoadState（保留 source.id） */
+    private _mergeEndToEnd(
+      source: RoadState,
+      target: RoadState,
+      detection: Extract<MergeDetectionResult, { ok: true; kind: 'end-to-end' }>
+    ): RoadMergeResult {
+      if (!this._isClampCompatibleForMerge(source, target)) {
+        return {
+          ok: false,
+          code: 'INVALID',
+          message: '两条道路贴地方式不一致，请先统一贴地方式再融合'
+        }
+      }
+      const mergePosition: 'before' | 'after' = detection.sourceEnd === 'end' ? 'after' : 'before'
+      const targetBranchRef = target.mergeRef ? { ...target.mergeRef } : undefined
+      if (targetBranchRef) {
+        // 目标路本身是同一条链上的支路时，继续在它的自由端延伸出主干可继续合并；
+        // 但不能同时再挂到另一条主干下（mergeRef 只能记录一个接入点）。
+        if (source.mergeRef) {
+          return {
+            ok: false,
+            code: 'INVALID',
+            message: '两条道路都已是其它道路的支路，请先取消其中一条的原有融合'
+          }
+        }
+        if (targetBranchRef.end === detection.targetEnd) {
+          return {
+            ok: false,
+            code: 'INVALID',
+            message: '不能在支路接入岔路口的一端继续端对端延伸，请改选支路自由端或其它道路'
+          }
+        }
+      }
+      const beforeSource = cloneRoadState(source)
+      const beforeTarget = cloneRoadState(target)
+      const lenSource = this._polylineLength(source.points)
+      const lenTarget = this._polylineLength(target.points)
+      const totalLength = lenSource + lenTarget
+
+      const srcPoints = source.points.map((p) => ({
+        ...p,
+        tangent: p.tangent ? { ...p.tangent } : undefined
+      }))
+      const tgtRaw = target.points.map((p) => ({
+        ...p,
+        tangent: p.tangent ? { ...p.tangent } : undefined
+      }))
+      // 端对端总是让目标路“接向”源路端点：after 时 target 的接入端在末尾；
+      // before 时 target 的接入端同样要在末尾（拼在 source 前面）。
+      const targetReversed =
+        mergePosition === 'after'
+          ? detection.targetEnd === 'end'
+          : detection.targetEnd === 'start'
+      const tgtPoints = targetReversed ? tgtRaw.slice().reverse() : tgtRaw
+      const merged: RoadLngLat[] =
+        mergePosition === 'after' ? [...srcPoints, ...tgtPoints] : [...tgtPoints, ...srcPoints]
+      // 接缝两点距离很近时去重
+      const seamSecondIndex = mergePosition === 'after' ? srcPoints.length : tgtPoints.length
+      const seamFirstIndex = seamSecondIndex - 1
+      if (seamFirstIndex >= 0 && seamSecondIndex < merged.length) {
+        const d = haversineDistance(merged[seamFirstIndex], merged[seamSecondIndex])
+        if (d < 0.5) merged.splice(seamSecondIndex, 1)
+        const seamPoint: RoadLngLat | undefined = merged[seamFirstIndex]
+        if (seamPoint) {
+          delete seamPoint.tangent
+          seamPoint.curve = detection.angleDeg <= 25 ? 1 : 0
+        }
+      }
+
+      const detached = this._detachBindingsOnRoads([source.id, target.id])
+      const fusionId = genRoadId(this._mergeSeq++)
+      const now = new Date().toISOString()
+      // 目标路可能本身也是某次融合的主干或支路：把它挂着的岔路口 / 记录迁移到存活主路，
+      // 同时改写相关支路 mergeRef 的 hostRoadId，保证合并期间仍能按岔路口裁剪车辆路线。
+      const targetStartArc = mergePosition === 'after' ? lenSource : 0
+      const remapTargetArc = (arc: number): number => {
+        const local = Math.abs(arc)
+        return targetStartArc + (targetReversed ? Math.max(0, lenTarget - local) : local)
+      }
+      const migratedJunctions: RoadJunction[] = (target.junctions ?? []).map((j) => ({
+        ...j,
+        anchor: { ...j.anchor },
+        hostRoadId: source.id,
+        hostArcLength: remapTargetArc(j.hostArcLength),
+        branches: j.branches.map((b) => ({ ...b }))
+      }))
+      if (migratedJunctions.length) {
+        source.junctions = [...(source.junctions ?? []), ...migratedJunctions]
+        for (const j of migratedJunctions) {
+          for (const b of j.branches) {
+            const branchRoad = this._roads.get(b.roadId)
+            if (branchRoad?.mergeRef && branchRoad.mergeRef.junctionId === j.id) {
+              branchRoad.mergeRef = { ...branchRoad.mergeRef, hostRoadId: source.id }
+            }
+          }
+        }
+      }
+      let branchTransfer: RoadFusionRecord['branchTransfer']
+      if (targetBranchRef) {
+        const newEnd: 'start' | 'end' = mergePosition === 'after' ? 'end' : 'start'
+        const host = this._roads.get(targetBranchRef.hostRoadId)
+        if (host?.junctions) {
+          for (const j of host.junctions) {
+            if (j.id !== targetBranchRef.junctionId) continue
+            for (const b of j.branches) {
+              if (b.roadId === target.id) {
+                b.roadId = source.id
+                b.end = newEnd
+              }
+            }
+          }
+        }
+        source.mergeRef = {
+          junctionId: targetBranchRef.junctionId,
+          hostRoadId: targetBranchRef.hostRoadId,
+          end: newEnd
+        }
+        branchTransfer = {
+          hostRoadId: targetBranchRef.hostRoadId,
+          targetRoadId: target.id,
+          previousEnd: targetBranchRef.end,
+          newEnd
+        }
+      }
+      const record: RoadFusionRecord = {
+        id: fusionId,
+        kind: 'end-to-end',
+        createdAt: now,
+        sourceRoadId: source.id,
+        targetRoadId: target.id,
+        before: { source: beforeSource, target: beforeTarget },
+        targetReversed,
+        mergePosition,
+        seamMeters: mergePosition === 'after' ? lenSource : lenTarget,
+        branchTransfer,
+        status: 'active'
+      }
+
+      source.points = merged
+      const migratedRecords = (target.fusionRecords ?? []).map((item) => ({
+        ...item,
+        sourceRoadId: item.sourceRoadId === target.id ? source.id : item.sourceRoadId
+      }))
+      source.fusionRecords = [
+        ...(source.fusionRecords ?? []),
+        ...migratedRecords,
+        record
+      ]
+
+      // 删除被合并道路的实体 / 缓存 / 状态
+      this._removeEntity(target.id)
+      this._three?.removeRoad(target.id)
+      this._roads.delete(target.id)
+      this._bakedHeight.delete(target.id)
+      this._modelDetailedHeights.delete(target.id)
+      this._modelDetailedSource.delete(target.id)
+      this._modelDetailedPending.delete(target.id)
+      this._mixedSampleInfo.delete(target.id)
+      this._bandEdges.delete(target.id)
+      this._centerlineCache.delete(target.id)
+      if (this._selectedId === target.id) {
+        this._selectedId = source.id
+      }
+      this._centerlineCache.delete(source.id)
+      this._mixedSampleInfo.delete(source.id)
+      this._renderRoad(source)
+      if (this._selectedId === source.id) this._refreshHandles()
+
+      const sourceRange =
+        mergePosition === 'after'
+          ? { start: 0, end: lenSource }
+          : { start: lenTarget, end: totalLength }
+      const targetRange =
+        mergePosition === 'after'
+          ? { start: lenSource, end: totalLength }
+          : { start: 0, end: lenTarget }
+
+      const affectedBindings: string[] = []
+      for (const item of detached) {
+        const isSource = item.oldRoadId === source.id
+        const range = isSource ? sourceRange : targetRange
+        const mapped = mapVehicleOffsetAfterMerge({
+          startOffset: item.config.startOffset,
+          reverse: item.config.reverse,
+          mergedStart: range.start,
+          mergedEnd: range.end,
+          reversedInMerge: isSource ? false : targetReversed,
+          totalLength
+        })
+        const nextConfig: VehicleBindConfig = {
+          ...item.config,
+          startOffset: mapped.startOffset,
+          reverse: mapped.reverse
+        }
+        if (Array.isArray(nextConfig.route)) {
+          nextConfig.route = normalizeRoute(
+            nextConfig.route.map((leg) =>
+              leg.roadId === target.id ? { ...leg, roadId: source.id } : { ...leg }
+            ),
+            source.id
+          )
+        }
+        const newBindingId = this.attachVehicle(source.id, nextConfig)
+        if (newBindingId) affectedBindings.push(newBindingId)
+      }
+
+      // 其它道路上指向被合并路的车辆路线段改指向存活主路并重建
+      for (const binding of Array.from(this._vehicles.values())) {
+        if (!Array.isArray(binding.config.route)) continue
+        if (!binding.config.route.some((leg) => leg.roadId === target.id)) continue
+        binding.config = {
+          ...binding.config,
+          route: normalizeRoute(
+            binding.config.route.map((leg) =>
+              leg.roadId === target.id ? { ...leg, roadId: source.id } : { ...leg }
+            ),
+            binding.roadId
+          )
+        }
+        this._updateStoredVehicleConfig(binding)
+        this._rebuildVehicleBinding(binding)
+      }
+
+      this._emit({
+        type: 'merge',
+        kind: 'end-to-end',
+        fusionId,
+        sourceRoadId: source.id,
+        targetRoadId: target.id,
+        affectedBindings
+      })
+      this._emit({ type: 'update', road: cloneRoadState(source) })
+      this._emit({ type: 'delete', id: target.id })
+
+      return {
+        ok: true,
+        kind: 'end-to-end',
+        fusionId,
+        sourceRoadId: source.id,
+        targetRoadId: target.id,
+        affectedBindings
+      }
+    }
+
+    /** 斜边融合：支路端点吸附到主干锚点，生成岔路口 */
+    private _mergeOblique(
+      detection: Extract<MergeDetectionResult, { ok: true; kind: 'oblique' }>
+    ): RoadMergeResult {
+      const host = this._roads.get(detection.hostRoadId)
+      const branch = this._roads.get(detection.branchRoadId)
+      if (!host || !branch) {
+        return { ok: false, code: 'ROAD_NOT_FOUND', message: '道路不存在' }
+      }
+      if (branch.mergeRef) {
+        return {
+          ok: false,
+          code: 'INVALID',
+          message: '该道路已作为支路并入其它道路，请改选主干或新的独立道路作为支路'
+        }
+      }
+      const beforeHost = cloneRoadState(host)
+      const beforeBranch = cloneRoadState(branch)
+      const detached = this._detachBindingsOnRoads([branch.id])
+
+      // 支路接入端吸附到主干锚点
+      const points: RoadLngLat[] = branch.points.map((p) => ({
+        ...p,
+        tangent: p.tangent ? { ...p.tangent } : undefined
+      }))
+      const seamIdx = detection.branchEnd === 'end' ? points.length - 1 : 0
+      const seamPoint: RoadLngLat = {
+        ...points[seamIdx],
+        lng: detection.anchor.lng,
+        lat: detection.anchor.lat
+      }
+      if (typeof detection.anchor.height === 'number' && Number.isFinite(detection.anchor.height)) {
+        seamPoint.height = detection.anchor.height
+      }
+      delete seamPoint.tangent
+      seamPoint.curve = detection.angleDeg <= 25 ? 1 : 0
+      points[seamIdx] = seamPoint
+      branch.points = points
+
+      const fusionId = genRoadId(this._mergeSeq++)
+      const junctionId = fusionId
+      const now = new Date().toISOString()
+      const junction: RoadJunction = {
+        id: junctionId,
+        kind: 'oblique',
+        hostRoadId: host.id,
+        anchor: { lng: detection.anchor.lng, lat: detection.anchor.lat },
+        hostSegmentIndex: detection.hostSegmentIndex,
+        hostArcLength: detection.hostArcLength,
+        branches: [{ roadId: branch.id, end: detection.branchEnd }],
+        createdAt: now
+      }
+      const record: RoadFusionRecord = {
+        id: fusionId,
+        kind: 'oblique',
+        createdAt: now,
+        sourceRoadId: host.id,
+        targetRoadId: branch.id,
+        junctionId,
+        before: { source: beforeHost, target: beforeBranch },
+        status: 'active'
+      }
+      host.junctions = [...(host.junctions ?? []), junction]
+      host.fusionRecords = [...(host.fusionRecords ?? []), record]
+      branch.mergeRef = { junctionId, hostRoadId: host.id, end: detection.branchEnd }
+
+      this._centerlineCache.delete(branch.id)
+      this._bakedHeight.delete(branch.id)
+      this._mixedSampleInfo.delete(branch.id)
+      this._modelDetailedSource.delete(branch.id)
+      this._bandEdges.delete(branch.id)
+      this._renderRoad(branch)
+      if (this._selectedId === branch.id || this._selectedId === host.id) this._refreshHandles()
+
+      const affectedBindings: string[] = []
+      for (const item of detached) {
+        const newId = this.attachVehicle(branch.id, item.config)
+        if (newId) affectedBindings.push(newId)
+      }
+
+      const hostBindings = this._collectBindingConfigs(host.id)
+      for (const b of hostBindings) affectedBindings.push(b.bindingId)
+      const branchBindings = this._collectBindingConfigs(branch.id)
+
+      const hostLeg: RoadRouteLeg = { roadId: host.id }
+      const hostRevLeg: RoadRouteLeg = { roadId: host.id, reverse: true }
+      const branchLeg: RoadRouteLeg = { roadId: branch.id }
+      const branchRevLeg: RoadRouteLeg = { roadId: branch.id, reverse: true }
+      const branchStartsAtSeam: RoadRouteLeg =
+        detection.branchEnd === 'start'
+          ? { roadId: branch.id }
+          : { roadId: branch.id, reverse: true }
+      const branchEndsAtSeam: RoadRouteLeg =
+        detection.branchEnd === 'start'
+          ? { roadId: branch.id, reverse: true }
+          : { roadId: branch.id }
+      const routeChoices = [
+        {
+          bindingId: '',
+          roadId: host.id,
+          options: [
+            [hostLeg],
+            [hostRevLeg],
+            [hostLeg, branchStartsAtSeam],
+            [hostRevLeg, branchStartsAtSeam]
+          ]
+        },
+        {
+          bindingId: '',
+          roadId: branch.id,
+          options: [
+            [branchLeg],
+            [branchRevLeg],
+            [branchEndsAtSeam, hostLeg],
+            [branchEndsAtSeam, hostRevLeg]
+          ]
+        }
+      ]
+      const routePayload = [
+        ...hostBindings.map((b) => ({
+          bindingId: b.bindingId,
+          roadId: host.id,
+          options: routeChoices[0].options.map((r) => r.map((l) => ({ ...l })))
+        })),
+        ...branchBindings.map((b) => ({
+          bindingId: b.bindingId,
+          roadId: branch.id,
+          options: routeChoices[1].options.map((r) => r.map((l) => ({ ...l })))
+        }))
+      ]
+
+      this._emit({
+        type: 'merge',
+        kind: 'oblique',
+        fusionId,
+        sourceRoadId: host.id,
+        targetRoadId: branch.id,
+        junctionId,
+        affectedBindings
+      })
+      this._emit({ type: 'update', road: cloneRoadState(host) })
+      this._emit({ type: 'update', road: cloneRoadState(branch) })
+      if (routePayload.length) {
+        this._emit({
+          type: 'routeRequired',
+          reason: 'merge',
+          fusionId,
+          bindings: routePayload
+        })
+      }
+      return {
+        ok: true,
+        kind: 'oblique',
+        fusionId,
+        junctionId,
+        sourceRoadId: host.id,
+        targetRoadId: branch.id,
+        affectedBindings
+      }
+    }
+
+    /** 取消一次已完成的融合 */
+    unmergeRoad(fusionId: string): RoadUnmergeResult {
+      this._assertAlive()
+      let owner: RoadState | undefined
+      let recordIndex = -1
+      for (const road of this._roads.values()) {
+        const list = road.fusionRecords ?? []
+        const idx = list.findIndex((r) => r.id === fusionId)
+        if (idx >= 0) {
+          owner = road
+          recordIndex = idx
+          break
+        }
+      }
+      if (!owner || recordIndex < 0) {
+        return { ok: false, code: 'NOT_FOUND', message: '融合记录不存在' }
+      }
+      const records = owner.fusionRecords ?? []
+      const record = records[recordIndex]
+      if (record.status !== 'active') {
+        return { ok: false, code: 'STALE', message: record.staleReason ?? '融合记录已失效' }
+      }
+      if (recordIndex !== records.length - 1) {
+        return { ok: false, code: 'NOT_LATEST', message: '请先取消最近一次融合' }
+      }
+      if (record.kind === 'oblique') {
+        return this._unmergeOblique(owner, recordIndex, record)
+      }
+      return this._unmergeEndToEnd(owner, recordIndex, record)
+    }
+
+    /** 取消斜边融合 */
+    private _unmergeOblique(
+      host: RoadState,
+      recordIndex: number,
+      record: RoadFusionRecord
+    ): RoadUnmergeResult {
+      const branch = this._roads.get(record.targetRoadId)
+      const restoredRoadIds = [host.id]
+      const affectedBindings: string[] = []
+      const routeBindings: Array<{
+        bindingId: string
+        roadId: string
+        options: RoadRouteLeg[][]
+      }> = []
+
+      // 1) 支路：恢复原始控制点，重建车辆
+      if (branch) {
+        restoredRoadIds.push(branch.id)
+        const detachedBranch = this._detachBindingsOnRoads([branch.id])
+        const restoredBranch = cloneRoadState(record.before.target)
+        branch.points = restoredBranch.points.map((p) => ({
+          ...p,
+          tangent: p.tangent ? { ...p.tangent } : undefined
+        }))
+        branch.surface = restoredBranch.surface
+        delete branch.mergeRef
+        this._centerlineCache.delete(branch.id)
+        this._bakedHeight.delete(branch.id)
+        this._mixedSampleInfo.delete(branch.id)
+        this._modelDetailedSource.delete(branch.id)
+        this._bandEdges.delete(branch.id)
+        this._renderRoad(branch)
+        for (const item of detachedBranch) {
+          let nextConfig = item.config
+          if (Array.isArray(item.config.route) && item.config.route.length > 1) {
+            nextConfig = { ...item.config, route: [{ roadId: branch.id, reverse: item.config.reverse === true }] }
+          }
+          const newId = this.attachVehicle(branch.id, nextConfig)
+          if (newId) {
+            affectedBindings.push(newId)
+            if (Array.isArray(item.config.route) && item.config.route.length > 1) {
+              routeBindings.push({
+                bindingId: newId,
+                roadId: branch.id,
+                options: [
+                  [{ roadId: branch.id }],
+                  [{ roadId: branch.id, reverse: true }]
+                ]
+              })
+            }
+          }
+        }
+      }
+
+      // 2) 主干：移除岔路口与融合记录；跨岔路的多段路线失效回退
+      host.junctions = (host.junctions ?? []).filter((j) => j.id !== record.junctionId)
+      if (!host.junctions.length) delete host.junctions
+      const remaining = (host.fusionRecords ?? []).filter((_, idx) => idx !== recordIndex)
+      host.fusionRecords = remaining.length ? remaining : undefined
+
+      const hostBindings = this._collectBindingConfigs(host.id)
+      for (const item of hostBindings) {
+        if (!Array.isArray(item.config.route) || item.config.route.length <= 1) continue
+        const nextRoute: RoadRouteLeg[] = [{ roadId: host.id, reverse: item.config.reverse === true }]
+        const binding = this._vehicles.get(item.bindingId)
+        if (!binding) continue
+        binding.config = { ...binding.config, route: nextRoute }
+        this._updateStoredVehicleConfig(binding)
+        // 多段路线失效后回退为干道单段，同时把渲染路径（Cesium 采样 / three）同步重建
+        this._rebuildVehicleBinding(binding)
+        routeBindings.push({
+          bindingId: item.bindingId,
+          roadId: host.id,
+          options: [
+            [{ roadId: host.id }],
+            [{ roadId: host.id, reverse: true }]
+          ]
+        })
+      }
+
+      this._emit({
+        type: 'unmerge',
+        fusionId: record.id,
+        kind: 'oblique',
+        restoredRoadIds,
+        affectedBindings
+      })
+      this._emit({ type: 'update', road: cloneRoadState(host) })
+      if (branch) this._emit({ type: 'update', road: cloneRoadState(branch) })
+      if (routeBindings.length) {
+        this._emit({
+          type: 'routeRequired',
+          reason: 'unmerge',
+          fusionId: record.id,
+          bindings: routeBindings
+        })
+      }
+      return { ok: true, restoredRoadIds, affectedBindings }
+    }
+
+    /** 取消端对端融合：拆回 source / target 两条道路并映射车辆 */
+    private _unmergeEndToEnd(
+      owner: RoadState,
+      recordIndex: number,
+      record: RoadFusionRecord
+    ): RoadUnmergeResult {
+      const currentBindings = this._collectBindingConfigs(owner.id)
+      this._detachBindingsOnRoads([owner.id])
+
+      const sourceState = cloneRoadState(record.before.source)
+      const targetState = cloneRoadState(record.before.target)
+      sourceState.vehicles = []
+      targetState.vehicles = []
+      // 恢复融合前的支路挂接关系（若原道路本身就是支路，取消后仍需保留）
+      if (record.before.source.mergeRef) {
+        sourceState.mergeRef = { ...record.before.source.mergeRef }
+      } else {
+        delete sourceState.mergeRef
+      }
+      if (record.branchTransfer) {
+        const snapshotRef = record.before.target.mergeRef
+        targetState.mergeRef = {
+          junctionId: snapshotRef?.junctionId ?? '',
+          hostRoadId: record.branchTransfer.hostRoadId,
+          end: record.branchTransfer.previousEnd
+        }
+      } else if (record.before.target.mergeRef) {
+        targetState.mergeRef = { ...record.before.target.mergeRef }
+      } else {
+        delete targetState.mergeRef
+      }
+
+      const lenSource = this._polylineLength(sourceState.points)
+      const lenTarget = this._polylineLength(targetState.points)
+      const totalLength = lenSource + lenTarget
+      const mergePosition = record.mergePosition ?? 'after'
+      const sourceRange =
+        mergePosition === 'after'
+          ? { start: 0, end: lenSource }
+          : { start: lenTarget, end: totalLength }
+      const targetRange =
+        mergePosition === 'after'
+          ? { start: lenSource, end: totalLength }
+          : { start: 0, end: lenTarget }
+
+      // 移除当前道路并恢复两条原道路
+      this._removeEntity(owner.id)
+      this._three?.removeRoad(owner.id)
+      this._roads.delete(owner.id)
+      this._bakedHeight.delete(owner.id)
+      this._modelDetailedHeights.delete(owner.id)
+      this._modelDetailedSource.delete(owner.id)
+      this._modelDetailedPending.delete(owner.id)
+      this._mixedSampleInfo.delete(owner.id)
+      this._bandEdges.delete(owner.id)
+      this._centerlineCache.delete(owner.id)
+
+      this._roads.set(sourceState.id, sourceState)
+      this._roads.set(targetState.id, targetState)
+      this._centerlineCache.delete(sourceState.id)
+      this._centerlineCache.delete(targetState.id)
+      this._mixedSampleInfo.delete(sourceState.id)
+      this._mixedSampleInfo.delete(targetState.id)
+      this._modelDetailedSource.delete(sourceState.id)
+      this._modelDetailedSource.delete(targetState.id)
+      // 恢复岔路口分支道路的 mergeRef 指向（融合期间 hostRoadId 可能被改写）
+      for (const hostState of [sourceState, targetState]) {
+        for (const j of hostState.junctions ?? []) {
+          for (const b of j.branches) {
+            const branchRoad = this._roads.get(b.roadId)
+            if (branchRoad) {
+              branchRoad.mergeRef = { junctionId: j.id, hostRoadId: hostState.id, end: b.end }
+            }
+          }
+        }
+      }
+      if (record.branchTransfer) {
+        const transfer = record.branchTransfer
+        const host = this._roads.get(transfer.hostRoadId)
+        if (host?.junctions) {
+          for (const j of host.junctions) {
+            if (j.id !== targetState.mergeRef?.junctionId) continue
+            for (const b of j.branches) {
+              if (b.roadId === sourceState.id) {
+                b.roadId = targetState.id
+                b.end = transfer.previousEnd
+              }
+            }
+          }
+        }
+        targetState.mergeRef = {
+          junctionId: targetState.mergeRef?.junctionId ?? '',
+          hostRoadId: transfer.hostRoadId,
+          end: transfer.previousEnd
+        }
+      }
+      this._renderRoad(sourceState)
+      this._renderRoad(targetState)
+      if (this._selectedId === owner.id) {
+        this._selectedId = sourceState.id
+        this._refreshHandles()
+      }
+
+      const affectedBindings: string[] = []
+      const routeBindings: Array<{
+        bindingId: string
+        roadId: string
+        options: RoadRouteLeg[][]
+      }> = []
+      for (const item of currentBindings) {
+        const mappedSource = mapMergedOffsetToOriginal({
+          startOffset: item.config.startOffset,
+          reverse: item.config.reverse,
+          totalLength,
+          mergedStart: sourceRange.start,
+          mergedEnd: sourceRange.end,
+          reversedInMerge: false,
+          originalLength: lenSource
+        })
+        let targetRoadId: string | undefined
+        let mapped = mappedSource
+        if (mapped) {
+          targetRoadId = sourceState.id
+        } else {
+          mapped = mapMergedOffsetToOriginal({
+            startOffset: item.config.startOffset,
+            reverse: item.config.reverse,
+            totalLength,
+            mergedStart: targetRange.start,
+            mergedEnd: targetRange.end,
+            reversedInMerge: record.targetReversed === true,
+            originalLength: lenTarget
+          })
+          if (mapped) targetRoadId = targetState.id
+        }
+        if (!mapped || !targetRoadId) continue
+        const hadMultiRoute = Array.isArray(item.config.route) && item.config.route.length > 1
+        const nextConfig: VehicleBindConfig = {
+          ...item.config,
+          startOffset: mapped.startOffset,
+          reverse: mapped.reverse
+        }
+        if (Array.isArray(item.config.route)) {
+          nextConfig.route = [{ roadId: targetRoadId, reverse: mapped.reverse }]
+        }
+        const newId = this.attachVehicle(targetRoadId, nextConfig)
+        if (newId) {
+          affectedBindings.push(newId)
+          if (hadMultiRoute) {
+            routeBindings.push({
+              bindingId: newId,
+              roadId: targetRoadId,
+              options: [[{ roadId: targetRoadId }], [{ roadId: targetRoadId, reverse: true }]]
+            })
+          }
+        }
+      }
+
+      this._emit({
+        type: 'unmerge',
+        fusionId: record.id,
+        kind: 'end-to-end',
+        restoredRoadIds: [sourceState.id, targetState.id],
+        affectedBindings
+      })
+      this._emit({ type: 'update', road: cloneRoadState(sourceState) })
+      this._emit({ type: 'create', road: cloneRoadState(targetState) })
+      if (routeBindings.length) {
+        this._emit({
+          type: 'routeRequired',
+          reason: 'unmerge',
+          fusionId: record.id,
+          bindings: routeBindings
+        })
+      }
+      return { ok: true, restoredRoadIds: [sourceState.id, targetState.id], affectedBindings }
+    }
+
+    /** 写回绑定的配置到 road.vehicles（按 bindingId 定位） */
+    private _updateStoredVehicleConfig(binding: VehicleBinding): void {
+      const road = this._roads.get(binding.roadId)
+      if (!road || !Array.isArray(road.vehicles)) return
+      road.vehicles = road.vehicles.map((v) => {
+        if (v.meta?.bindingId !== binding.id) return v
+        return {
+          ...binding.config,
+          meta: { ...(binding.config.meta ?? {}), bindingId: binding.id }
+        }
+      })
+    }
+
+    getVehicleRoute(bindingId: string): RoadRouteLeg[] | undefined {
+      const binding = this._vehicles.get(bindingId)
+      if (!binding) return undefined
+      return normalizeRoute(binding.config.route, binding.roadId)
+    }
+
+    setVehicleRoute(bindingId: string, route: RoadRouteLeg[]): boolean {
+      const binding = this._vehicles.get(bindingId)
+      if (!binding) return false
+      const normalized = normalizeRoute(route, binding.roadId)
+      if (!normalized.every((leg) => this._roads.has(leg.roadId))) return false
+      binding.config = { ...binding.config, route: normalized }
+      this._updateStoredVehicleConfig(binding)
+      this._rebuildVehicleBinding(binding)
+      this._emit({
+        type: 'routeChange',
+        bindingId,
+        roadId: binding.roadId,
+        route: normalized.map((leg) => ({ ...leg }))
+      })
+      return true
+    }
+
+    /**
+     * 车辆路线采样点转 Cartesian3：带面高程（`__bandHeights`）直接使用点上的最终高程，
+     * 否则按绑定道路配置逐点采样。
+     */
+    private _positionsForRouteLngLat(points: RoadLngLat[], road: RoadState): any[] {
+      if (!(points as any).__bandHeights) return this._positionsFromLngLat(points, road)
+      const Cesium = this._Cesium!
+      return points.map((p) => {
+        const h =
+          typeof p.height === 'number' && Number.isFinite(p.height)
+            ? p.height
+            : road.surface.heightOffset ?? 0
+        return Cesium.Cartesian3.fromDegrees(p.lng, p.lat, h)
+      })
+    }
+
+    /** 按当前配置重建一条绑定（Step 3 扩展多段路线；此处先用单段路径） */
+    private _rebuildVehicleBinding(binding: VehicleBinding): void {
+      const road = this._roads.get(binding.roadId)
+      if (!road) return
+      const config = binding.config
+      const lanePoints = this._vehicleRoutePoints(road, config)
+      // 已按带面高程（含 heightOffset）生成的车道点直接使用，避免混合路 / 跨路多段路线
+      // 再按绑定道路配置重采样导致与路面高程不一致。
+      const positions = this._positionsForRouteLngLat(lanePoints, road)
+      if (positions.length < 2) return
+      const Cesium = this._Cesium!
+      const distances = segmentDistances(lanePoints)
+      const timeline = buildSegmentTimeline(distances, config.speed)
+      const startTime = this._viewer?.clock?.currentTime?.clone
+        ? this._viewer.clock.currentTime.clone()
+        : new Cesium.JulianDate()
+      binding.positionProperty = this._createSampledPath(
+        positions,
+        timeline,
+        startTime
+      )
+      binding.startTime = startTime
+      binding.duration = timeline[timeline.length - 1] ?? 0
+      binding.arrived = false
+      if (this._three) {
+        // three 后端优先原地替换路径（保留模型与当前进度比例，不重新加载 glTF）
+        const samples = this._threeSamplesForVehicle(lanePoints, road)
+        const updated =
+          typeof this._three.updateVehiclePath === 'function' &&
+          this._three.updateVehiclePath(binding.id, samples, config.loop !== false)
+        if (!updated) this._reloadVehicleIntoThree(binding, road)
+      } else {
+        this._syncVehicleTransform(binding)
+      }
     }
 
     /** 构造沿程采样属性：按里程÷速度的时间戳采样，越界保持首末点 */
@@ -1021,13 +2214,15 @@ export function createRoadModule(): RoadConstructor {
       if (!Cesium) return raw
       const road = this._roads.get(binding.roadId)
       const clamp = road?.surface.clamp ?? 'terrain'
-      if (clamp === 'absolute') return raw
+      // absolute 用给定高程；model / mixed 的路径高程在绑定/更新时已按模型表面 / 混合带面烘焙，
+      // 不再逐帧同步深度采样（开销高且依赖视口）
+      if (clamp === 'absolute' || clamp === 'model' || clamp === 'mixed') return raw
       try {
         const carto = Cesium.Cartographic.fromCartesian(raw)
         if (!carto) return raw
         const lng = Cesium.Math.toDegrees(carto.longitude)
         const lat = Cesium.Math.toDegrees(carto.latitude)
-        const sampled = this._sampleHeight(carto, lng, lat)
+        const sampled = this._sampleHeight(carto, lng, lat, clamp, road?.id)
         if (typeof sampled !== 'number' || !Number.isFinite(sampled)) return raw
         const offset = road?.surface.heightOffset ?? 0
         // 抬 5cm：开启 depthTestAgainstTerrain 时贴地模型容易与地形深度打架被裁掉
@@ -1312,9 +2507,237 @@ export function createRoadModule(): RoadConstructor {
       this._heightProvider = typeof provider === 'function' ? provider : null
       // 高程来源变了，中心线高程缓存全部失效，已画道路要重建成逐点高程网格
       this._centerlineCache.clear()
+      this._modelDetailedHeights.clear()
+      this._modelDetailedSource.clear()
+      this._mixedSampleInfo.clear()
       for (const road of this._roads.values()) this._renderRoad(road)
       if (this._selectedId) this._refreshHandles()
       for (const binding of this._vehicles.values()) this._syncVehicleTransform(binding)
+    }
+
+    /** 注入外部模型表面高程（clamp: 'model'）；变更后重烘所有贴模型道路 */
+    setModelHeightProvider(provider: RoadModelHeightProvider | null): void {
+      this._assertAlive()
+      // 兼容只实现带来源接口的 provider
+      this._modelHeightProvider =
+        provider &&
+        (typeof provider.sampleHeight === 'function' ||
+          typeof provider.sampleHeightWithSource === 'function')
+          ? provider
+          : null
+      this._modelSamplerVersion += 1
+      this._centerlineCache.clear()
+      this._modelDetailedHeights.clear()
+      this._modelDetailedSource.clear()
+      this._mixedSampleInfo.clear()
+      for (const road of this._roads.values()) {
+        const clamp = road.surface?.clamp ?? 'terrain'
+        if (clamp === 'model' || clamp === 'mixed') this._renderRoad(road)
+      }
+      if (this._selectedId) this._refreshHandles()
+      for (const binding of this._vehicles.values()) this._syncVehicleTransform(binding)
+      this._refreshModelHeightsDetailed()
+    }
+
+    /** 是否存在贴模型 / 混合贴地道路 @private */
+    private _hasModelRoad(): boolean {
+      for (const road of this._roads.values()) {
+        const clamp = road.surface?.clamp ?? 'terrain'
+        if (clamp === 'model' || clamp === 'mixed') return true
+      }
+      return false
+    }
+
+    /** 模型采样缓存 key（经纬度保留 6 位小数，约 0.1m 精度） @private */
+    private _modelPointKey(lng: number, lat: number): string {
+      return `${lng.toFixed(6)},${lat.toFixed(6)}`
+    }
+
+    /**
+     * 贴模型道路的高精度异步重烘焙：
+     * 1. 外部 provider 提供 `sampleHeightsDetailed` 时优先用它；
+     * 2. 否则走 Cesium `scene.sampleHeightMostDetailed`（会等待瓦片 / 模型加载完成）。
+     * 结果写入 `_modelDetailedHeights`，同步采样时优先命中，避免每次渲染重复深度拾取。
+     */
+    private _refreshModelHeightsDetailed(roadIds?: string[]): void {
+      if (this._disposed) return
+      const roads: RoadState[] = []
+      for (const road of this._roads.values()) {
+        if (roadIds && !roadIds.includes(road.id)) continue
+        const clamp = road.surface?.clamp ?? 'terrain'
+        if (clamp !== 'model' && clamp !== 'mixed') continue
+        if (this._modelDetailedPending.has(road.id)) continue
+        roads.push(road)
+      }
+      if (!roads.length) return
+      const token = this._modelSamplerVersion
+      const provider = this._modelHeightProvider
+
+      const applyHeights = (
+        roadId: string,
+        points: RoadLngLat[],
+        heights: Array<number | null | undefined>,
+        sources?: Array<'model' | 'terrain' | null | undefined>
+      ) => {
+        if (this._disposed || token !== this._modelSamplerVersion) return
+        if (!this._roads.has(roadId)) return
+        const next = new Map<string, number>()
+        const nextSrc = new Map<string, 'model' | 'terrain'>()
+        for (let i = 0; i < points.length; i++) {
+          const h = heights[i]
+          if (typeof h === 'number' && Number.isFinite(h)) {
+            const key = this._modelPointKey(points[i].lng, points[i].lat)
+            next.set(key, h)
+            const src = sources?.[i]
+            if (src === 'model' || src === 'terrain') nextSrc.set(key, src)
+          }
+        }
+        if (!next.size) return
+        const prev = this._modelDetailedHeights.get(roadId)
+        const prevSrc = this._modelDetailedSource.get(roadId)
+        let same = prev && prev.size === next.size
+        if (same && prev) {
+          next.forEach((v, k) => {
+            if (prev.get(k) !== v) same = false
+          })
+        }
+        if (same) {
+          let sameSrc = (prevSrc?.size ?? 0) === nextSrc.size
+          if (sameSrc) {
+            nextSrc.forEach((v, k) => {
+              if (prevSrc?.get(k) !== v) sameSrc = false
+            })
+          }
+          if (sameSrc) return
+        }
+        this._modelDetailedHeights.set(roadId, next)
+        if (nextSrc.size) this._modelDetailedSource.set(roadId, nextSrc)
+        else this._modelDetailedSource.delete(roadId)
+        this._centerlineCache.delete(roadId)
+        this._mixedSampleInfo.delete(roadId)
+        const road = this._roads.get(roadId)
+        if (!road) return
+        try {
+          this._renderRoad(road)
+        } catch (err) {
+          reportError(err, { scope: 'Road.modelDetailedRender' })
+        }
+        if (this._selectedId === roadId) this._refreshHandles()
+        for (const binding of this._vehicles.values()) {
+          const touchesRoad =
+            binding.roadId === roadId ||
+            (Array.isArray(binding.config.route) &&
+              binding.config.route.some((leg) => leg.roadId === roadId))
+          if (!touchesRoad) continue
+          const clamp = road.surface?.clamp ?? 'terrain'
+          if (clamp === 'model' || clamp === 'mixed') {
+            // 高精度重烘焙后带面高程变化，重建车辆路径以保持与路面一致
+            this._rebuildVehicleBinding(binding)
+          } else {
+            this._syncVehicleTransform(binding)
+          }
+        }
+      }
+
+      if (provider) {
+        const hasSourceDetailed =
+          typeof provider.sampleHeightsDetailedWithSource === 'function'
+        const hasDetailed = typeof provider.sampleHeightsDetailed === 'function'
+        if (hasSourceDetailed || hasDetailed) {
+          for (const road of roads) {
+            const centerline = this._centerlineLngLat(road)
+            if (centerline.length < 2) continue
+            const snapshot = centerline.map((p) => ({ lng: p.lng, lat: p.lat }))
+            const roadId = road.id
+            const clamp = road.surface?.clamp ?? 'terrain'
+            this._modelDetailedPending.add(roadId)
+            const task = hasSourceDetailed
+              ? Promise.resolve(
+                  provider.sampleHeightsDetailedWithSource!(snapshot)
+                ).then((list) => ({
+                  heights: Array.isArray(list)
+                    ? list.map((item) => item?.height)
+                    : [],
+                  sources: Array.isArray(list)
+                    ? list.map((item) => item?.source)
+                    : []
+                }))
+              : Promise.resolve(provider.sampleHeightsDetailed!(snapshot)).then(
+                  (heights) => ({
+                    heights: Array.isArray(heights) ? heights : [],
+                    sources: clamp === 'mixed'
+                      ? (Array.isArray(heights) ? heights : []).map((h) =>
+                          typeof h === 'number' && Number.isFinite(h)
+                            ? ('model' as const)
+                            : undefined
+                        )
+                      : undefined
+                  })
+                )
+            task
+              .then(({ heights, sources }) => {
+                applyHeights(roadId, snapshot, heights, sources)
+              })
+              .catch((err) => reportError(err, { scope: 'Road.modelHeightsDetailed' }))
+              .finally(() => {
+                this._modelDetailedPending.delete(roadId)
+              })
+          }
+          return
+        }
+      }
+
+      // 无外部 provider / provider 不支持批量高精度：仅纯模型道路走 Cesium 场景深度批量采样。
+      // 混合贴地需要同时区分模型 / 地形来源，交给同步采样（含 pick 判定）逐点处理。
+      const sceneRoads = roads.filter(
+        (r) => (r.surface?.clamp ?? 'terrain') === 'model'
+      )
+      if (!sceneRoads.length) return
+      const scene: any = this._viewer?.scene
+      const Cesium = this._Cesium
+      if (
+        !scene ||
+        typeof scene.sampleHeightMostDetailed !== 'function' ||
+        !Cesium?.Cartographic?.fromDegrees
+      ) {
+        return
+      }
+      const run = async () => {
+        const layer = this._roadLayer
+        const prevShow = layer?.show
+        if (layer) layer.show = false
+        for (const r of sceneRoads) this._modelDetailedPending.add(r.id)
+        try {
+          scene.requestRender?.()
+          for (const road of sceneRoads) {
+            if (this._disposed || token !== this._modelSamplerVersion) break
+            const centerline = this._centerlineLngLat(road)
+            if (centerline.length < 2) continue
+            const snapshot = centerline.map((p) => ({ lng: p.lng, lat: p.lat }))
+            const cartos = snapshot.map((p) => Cesium.Cartographic.fromDegrees(p.lng, p.lat))
+            let result: any
+            try {
+              result = await scene.sampleHeightMostDetailed(cartos)
+            } catch (err) {
+              reportError(err, { scope: 'Road.modelSampleMostDetailed' })
+              continue
+            }
+            const heights = Array.isArray(result)
+              ? result.map((c: any) =>
+                  c && typeof c.height === 'number' && Number.isFinite(c.height)
+                    ? c.height
+                    : undefined
+                )
+              : []
+            applyHeights(road.id, snapshot, heights)
+          }
+        } finally {
+          for (const r of sceneRoads) this._modelDetailedPending.delete(r.id)
+          if (layer) layer.show = prevShow
+          scene.requestRender?.()
+        }
+      }
+      run().catch((err) => reportError(err, { scope: 'Road.modelDetailedBatch' }))
     }
 
     /** 注入外部地表拾取（three.js 编辑地形）；绘制与插点优先走它 */
@@ -1331,9 +2754,9 @@ export function createRoadModule(): RoadConstructor {
      */
     refreshSurface(options: RoadRefreshSurfaceOptions = {}): void {
       this._assertAlive()
-      // 没有外部高程来源、也没接 three：路面由 Cesium 原生贴地，
+      // 没有外部高程来源、没接 three、也没有贴模型道路：路面由 Cesium 原生贴地，
       // 地形怎么变都由 Cesium 自己处理，这里不用做任何事。
-      if (!this._heightProvider && !this._three) return
+      if (!this._heightProvider && !this._three && !this._hasModelRoad()) return
       const roadIds = options && Array.isArray(options.roadIds) ? options.roadIds : null
       if (roadIds) {
         for (const id of roadIds) if (id) this._surfaceRefreshIds.add(id)
@@ -1368,6 +2791,7 @@ export function createRoadModule(): RoadConstructor {
       this._surfaceRefreshIds = new Set()
       if (!all && !bounds && !ids.size) return
 
+      const hitModelIds: string[] = []
       for (const road of this._roads.values()) {
         const hit = all
           ? true
@@ -1377,14 +2801,25 @@ export function createRoadModule(): RoadConstructor {
         // 抛错中断会让这条和后面的道路都停在「已删未建」状态（表现为道路消失）。
         // 地形变了，这条路的中心线高程缓存作废，下面重建会按新地表重采
         this._centerlineCache.delete(road.id)
+        this._mixedSampleInfo.delete(road.id)
         try {
           this._renderRoad(road)
         } catch (err) {
           reportError(err, { scope: 'Road.flushSurfaceRefresh' })
         }
+        const clamp = road.surface?.clamp ?? 'terrain'
+        if (clamp === 'model' || clamp === 'mixed') hitModelIds.push(road.id)
       }
       if (this._selectedId) this._refreshHandles()
       for (const binding of this._vehicles.values()) this._syncVehicleTransform(binding)
+      if (hitModelIds.length) {
+        // 贴模型 / 混合道路：同步采样可能因瓦片 / 模型未就绪失准，再走一次高精度异步采样
+        for (const id of hitModelIds) {
+          this._modelDetailedHeights.delete(id)
+          this._modelDetailedSource.delete(id)
+        }
+        this._refreshModelHeightsDetailed(hitModelIds)
+      }
     }
 
     /** 道路是否「碰到」这个范围（按半路宽 + 20m 放宽） @private */
@@ -1492,6 +2927,30 @@ export function createRoadModule(): RoadConstructor {
      * （three 网格）共用同一渲染器与深度缓冲，因此凹地不再悬空、凸地不再穿模，
      * GLTF 骨骼模型也能正常显示动画。Cesium 侧的实体全部隐藏，只保留拾取与相机。
      */
+    /**
+     * three 手柄缩放值：按相机到选中道路表面的高度差换算，使手柄在屏幕上保持约 10px 大小。
+     * 绝对椭球高度会把高海拔地形上的近景手柄放大到十几米（遮挡路面）。
+     */
+    private _threeHandleScale(): number | null {
+      const cam: any = this._viewer?.camera
+      const camHeight = cam?.positionCartographic?.height
+      if (typeof camHeight !== 'number' || !Number.isFinite(camHeight)) return null
+      let refHeight = 0
+      const road = this._selectedId ? this._roads.get(this._selectedId) : undefined
+      if (road) {
+        const pointHeight = road.points
+          .map((p) => p.height)
+          .find((h): h is number => typeof h === 'number' && Number.isFinite(h))
+        if (typeof pointHeight === 'number') refHeight = pointHeight
+        else if (this._bakedHeight.has(road.id)) {
+          refHeight = this._bakedHeight.get(road.id) as number
+        }
+      }
+      if (!Number.isFinite(refHeight)) refHeight = 0
+      const above = Math.max(8, camHeight - refHeight)
+      return Math.min(30, Math.max(0.25, above * 0.009))
+    }
+
     attachThreeRenderer(options: RoadThreeAttachOptions): void {
       this._assertAlive()
       if (!options?.three || !options?.scene) {
@@ -1508,10 +2967,8 @@ export function createRoadModule(): RoadConstructor {
       })
       // Cesium 侧道路实体退出渲染，避免两条路面重叠
       this._clearRoadEntities()
-      const camHeight = (this._viewer?.camera as any)?.positionCartographic?.height
-      if (typeof camHeight === 'number' && Number.isFinite(camHeight)) {
-        this._three.setHandleScale(Math.min(60, Math.max(0.6, camHeight * 0.006)))
-      }
+      const camScale = this._threeHandleScale()
+      if (camScale !== null) this._three.setHandleScale(camScale)
       for (const road of this._roads.values()) this._renderRoad(road)
       if (!!this._handler) this._refreshPreview()
       if (this._selectedId) this._refreshHandles()
@@ -1528,11 +2985,10 @@ export function createRoadModule(): RoadConstructor {
         const dt = Math.min(0.1, Math.max(0, (now - this._threeLastMs) / 1000))
         this._threeLastMs = now
         try {
-          // 手柄按相机高度定尺寸：拉远拉近都保持稳定的屏幕大小（否则会缩成看不见的小点）
-          const height = (this._viewer?.camera as any)?.positionCartographic?.height
-          if (typeof height === 'number' && Number.isFinite(height)) {
-            this._three?.setHandleScale(Math.min(60, Math.max(0.6, height * 0.006)))
-          }
+          // 手柄按「相机离路面的高度」定尺寸：拉远拉近保持稳定屏幕大小；
+          // 不能直接用椭球绝对高度，高海拔地形（如 1200m）下近景手柄会被放得巨大。
+          const camScale = this._threeHandleScale()
+          if (camScale !== null) this._three?.setHandleScale(camScale)
           this._three?.update(dt)
         } catch (err) {
           reportError(err, { scope: 'Road.threeUpdate' })
@@ -1616,7 +3072,13 @@ export function createRoadModule(): RoadConstructor {
             /* 落到下面的兜底采样 */
           }
         }
-        const fallback = this._sampleHeight(Cesium.Cartographic.fromDegrees(p.lng, p.lat), p.lng, p.lat)
+        const fallback = this._sampleHeight(
+          Cesium.Cartographic.fromDegrees(p.lng, p.lat),
+          p.lng,
+          p.lat,
+          clamp,
+          road.id
+        )
         return typeof fallback === 'number' && Number.isFinite(fallback) ? fallback + offset : NaN
       })
       let prevValid: number | undefined
@@ -1641,21 +3103,28 @@ export function createRoadModule(): RoadConstructor {
       }))
     }
 
-    /** 把一条已绑定模型重新交给 three（切后端时用） */
-    private _reloadVehicleIntoThree(binding: VehicleBinding, road: RoadState): void {
-      if (!this._three) return
-      const config = binding.config
-      const lanePoints = this._vehiclePathPoints(road, config)
-      if (lanePoints.length < 2) return
+    /** 把车道点转成 three 车辆 samples：沿程高度以路面带表面为准（见 _vehicleRoutePoints） */
+    private _threeSamplesForVehicle(
+      lanePoints: RoadLngLat[],
+      road: RoadState
+    ): RoadThreePoint[] {
       const samples = this._threePoints(lanePoints, road)
-      // 沿程高度以路面带表面为准（见 _vehiclePathPoints）：否则宽路 / 陡横坡上车
-      // 按脚下地形摆，会埋进 clampEdge 抬起来的带面里。
       if ((lanePoints as any).__bandHeights) {
         for (let i = 0; i < samples.length; i++) {
           const h = lanePoints[i]?.height
           if (typeof h === 'number' && Number.isFinite(h)) samples[i].height = h
         }
       }
+      return samples
+    }
+
+    /** 把一条已绑定模型重新交给 three（切后端时用） */
+    private _reloadVehicleIntoThree(binding: VehicleBinding, road: RoadState): void {
+      if (!this._three) return
+      const config = binding.config
+      const lanePoints = this._vehicleRoutePoints(road, config)
+      if (lanePoints.length < 2) return
+      const samples = this._threeSamplesForVehicle(lanePoints, road)
       try {
         this._three.addVehicle({
           id: binding.id,
@@ -1884,10 +3353,15 @@ export function createRoadModule(): RoadConstructor {
 
     remove(id: string): void {
       this._assertAlive()
-      // 删除道路时一并解除其全部沿程绑定
+      // 删除道路时一并解除其全部沿程绑定、清理其它道路上的融合引用
+      this._cleanupFusionReferences(id)
       this._removeRoadVehicles(id, false)
       const existed = this._roads.delete(id)
       this._bakedHeight.delete(id)
+      this._modelDetailedHeights.delete(id)
+      this._modelDetailedSource.delete(id)
+      this._modelDetailedPending.delete(id)
+      this._mixedSampleInfo.delete(id)
       this._bandEdges.delete(id)
       this._centerlineCache.delete(id)
       this._three?.removeRoad(id)
@@ -1897,8 +3371,46 @@ export function createRoadModule(): RoadConstructor {
       if (existed) this._emit({ type: 'delete', id })
     }
 
+    /** 删除道路时清理其它道路上指向它的岔路口 / 融合记录 / 挂接引用 */
+    private _cleanupFusionReferences(removedId: string): void {
+      for (const road of this._roads.values()) {
+        if (road.id === removedId) continue
+        let changed = false
+        if (Array.isArray(road.junctions) && road.junctions.length) {
+          const next = road.junctions.filter(
+            (j) =>
+              j.hostRoadId !== removedId &&
+              !j.branches.some((b) => b.roadId === removedId)
+          )
+          if (next.length !== road.junctions.length) {
+            road.junctions = next.length ? next : undefined
+            changed = true
+          }
+        }
+        if (Array.isArray(road.fusionRecords) && road.fusionRecords.length) {
+          const next = road.fusionRecords.filter(
+            (r) => r.sourceRoadId !== removedId && r.targetRoadId !== removedId
+          )
+          if (next.length !== road.fusionRecords.length) {
+            road.fusionRecords = next.length ? next : undefined
+            changed = true
+          }
+        }
+        if (road.mergeRef && road.mergeRef.hostRoadId === removedId) {
+          delete road.mergeRef
+          changed = true
+        }
+        if (changed) {
+          this._centerlineCache.delete(road.id)
+          this._renderRoad(road)
+          this._emit({ type: 'update', road: cloneRoadState(road) })
+        }
+      }
+    }
+
     clear(): void {
       if (this._disposed) return
+      this.exitMerge()
       this._destroyHandler()
       this._destroyHandleHandler()
       this._destroyInsertHandler()
@@ -1912,6 +3424,9 @@ export function createRoadModule(): RoadConstructor {
       this._bakedHeight.clear()
       this._bandEdges.clear()
       this._centerlineCache.clear()
+      this._modelDetailedHeights.clear()
+      this._modelDetailedSource.clear()
+      this._mixedSampleInfo.clear()
       this._selectedId = null
       this._activeIndex = null
       this._pendingSurface = undefined
@@ -1937,6 +3452,9 @@ export function createRoadModule(): RoadConstructor {
       const result = createApplyResult()
       if (!Array.isArray(states)) return result
 
+      const pending: Array<{ state: RoadState; vehicles: VehicleBindConfig[] }> = []
+      // 阶段一：先恢复全部道路（含 junction / mergeRef / fusionRecords）并完成渲染。
+      // 多段车辆路线可能引用后序道路，必须先让所有道路就位，再绑定车辆。
       for (const input of states) {
         const validated = validateRoadState(input, this._seq++)
         if (!validated.ok) {
@@ -1948,44 +3466,68 @@ export function createRoadModule(): RoadConstructor {
         }
         this._roads.set(validated.state.id, validated.state)
         this._centerlineCache.delete(validated.state.id)
+        this._bakedHeight.delete(validated.state.id)
+        this._mixedSampleInfo.delete(validated.state.id)
+        this._modelDetailedSource.delete(validated.state.id)
+        this._bandEdges.delete(validated.state.id)
         this._renderRoad(validated.state)
         // 还原沿程绑定：先取出存档配置，清空后由 attachVehicle 写入规范化副本，避免重复存档
         const savedVehicles = validated.state.vehicles ?? []
         validated.state.vehicles = []
-        for (const cfg of savedVehicles) {
+        pending.push({ state: validated.state, vehicles: savedVehicles })
+        result.restored += 1
+      }
+      // 阶段二：所有道路就位后再挂车辆，支持跨道路多段路线
+      for (const item of pending) {
+        for (const cfg of item.vehicles) {
           if (cfg && typeof cfg.model === 'string' && cfg.model) {
-            this.attachVehicle(validated.state.id, cfg)
+            this.attachVehicle(item.state.id, cfg)
           }
         }
-        result.restored += 1
       }
       return result
     }
 
     // ------------------------------------------------------------------ 渲染
 
-    _vehiclePathPoints(road: RoadState, config: VehicleBindConfig): RoadLngLat[] {
-      const centerline = this._centerlineLngLat(road)
+    /** 解析车辆行进路线：显式 route 优先，缺省回退为绑定道路单段（含 config.reverse） */
+    _resolveRouteLegs(road: RoadState, config: VehicleBindConfig): RoadRouteLeg[] {
+      if (Array.isArray(config.route) && config.route.length) {
+        const normalized = normalizeRoute(config.route, road.id)
+        const existing = normalized.filter((leg) => this._roads.has(leg.roadId))
+        if (existing.length) return existing
+      }
+      return [{ roadId: road.id, reverse: config.reverse === true }]
+    }
+
+    /** 单段道路按行进方向生成车道点（不旋转起点，带面高程写入 height 并标记 __bandHeights） */
+    private _vehicleLanePointsForLeg(
+      legRoad: RoadState,
+      reverse: boolean,
+      config: VehicleBindConfig,
+      ensureHeights = false
+    ): RoadLngLat[] {
+      const centerline = this._centerlineLngLat(legRoad)
       // 反向行走：先翻点序，车道侧与起点里程都按「行进方向」重新解释
-      const oriented = config.reverse ? reversePath(centerline) : centerline
-      const offset = laneSideOffset(road.surface?.width, config.lane, config.laneOffset)
+      const oriented = reverse ? reversePath(centerline) : centerline
+      const offset = laneSideOffset(legRoad.surface?.width, config.lane, config.laneOffset)
       const withLane = laneOffsetPoints(oriented, offset)
       // 高度贴「路面带表面」：建带时左右边线各自 clampEdge 限幅、带面是二者线性插值
       // （见 _renderRoad）。车道点自己脚下采的是地形，横坡陡 / 路宽大时和带面差很多
       // （46% 横坡 + 67 m 路宽实测差 15 m，车整个埋在带面下）。这里按横向比例在
       // 限幅后的左右边线高程之间插值，写到 height 上让沿程采样沿用。
-      const edges = this._bandEdges.get(road.id)
+      const edges = this._bandEdges.get(legRoad.id)
       const n = withLane.length
       const useEdges = !!edges && n > 0 && edges.left.length === n && edges.right.length === n
       if (useEdges && edges) {
-        const width = clampWidth(road.surface?.width)
+        const width = clampWidth(legRoad.surface?.width)
         // 横向比例 u（离**原中心线**左边线的比例）：
         // offset 是按「行进方向」的左/右算的（>0 偏左），reverse 时行进方向与原中心线相反，
         // 先换算回原方向的横向偏移，再落到 0（左边线）~1（右边线）。
-        const lateral = config.reverse ? -offset : offset
+        const lateral = reverse ? -offset : offset
         const u = Math.max(0, Math.min(1, 0.5 - lateral / width))
         for (let i = 0; i < n; i++) {
-          const j = config.reverse ? n - 1 - i : i
+          const j = reverse ? n - 1 - i : i
           const hl = edges.left[j]?.height
           const hr = edges.right[j]?.height
           if (
@@ -1996,11 +3538,168 @@ export function createRoadModule(): RoadConstructor {
           }
         }
       }
+      if (useEdges) (withLane as any).__bandHeights = true
+      else if (ensureHeights) {
+        // 多段路线：没有带面的 leg（如普通 terrain corridor）也要把本 leg 高程写进点里，
+        // 否则合并后 `__bandHeights` 会按其它 leg 的带面高程统一取值，缺失处退成 0。
+        const legClamp = legRoad.surface.clamp ?? 'terrain'
+        const legOffset = legRoad.surface.heightOffset ?? 0
+        let prevHeight: number | undefined
+        for (let i = 0; i < withLane.length; i++) {
+          const p = withLane[i]
+          let h: number | undefined
+          if (legClamp === 'absolute') {
+            h =
+              typeof p.height === 'number' && Number.isFinite(p.height)
+                ? p.height + legOffset
+                : legOffset
+          } else {
+            const sampled = this._sampleHeightAt(p.lng, p.lat, legClamp, legRoad.id)
+            if (typeof sampled === 'number' && Number.isFinite(sampled)) {
+              h = sampled + legOffset
+            } else if (typeof p.height === 'number' && Number.isFinite(p.height)) {
+              h = p.height
+            } else {
+              h = prevHeight
+            }
+          }
+          if (typeof h === 'number' && Number.isFinite(h)) {
+            p.height = h
+            prevHeight = h
+          }
+        }
+        if (withLane.some((p) => typeof p.height === 'number' && Number.isFinite(p.height))) {
+          (withLane as any).__bandHeights = true
+        }
+      }
+      return withLane
+    }
+
+    /** 单段路径（保留给既有调用 / 单路车辆）：生成车道点并旋转到 startOffset 起点 */
+    _vehiclePathPoints(road: RoadState, config: VehicleBindConfig): RoadLngLat[] {
+      const withLane = this._vehicleLanePointsForLeg(road, config.reverse === true, config)
       // 起点里程：把路径旋到指定里程后出发（循环时首尾自然衔接）。
       // rotatePathStart 连 height 一起插值搬运，带面高程能跟着转。
       const rotated = rotatePathStart(withLane, config.startOffset ?? 0)
-      if (useEdges) (rotated as any).__bandHeights = true
+      if ((withLane as any).__bandHeights) (rotated as any).__bandHeights = true
       return rotated
+    }
+
+    /**
+     * 多段路线：按 route legs 顺序拼接各段车道点（跨岔路口连续），再整体按 startOffset 旋转起点。
+     * 每段高度取各自道路的带面高程；岔路口重合点自动去重。
+     */
+    _vehicleRoutePoints(road: RoadState, config: VehicleBindConfig): RoadLngLat[] {
+      const legs = this._resolveRouteLegs(road, config)
+      if (legs.length === 1) {
+        const legRoad = this._roads.get(legs[0].roadId) ?? road
+        return this._vehiclePathPoints(legRoad, {
+          ...config,
+          reverse: legs[0].reverse === true,
+          startOffset: config.startOffset
+        })
+      }
+      const entries: Array<{ road: RoadState; reverse: boolean; pts: RoadLngLat[] }> = []
+      let anyBand = false
+      for (const leg of legs) {
+        const legRoad = this._roads.get(leg.roadId)
+        if (!legRoad) continue
+        const pts = this._vehicleLanePointsForLeg(legRoad, leg.reverse === true, config, true)
+        if (pts.length < 2) continue
+        if ((pts as any).__bandHeights) anyBand = true
+        entries.push({ road: legRoad, reverse: leg.reverse === true, pts })
+      }
+
+      // 道路融合岔路口：主干与支路相邻的路线段在岔路口锚点处裁剪，
+      // 让车辆沿主干走到岔路口后直接拐上支路，而不是走完整条主干再瞬移到支路口。
+      for (let i = 0; i < entries.length - 1; i++) {
+        const cur = entries[i]
+        const next = entries[i + 1]
+        const hostJunction = (cur.road.junctions ?? []).find((j) =>
+          j.branches.some((b) => b.roadId === next.road.id)
+        )
+        if (hostJunction) {
+          const branchSeam =
+            next.road.mergeRef?.end ??
+            hostJunction.branches.find((b) => b.roadId === next.road.id)?.end
+          const nextStartsAtSeam =
+            branchSeam === 'start' ? !next.reverse : next.reverse
+          if (nextStartsAtSeam) {
+            // 无论主干正反向，按行进顺序走到岔路口都应保留「起点 → 岔路口」的前缀
+            cur.pts = this._clipLegAtAnchor(cur.pts, hostJunction.anchor, 'head')
+          }
+        }
+        const branchRef = cur.road.mergeRef
+        if (branchRef && branchRef.hostRoadId === next.road.id) {
+          const curEndsAtSeam =
+            branchRef.end === 'start' ? cur.reverse : !cur.reverse
+          if (curEndsAtSeam) {
+            const hostJunction = (next.road.junctions ?? []).find(
+              (j) =>
+                j.id === branchRef.junctionId ||
+                j.branches.some((b) => b.roadId === cur.road.id)
+            )
+            if (hostJunction) {
+              // 无论主干正反向，从岔路口继续行进都应保留「岔路口 → 终点」的后缀
+              next.pts = this._clipLegAtAnchor(next.pts, hostJunction.anchor, 'tail')
+            }
+          }
+        }
+      }
+
+      let merged: RoadLngLat[] = []
+      for (const entry of entries) {
+        const pts = entry.pts
+        if (pts.length < 2) continue
+        if (merged.length) {
+          const last = merged[merged.length - 1]
+          const first = pts[0]
+          if (last && first && haversineDistance(last, first) < 0.5) {
+            // 岔路口重合点：保留前一段末点（已带前段带面高程），跳过下一段首点
+            merged = merged.concat(pts.slice(1))
+            continue
+          }
+        }
+        merged = merged.concat(pts)
+      }
+      if (merged.length < 2) return []
+      const rotated = rotatePathStart(merged, config.startOffset ?? 0)
+      if (anyBand) (rotated as any).__bandHeights = true
+      return rotated
+    }
+
+    /**
+     * 在岔路口锚点处裁剪一段车道点：`head` 保留起点→锚点，`tail` 保留锚点→终点。
+     * 裁剪端点对齐锚点经纬度并沿用邻近采样点高程。
+     */
+    private _clipLegAtAnchor(
+      points: RoadLngLat[],
+      anchor: { lng: number; lat: number },
+      keep: 'head' | 'tail'
+    ): RoadLngLat[] {
+      if (points.length < 2) return points
+      let idx = 0
+      let best = Infinity
+      for (let i = 0; i < points.length; i++) {
+        const d = haversineDistance(points[i], anchor)
+        if (d < best) {
+          best = d
+          idx = i
+        }
+      }
+      const anchorPoint: RoadLngLat = {
+        ...points[idx],
+        lng: anchor.lng,
+        lat: anchor.lat
+      }
+      if (keep === 'head') {
+        const head = points.slice(0, idx + 1).map((p) => ({ ...p }))
+        if (head.length) head[head.length - 1] = anchorPoint
+        return head
+      }
+      const tail = points.slice(idx).map((p) => ({ ...p }))
+      if (tail.length) tail[0] = anchorPoint
+      return tail
     }
 
     /** 依据道路状态（重）建 corridor 实体 */
@@ -2010,6 +3709,15 @@ export function createRoadModule(): RoadConstructor {
       this._removeEntity(state.id)
 
       const clamp = state.surface.clamp ?? 'terrain'
+      // 贴模型道路：渲染前尝试发起一次高精度异步采样（已采样 / 采样中会跳过），
+      // 结果回来后自动重渲染并刷新车辆。
+      if (
+        (clamp === 'model' || clamp === 'mixed') &&
+        !this._modelDetailedHeights.has(state.id) &&
+        !this._modelDetailedPending.has(state.id)
+      ) {
+        this._refreshModelHeightsDetailed([state.id])
+      }
 
       // three 后端：路面进 three 场景，与编辑地形同一深度体系
       if (this._three) {
@@ -2053,9 +3761,14 @@ export function createRoadModule(): RoadConstructor {
         return
       }
 
-      // 有外部高程（three.js 编辑地形）时不能靠 Cesium 贴地：原生 clampToGround 只会
-      // 贴到它自己的地形上，编辑后的网格会被忽略。这里改用逐点高程的带状多边形。
-      if (this._heightProvider && clamp !== 'absolute') {
+      // 有外部高程（three.js 编辑地形）或贴模型（clamp: 'model'）时不能靠 Cesium 原生贴地：
+      // 原生 clampToGround 只贴地形 / 可分类 3D Tiles，编辑后的网格与普通模型会被忽略。
+      // 统一改用按表面取高烘焙的逐点高程带状多边形。
+      if (
+        clamp === 'model' ||
+        clamp === 'mixed' ||
+        (this._heightProvider && clamp !== 'absolute')
+      ) {
         this._renderSurfaceRoad(state, Cesium)
         return
       }
@@ -2097,7 +3810,13 @@ export function createRoadModule(): RoadConstructor {
       const clamp = state.surface.clamp ?? 'terrain'
       const smooth = state.surface.smooth
       const offset = state.surface.heightOffset ?? 0
-      return `${clamp}|${String(smooth)}|${offset}|${JSON.stringify(state.points)}`
+      const modelKey =
+        clamp === 'model'
+          ? `|model:${state.surface.model?.id ?? ''}|${state.surface.model?.source ?? ''}|${this._modelSamplerVersion}|${this._modelHeightProvider ? 1 : 0}`
+          : clamp === 'mixed'
+            ? `|mixed:${JSON.stringify(resolveMixedClampConfig(state.surface.mixed))}|${JSON.stringify(state.points.map((p) => p.clamp ?? ''))}|${this._modelSamplerVersion}|${this._modelHeightProvider ? 1 : 0}|${this._heightProvider ? 1 : 0}`
+            : ''
+      return `${clamp}|${String(smooth)}|${offset}|${JSON.stringify(state.points)}${modelKey}`
     }
 
     /**
@@ -2114,7 +3833,7 @@ export function createRoadModule(): RoadConstructor {
       const cached = this._centerlineCache.get(state.id)
       if (cached && cached.key === key) return cached
       const points = this._threePoints(centerline, state)
-      const crossSlope = this._computeCrossSlope(centerline)
+      const crossSlope = this._computeCrossSlope(centerline, state)
       const entry = { key, points, crossSlope }
       this._centerlineCache.set(state.id, entry)
       return entry
@@ -2128,10 +3847,12 @@ export function createRoadModule(): RoadConstructor {
      * 探针距离固定、与路宽无关，所以结果可跨路宽复用——改宽度时只需按新半宽缩放，
      * 不再触碰地形采样。探针失败处坡度记 0（边线退回中心线高度，仍受 clampEdge 限幅）。
      */
-    private _computeCrossSlope(centerline: RoadLngLat[]): number[] {
+    private _computeCrossSlope(centerline: RoadLngLat[], state?: RoadState): number[] {
       const n = centerline.length
       const slopes: number[] = new Array(n).fill(0)
       if (n < 2) return slopes
+      const clamp = state?.surface?.clamp ?? 'terrain'
+      const stateId = state?.id
 
       const stride = Math.max(1, Math.ceil((n - 1) / ROAD_EDGE_PROBE_BUDGET))
       const stations: number[] = []
@@ -2150,8 +3871,8 @@ export function createRoadModule(): RoadConstructor {
         const cur = centerline[i]
         const plus = offsetMeters(cur, nx * ROAD_EDGE_PROBE_METERS, ny * ROAD_EDGE_PROBE_METERS)
         const minus = offsetMeters(cur, -nx * ROAD_EDGE_PROBE_METERS, -ny * ROAD_EDGE_PROBE_METERS)
-        const hp = this._sampleHeightAt(plus.lng, plus.lat)
-        const hm = this._sampleHeightAt(minus.lng, minus.lat)
+        const hp = this._sampleHeightAt(plus.lng, plus.lat, clamp, stateId)
+        const hm = this._sampleHeightAt(minus.lng, minus.lat, clamp, stateId)
         if (hp === undefined || hm === undefined) return 0
         return (hp - hm) / (2 * ROAD_EDGE_PROBE_METERS)
       })
@@ -2172,7 +3893,12 @@ export function createRoadModule(): RoadConstructor {
     }
 
     /** 在给定经纬度处同步采一次地表高程（外部 provider 优先，失败回退 Cesium 地形） */
-    private _sampleHeightAt(lng: number, lat: number): number | undefined {
+    private _sampleHeightAt(
+      lng: number,
+      lat: number,
+      clamp: RoadClampMode = 'terrain',
+      roadId?: string
+    ): number | undefined {
       let carto: any
       try {
         const Cartographic = this._Cesium?.Cartographic
@@ -2180,7 +3906,7 @@ export function createRoadModule(): RoadConstructor {
       } catch (err) {
         carto = undefined
       }
-      return this._sampleHeight(carto, lng, lat)
+      return this._sampleHeight(carto, lng, lat, clamp, roadId)
     }
 
     /**
@@ -2215,11 +3941,35 @@ export function createRoadModule(): RoadConstructor {
     private _renderSurfaceRoad(state: RoadState, Cesium: CesiumGlobal): void {
       const centerline = this._centerlineLngLat(state)
       if (centerline.length < 2) return
-      const half = clampWidth(state.surface.width) / 2
-      const left = laneOffsetPoints(centerline, half)
-      const right = laneOffsetPoints(centerline, -half)
-      const ring = [...left, ...right.slice().reverse()]
-      const positions = this._positionsFromLngLat(ring, state)
+      const clamp = state.surface.clamp ?? 'terrain'
+      const width = clampWidth(state.surface.width)
+      const half = width / 2
+      let positions: any[]
+      if (clamp === 'mixed') {
+        // 混合贴地：中心线按混合来源烘焙，左右边线沿用同一套带面高程，
+        // 与 three 后端 / 车辆路径共享 `_bandEdges`，避免半边贴模型半边贴地面时接缝错台。
+        const { points, crossSlope } = this._sampleCenterlineCached(state, centerline)
+        const maxTilt = Math.min(4, Math.max(1, width * 0.25))
+        const maxRise = Math.min(10, Math.max(maxTilt * 2, width * 0.5))
+        const { left, right } = this._buildBandEdges(
+          centerline,
+          points,
+          crossSlope,
+          half,
+          maxTilt,
+          maxRise
+        )
+        this._bandEdges.set(state.id, { left, right })
+        const ring = [...left, ...right.slice().reverse()]
+        positions = ring.map((p) =>
+          Cesium.Cartesian3.fromDegrees(p.lng, p.lat, p.height)
+        )
+      } else {
+        const left = laneOffsetPoints(centerline, half)
+        const right = laneOffsetPoints(centerline, -half)
+        const ring = [...left, ...right.slice().reverse()]
+        positions = this._positionsFromLngLat(ring, state)
+      }
       if (positions.length < 3) return
 
       const polygon: Record<string, unknown> = {
@@ -2264,6 +4014,9 @@ export function createRoadModule(): RoadConstructor {
         if (seed !== undefined) lastHeight = seed + offset
       }
       const count = points.length
+      if (clamp === 'mixed') {
+        return this._buildMixedPositions(points, state, offset, lastHeight)
+      }
       // terrain / ground：terrain 模式下逐点取地表高程（控制点上的 height 是落点拾取时插值来的，
       // 直接信任会让路面在两控制点间变成直坡、悬空 / 穿山）。`absolute` 模式直接用给定高程。
       const sampleOne = (p: RoadLngLat): number | undefined => {
@@ -2273,7 +4026,7 @@ export function createRoadModule(): RoadConstructor {
           return height
         }
         const carto = Cesium.Cartographic.fromDegrees(p.lng, p.lat)
-        const sampled = this._sampleHeight(carto, p.lng, p.lat)
+        const sampled = this._sampleHeight(carto, p.lng, p.lat, clamp, state.id)
         let height: number | undefined
         if (typeof sampled === 'number' && Number.isFinite(sampled)) {
           height = sampled + offset
@@ -2313,6 +4066,17 @@ export function createRoadModule(): RoadConstructor {
       if (clamp !== 'absolute' && covers) {
         for (let i = 0; i < count; i++) {
           if (covers(points[i])) {
+            exact[i] = true
+            heights[i] = sampleOne(points[i])
+          }
+        }
+      }
+      // 贴模型：高精度异步采样命中的顶点视为精确点（不隔站、不做尖刺过滤）
+      const modelDetailed = clamp === 'model' ? this._modelDetailedHeights.get(state.id) : undefined
+      if (modelDetailed && modelDetailed.size) {
+        for (let i = 0; i < count; i++) {
+          if (exact[i]) continue
+          if (modelDetailed.has(this._modelPointKey(points[i].lng, points[i].lat))) {
             exact[i] = true
             heights[i] = sampleOne(points[i])
           }
@@ -2383,6 +4147,336 @@ export function createRoadModule(): RoadConstructor {
       return points.map((p, i) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, resolved[i]))
     }
 
+    /** 混合贴地：逐点采样模型 / 地形、解析来源并做过渡，返回 Cartesian3[] @private */
+    private _buildMixedPositions(
+      points: RoadLngLat[],
+      state: RoadState,
+      offset: number,
+      fallbackHeight?: number
+    ): any[] {
+      const Cesium = this._Cesium!
+      const config = resolveMixedClampConfig(state.surface.mixed)
+      const infos = resolveSampleSegmentInfo(state.points, points)
+      const desired = infos.map((info) =>
+        resolveMixedDesiredSource(
+          state.points[info.nearestControlPointIndex]?.clamp,
+          config.mode
+        )
+      )
+      const modelSamples = points.map((p) =>
+        this._sampleModelWithSource(p.lng, p.lat, state)
+      )
+      const terrainSamples = points.map((p) =>
+        this._sampleTerrainHeight(p.lng, p.lat)
+      )
+      const resolution = resolveMixedSamples(
+        modelSamples,
+        terrainSamples,
+        desired,
+        config
+      )
+      const rawHeights = resolution.heights.slice()
+      const bakedRaw = this._bakedHeight.get(state.id)
+      let lastRaw: number | undefined
+      for (let i = 0; i < rawHeights.length; i++) {
+        const raw = rawHeights[i]
+        if (typeof raw === 'number' && Number.isFinite(raw)) {
+          lastRaw = raw
+          continue
+        }
+        const p = points[i]
+        if (lastRaw !== undefined) rawHeights[i] = lastRaw
+        else if (p && typeof p.height === 'number' && Number.isFinite(p.height)) {
+          rawHeights[i] = p.height
+          lastRaw = p.height
+        } else if (typeof bakedRaw === 'number' && Number.isFinite(bakedRaw)) {
+          rawHeights[i] = bakedRaw
+          lastRaw = bakedRaw
+        }
+      }
+      // 记录真实采样到的裸高程，供下次采样失败兜底
+      const firstFinite = resolution.heights.find(
+        (h): h is number => typeof h === 'number' && Number.isFinite(h)
+      )
+      if (firstFinite !== undefined) this._bakedHeight.set(state.id, firstFinite)
+
+      const blended = blendMixedSources(
+        points,
+        rawHeights,
+        resolution.sources,
+        config.blendMeters,
+        config.maxBlendStep
+      )
+      const finalHeights: number[] = new Array(points.length)
+      let lastFinal: number | undefined = fallbackHeight
+      for (let i = 0; i < points.length; i++) {
+        const raw = blended.heights[i]
+        let h: number
+        if (typeof raw === 'number' && Number.isFinite(raw)) {
+          h = raw + offset
+          lastFinal = h
+        } else if (lastFinal !== undefined) {
+          h = lastFinal
+        } else {
+          const p = points[i]
+          if (p && typeof p.height === 'number' && Number.isFinite(p.height)) {
+            h = p.height + offset
+          } else {
+            h = offset
+          }
+          lastFinal = h
+        }
+        finalHeights[i] = h
+      }
+      // 写入诊断缓存（按经纬度 key 覆盖，不影响已渲染的其它点）
+      let map = this._mixedSampleInfo.get(state.id)
+      if (!map) {
+        map = new Map<string, MixedSampleRecord>()
+        this._mixedSampleInfo.set(state.id, map)
+      }
+      for (let i = 0; i < points.length; i++) {
+        const p = points[i]
+        const info = infos[i]
+        map.set(this._modelPointKey(p.lng, p.lat), {
+          height: finalHeights[i],
+          source: resolution.sources[i] ?? 'terrain',
+          desired: desired[i] ?? 'auto',
+          segmentIndex: info?.segmentIndex ?? 0
+        })
+      }
+      return points.map((p, i) =>
+        Cesium.Cartesian3.fromDegrees(p.lng, p.lat, finalHeights[i])
+      )
+    }
+
+    /** 采样模型表面并标记来源；命中不到模型返回 null @private */
+    private _sampleModelWithSource(
+      lng: number,
+      lat: number,
+      road?: RoadState
+    ): RoadSurfaceSample | null | undefined {
+      const key = this._modelPointKey(lng, lat)
+      const roadId = road?.id
+      if (roadId) {
+        const detailed = this._modelDetailedHeights.get(roadId)?.get(key)
+        if (typeof detailed === 'number' && Number.isFinite(detailed)) {
+          const src = this._modelDetailedSource.get(roadId)?.get(key) ?? 'model'
+          return { height: detailed, source: src }
+        }
+      }
+      const provider = this._modelHeightProvider
+      if (provider) {
+        if (typeof provider.sampleHeightWithSource === 'function') {
+          try {
+            const sample = provider.sampleHeightWithSource(lng, lat)
+            if (
+              sample &&
+              typeof sample.height === 'number' &&
+              Number.isFinite(sample.height)
+            ) {
+              return {
+                height: sample.height,
+                source: sample.source === 'model' ? 'model' : 'terrain'
+              }
+            }
+          } catch (err) {
+            reportError(err, { scope: 'Road.modelHeightProviderSource' })
+          }
+          // 提供 sampleHeightWithSource 时，返回 null/undefined 表示未命中模型：
+          // 不能再回退到 sampleHeight（否则无法区分模型与地面来源）。
+          return null
+        }
+        if (typeof provider.sampleHeight === 'function') {
+          try {
+            const h = provider.sampleHeight(lng, lat)
+            if (typeof h === 'number' && Number.isFinite(h)) {
+              return { height: h, source: 'model' }
+            }
+          } catch (err) {
+            reportError(err, { scope: 'Road.modelHeightProvider' })
+          }
+        }
+      }
+
+      const Cesium: any = this._Cesium
+      const scene: any = this._viewer?.scene
+      if (!scene) return null
+      const modelId = road?.surface.mixed?.modelId ?? road?.surface.model?.id
+      let hit: boolean | undefined
+      try {
+        // 必须用「实际地表高程」投屏再 pick：如果按椭球 0 高程投影，山地场景里
+        // 投影点会落到模型下方几百米，光标射线根本打不到模型，混合贴地会全部判成地形。
+        const groundForProject = this._sampleTerrainHeight(lng, lat)
+        const projectHeight =
+          typeof groundForProject === 'number' && Number.isFinite(groundForProject)
+            ? groundForProject
+            : 0
+        const cartesian = Cesium?.Cartesian3?.fromDegrees?.(lng, lat, projectHeight)
+        let win: any
+        const transforms: any = (Cesium as any)?.SceneTransforms
+        if (cartesian && transforms?.worldToWindowCoordinates) {
+          win = transforms.worldToWindowCoordinates(scene, cartesian)
+        } else if (
+          cartesian &&
+          typeof scene.cartesianToCanvasCoordinates === 'function'
+        ) {
+          win = scene.cartesianToCanvasCoordinates(cartesian)
+        }
+        if (
+          win &&
+          Number.isFinite(win.x) &&
+          Number.isFinite(win.y) &&
+          typeof scene.pick === 'function'
+        ) {
+          const pos =
+            Cesium?.Cartesian2 && typeof Cesium.Cartesian2 === 'function'
+              ? new Cesium.Cartesian2(win.x, win.y)
+              : win
+          const picked = scene.pick(pos)
+          if (!picked) {
+            hit = false
+          } else {
+            const primitive = picked.primitive ?? picked
+            const idHit = modelId
+              ? picked.id === modelId || primitive?.id === modelId
+              : true
+            const tilesetCtor = Cesium?.Cesium3DTileset
+            const modelCtor = Cesium?.Model
+            // Entity 的 model 图形 pick 回来 id 是 Entity、primitive 是 Model；
+            // 不同 Cesium 构建里 Model 不一定暴露 isModel，所以同时检查实体上的 model 图形。
+            const pickedEntityModel = !!(
+              picked.id &&
+              (picked.id.model || picked.id.entity?.model)
+            )
+            const isModel =
+              (typeof tilesetCtor === 'function' && primitive instanceof tilesetCtor) ||
+              (typeof modelCtor === 'function' && primitive instanceof modelCtor) ||
+              primitive?.isCesium3DTileset === true ||
+              primitive?.isModel === true ||
+              picked?.isCesium3DTileset === true ||
+              picked?.isModel === true ||
+              pickedEntityModel
+            hit = isModel && idHit
+          }
+        }
+      } catch (err) {
+        hit = undefined
+      }
+      // 无法区分命中对象时按 fallback 地面处理，不猜测来源
+      if (hit !== true) return null
+      const h = this._sampleSceneModelHeight(lng, lat)
+      if (typeof h === 'number' && Number.isFinite(h)) {
+        return { height: h, source: 'model' }
+      }
+      return null
+    }
+
+    /** Cesium 场景深度取模型高程（仅取高，不判断来源） @private */
+    private _sampleSceneModelHeight(lng: number, lat: number): number | undefined {
+      const Cesium: any = this._Cesium
+      const scene: any = this._viewer?.scene
+      if (!scene || !Cesium?.Cartographic?.fromDegrees) return undefined
+      let carto: any
+      try {
+        carto = Cesium.Cartographic.fromDegrees(lng, lat)
+      } catch (err) {
+        return undefined
+      }
+      if (
+        scene.sampleHeightSupported !== false &&
+        typeof scene.sampleHeight === 'function'
+      ) {
+        try {
+          const h = scene.sampleHeight(carto)
+          if (typeof h === 'number' && Number.isFinite(h)) return h
+        } catch (err) {
+          reportError(err, { scope: 'Road.modelSceneSample' })
+        }
+      }
+      const clamp3dRef = Cesium?.HeightReference?.CLAMP_TO_3D_TILE
+      if (clamp3dRef !== undefined && typeof scene.getHeight === 'function') {
+        try {
+          const h = scene.getHeight(carto, clamp3dRef)
+          if (typeof h === 'number' && Number.isFinite(h)) return h
+        } catch (err) {
+          reportError(err, { scope: 'Road.modelSceneGetHeight' })
+        }
+      }
+      return undefined
+    }
+
+    /** 采样地面 / 地形高程（不涉及模型） @private */
+    private _sampleTerrainHeight(lng: number, lat: number): number | undefined {
+      if (this._heightProvider) {
+        try {
+          const h = this._heightProvider(lng, lat)
+          if (typeof h === 'number' && Number.isFinite(h)) return h
+        } catch (err) {
+          reportError(err, { scope: 'Road.heightProvider' })
+        }
+      }
+      const Cesium: any = this._Cesium
+      const globe: any = this._viewer?.scene?.globe
+      if (!globe || !Cesium?.Cartographic?.fromDegrees) return undefined
+      try {
+        const carto = Cesium.Cartographic.fromDegrees(lng, lat)
+        if (typeof globe.sampleHeight === 'function') {
+          const h = globe.sampleHeight(carto)
+          if (typeof h === 'number' && Number.isFinite(h)) return h
+        }
+        if (typeof globe.getHeight === 'function') {
+          const h = globe.getHeight(carto)
+          if (
+            typeof h === 'number' &&
+            Number.isFinite(h) &&
+            h > -1000 &&
+            h < 20000
+          ) {
+            return h
+          }
+        }
+      } catch (err) {
+        reportError(err, { scope: 'Road.sampleTerrainHeight' })
+      }
+      return undefined
+    }
+
+    /** 查询混合贴地道路逐点来源诊断；非 mixed 返回空数组 */
+    getClampSamples(roadId: string): RoadClampSampleInfo[] {
+      const road = this._roads.get(roadId)
+      if (!road) return []
+      if ((road.surface?.clamp ?? 'terrain') !== 'mixed') return []
+      const centerline = this._centerlineLngLat(road)
+      if (!centerline.length) return []
+      let map = this._mixedSampleInfo.get(roadId)
+      if (!map || !map.size) {
+        try {
+          this._positionsFromLngLat(centerline, road)
+          map = this._mixedSampleInfo.get(roadId)
+        } catch (err) {
+          reportError(err, { scope: 'Road.getClampSamples' })
+        }
+      }
+      const config = resolveMixedClampConfig(road.surface.mixed)
+      const infos = resolveSampleSegmentInfo(road.points, centerline)
+      const offset = road.surface.heightOffset ?? 0
+      return centerline.map((p, i) => {
+        const info = infos[i]
+        const seg = info?.segmentIndex ?? 0
+        const cp = road.points[info?.nearestControlPointIndex ?? 0]
+        const desired = resolveMixedDesiredSource(cp?.clamp, config.mode)
+        const rec = map?.get(this._modelPointKey(p.lng, p.lat))
+        return {
+          lng: p.lng,
+          lat: p.lat,
+          height: rec?.height ?? (typeof p.height === 'number' ? p.height : 0) + offset,
+          source: rec?.source ?? 'terrain',
+          segmentIndex: rec?.segmentIndex ?? seg,
+          desired: rec?.desired ?? desired
+        }
+      })
+    }
+
     /** 控制点里第一个有效落点高程（裸高程，不含 heightOffset） */
     private _controlHeightSeed(state: RoadState): number | undefined {
       for (const p of state.points ?? []) {
@@ -2391,39 +4485,136 @@ export function createRoadModule(): RoadConstructor {
       return undefined
     }
 
-    /** 同步采样地表高程；外部提供者优先，无地形 / 失败返回 undefined */
-    private _sampleHeight(carto: any, lng?: number, lat?: number): number | undefined {
-      if (this._heightProvider) {
-        try {
-          const degLng = typeof lng === 'number'
-            ? lng
-            : this._Cesium
-              ? this._Cesium.Math.toDegrees(carto.longitude)
-              : undefined
-          const degLat = typeof lat === 'number'
-            ? lat
-            : this._Cesium
-              ? this._Cesium.Math.toDegrees(carto.latitude)
-              : undefined
-          if (typeof degLng === 'number' && typeof degLat === 'number') {
-            const h = this._heightProvider(degLng, degLat)
-            if (typeof h === 'number' && Number.isFinite(h)) return h
+    /**
+     * 同步采样表面高程。
+     * - `clamp === 'model'`：高精度缓存 → 外部模型 provider → Cesium 场景深度采样
+     *   (`scene.sampleHeight`) → `scene.getHeight(..., CLAMP_TO_3D_TILE)`；
+     * - 其余模式：外部地表 provider → globe.sampleHeight / getHeight。
+     * 取不到返回 undefined（调用方回退控制点高程 / 上次烘焙值）。
+     */
+    private _sampleHeight(
+      carto: any,
+      lng?: number,
+      lat?: number,
+      clamp: RoadClampMode = 'terrain',
+      roadId?: string
+    ): number | undefined {
+      const Cesium = this._Cesium
+      let resolvedCarto = carto
+      const readDeg = (): { lng: number; lat: number } | undefined => {
+        if (typeof lng === 'number' && typeof lat === 'number') return { lng, lat }
+        if (resolvedCarto && Cesium?.Math?.toDegrees) {
+          try {
+            return {
+              lng: Cesium.Math.toDegrees(resolvedCarto.longitude),
+              lat: Cesium.Math.toDegrees(resolvedCarto.latitude)
+            }
+          } catch (err) {
+            return undefined
           }
-        } catch (err) {
-          reportError(err, { scope: 'Road.heightProvider' })
+        }
+        return undefined
+      }
+
+      if (clamp === 'mixed') {
+        const deg = readDeg()
+        if (deg) {
+          const road = roadId ? this._roads.get(roadId) : undefined
+          const model = this._sampleModelWithSource(deg.lng, deg.lat, road)
+          const terrain = this._sampleTerrainHeight(deg.lng, deg.lat)
+          if (model && model.source === 'model' && Number.isFinite(model.height)) {
+            return model.height
+          }
+          if (typeof terrain === 'number' && Number.isFinite(terrain)) return terrain
+          if (model && Number.isFinite(model.height)) return model.height
+        }
+        return undefined
+      }
+
+      if (clamp === 'model') {
+        const deg = readDeg()
+        if (deg && roadId) {
+          const detailed = this._modelDetailedHeights
+            .get(roadId)
+            ?.get(this._modelPointKey(deg.lng, deg.lat))
+          if (typeof detailed === 'number' && Number.isFinite(detailed)) return detailed
+        }
+        if (this._modelHeightProvider && deg) {
+          try {
+            const h = this._modelHeightProvider.sampleHeight(deg.lng, deg.lat)
+            if (typeof h === 'number' && Number.isFinite(h)) return h
+          } catch (err) {
+            reportError(err, { scope: 'Road.modelHeightProvider' })
+          }
+        }
+        const scene: any = this._viewer?.scene
+        if (scene) {
+          if (!resolvedCarto && deg && Cesium?.Cartographic?.fromDegrees) {
+            try {
+              resolvedCarto = Cesium.Cartographic.fromDegrees(deg.lng, deg.lat)
+            } catch (err) {
+              resolvedCarto = undefined
+            }
+          }
+          if (resolvedCarto) {
+            if (
+              scene.sampleHeightSupported !== false &&
+              typeof scene.sampleHeight === 'function'
+            ) {
+              try {
+                const h = scene.sampleHeight(resolvedCarto)
+                if (typeof h === 'number' && Number.isFinite(h)) return h
+              } catch (err) {
+                reportError(err, { scope: 'Road.modelSceneSample' })
+              }
+            }
+            const clamp3dRef = Cesium?.HeightReference?.CLAMP_TO_3D_TILE
+            if (clamp3dRef !== undefined && typeof scene.getHeight === 'function') {
+              try {
+                const h = scene.getHeight(resolvedCarto, clamp3dRef)
+                if (typeof h === 'number' && Number.isFinite(h)) return h
+              } catch (err) {
+                reportError(err, { scope: 'Road.modelSceneGetHeight' })
+              }
+            }
+          }
+        }
+        // 模型表面取不到：允许外部地形 provider 兜底，否则由调用方回退控制点 / 上次烘焙值
+      }
+
+      if (this._heightProvider) {
+        const deg = readDeg()
+        if (deg) {
+          try {
+            const h = this._heightProvider(deg.lng, deg.lat)
+            if (typeof h === 'number' && Number.isFinite(h)) return h
+          } catch (err) {
+            reportError(err, { scope: 'Road.heightProvider' })
+          }
         }
       }
       const globe: any = this._viewer?.scene?.globe
       if (!globe) return undefined
+      if (!resolvedCarto && Cesium?.Cartographic?.fromDegrees) {
+        const deg = readDeg()
+        if (deg) {
+          try {
+            resolvedCarto = Cesium.Cartographic.fromDegrees(deg.lng, deg.lat)
+          } catch (err) {
+            resolvedCarto = undefined
+          }
+        }
+      }
+      if (!resolvedCarto) return undefined
       try {
         // 先走 sampleHeight：地形瓦片未加载时它返回 undefined，判定可靠；
         // getHeight 在无地形 / 瓦片缺失时会返回一个离谱的填充值，只能兜底用。
         if (typeof globe.sampleHeight === 'function') {
-          const h = globe.sampleHeight(carto)
+          const h = globe.sampleHeight(resolvedCarto)
           if (typeof h === 'number' && Number.isFinite(h)) return h
         }
         if (typeof globe.getHeight === 'function') {
-          const h = globe.getHeight(carto)
+          const h = globe.getHeight(resolvedCarto)
           if (typeof h === 'number' && Number.isFinite(h) && h > -1000 && h < 20000) return h
         }
         return undefined
@@ -3057,10 +5248,15 @@ export function createRoadModule(): RoadConstructor {
         this._setCursor(draggable ? 'move' : '')
         return
       }
-      const point = this._pickLngLat(movement.endPosition ?? movement.position)
+      const dragRoad = this._roads.get(this._drag.roadId)
+      const point = this._pickLngLat(
+        movement.endPosition ?? movement.position,
+        dragRoad?.surface.clamp
+      )
       if (!point) return
-      const road = this._roads.get(this._drag.roadId)
+      const road = dragRoad
       if (!road) return
+      if (this._isRoadFusionLocked(road)) return
       const idx = this._drag.index
 
       if (this._drag.kind === 'point') {
@@ -3110,14 +5306,30 @@ export function createRoadModule(): RoadConstructor {
       return Math.abs(a.lng - b.lng) < 1e-9 && Math.abs(a.lat - b.lat) < 1e-9
     }
 
-    private _pickLngLat(position: any): RoadLngLat | null {
+    private _pickLngLat(position: any, clamp?: RoadClampMode): RoadLngLat | null {
       const viewer = this._viewer
       const Cesium = this._Cesium
       if (!viewer || !Cesium || !position) return null
-      // 0. 外部地表拾取（three.js 编辑后的地形网格，Cesium 的 globe.pick 打不到）
+      const fromCartesian = (c: any): RoadLngLat | null => {
+        if (!c) return null
+        try {
+          const carto = Cesium.Cartographic.fromCartesian(c)
+          const lng = Cesium.Math.toDegrees(carto.longitude)
+          const lat = Cesium.Math.toDegrees(carto.latitude)
+          if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null
+          const out: RoadLngLat = { lng, lat }
+          if (typeof carto.height === 'number' && Number.isFinite(carto.height)) {
+            out.height = carto.height
+          }
+          return out
+        } catch (err) {
+          return null
+        }
+      }
+      // 0. 外部地表拾取（three.js 编辑后的地形 / 模型网格，Cesium 的 globe.pick 打不到）
       if (this._surfacePicker) {
         try {
-          const hit = this._surfacePicker({ x: position.x, y: position.y })
+          const hit = this._surfacePicker({ x: position.x, y: position.y }, clamp)
           if (hit && Number.isFinite(hit.lng) && Number.isFinite(hit.lat)) {
             const out: RoadLngLat = { lng: hit.lng, lat: hit.lat }
             if (typeof hit.height === 'number' && Number.isFinite(hit.height)) {
@@ -3127,6 +5339,19 @@ export function createRoadModule(): RoadConstructor {
           }
         } catch (err) {
           reportError(err, { scope: 'Road.surfacePicker' })
+        }
+      }
+      // 0.5 贴模型 / 混合贴地：优先深度拾取直接命中 3D Tiles / glTF Model 表面
+      if (
+        (clamp === 'model' || clamp === 'mixed') &&
+        typeof viewer.scene?.pickPosition === 'function'
+      ) {
+        try {
+          const picked = viewer.scene.pickPosition(position)
+          const hit = fromCartesian(picked)
+          if (hit) return hit
+        } catch (err) {
+          reportError(err, { scope: 'Road.pickModelPosition' })
         }
       }
       const ray: any = viewer.scene?.camera?.getPickRay?.(position)
@@ -3195,6 +5420,9 @@ export function createRoadModule(): RoadConstructor {
       this._surfaceRefreshIds.clear()
       this._bakedHeight.clear()
       this._centerlineCache.clear()
+      this._modelDetailedHeights.clear()
+      this._modelDetailedPending.clear()
+      this.exitMerge()
       this._destroyHandler()
       this._destroyHandleHandler()
       this._destroyInsertHandler()
@@ -3256,7 +5484,32 @@ export {
   transformUv,
   haversineDistance,
   isDrawable,
-  densifyPoints
+  densifyPoints,
+  detectRoadMerge,
+  projectPointToCenterline,
+  normalizeRoute,
+  sameRoute,
+  mapVehicleOffsetAfterMerge,
+  mapMergedOffsetToOriginal,
+  resolveMixedClampConfig,
+  isMixedClampConfigEqual,
+  resolveMixedDesiredSource,
+  resolveSampleSegmentInfo,
+  resolveSampleSegmentIndex,
+  resolveMixedDesiredSources,
+  resolveMixedSamples,
+  blendMixedSources,
+  ROAD_MIXED_DEFAULT_BLEND_METERS,
+  ROAD_MIXED_DEFAULT_MAX_BLEND_STEP
+} from './road/roadCore'
+export type {
+  MergeDetectionResult,
+  MergePointProjection,
+  RoadMergeOptions,
+  NormalizedRoadMixedClampConfig,
+  RoadSampleSegmentInfo,
+  RoadMixedResolution,
+  RoadMixedBlendResult
 } from './road/roadCore'
 export type { TextureUvLike } from './road/roadCore'
 export type {
@@ -3269,8 +5522,18 @@ export type {
   RoadStateInput,
   RoadSurfaceConfig,
   RoadSurfaceMaterial,
+  RoadModelSurfaceConfig,
+  RoadSurfaceSample,
+  RoadMixedClampConfig,
+  RoadMixedClampMode,
+  RoadPointClamp,
+  RoadClampSampleInfo,
   VehicleBindConfig,
-  RoadClampMode
+  RoadClampMode,
+  RoadMergeKind,
+  RoadRouteLeg,
+  RoadJunction,
+  RoadFusionRecord
 } from './road/types'
 
 

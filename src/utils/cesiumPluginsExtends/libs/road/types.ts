@@ -16,6 +16,12 @@ export interface RoadTangent {
   lat: number
 }
 
+/** 混合贴地时单个控制点 / 采样点的贴地来源标记 */
+export type RoadPointClamp = 'model' | 'terrain' | 'auto'
+
+/** 混合贴地策略 */
+export type RoadMixedClampMode = 'model-first' | 'by-point'
+
 /** 经纬度控制点（`height` 不传表示贴地形，由内部采样补全） */
 export interface RoadLngLat {
   /** 经度（度） */
@@ -24,6 +30,11 @@ export interface RoadLngLat {
   lat: number
   /** 高程（米）；缺省跟随地形 */
   height?: number
+  /**
+   * 该控制点的贴地来源覆盖（仅道路 `surface.clamp === 'mixed'` 时生效）：
+   * `model` 强制贴模型；`terrain` 强制贴地面；`auto` / 缺省按混合策略自动检测。
+   */
+  clamp?: RoadPointClamp
   /**
    * 该控制点的弧度 / 切线强度（0~1）：0 为折线尖角，1 为默认平滑弯曲；
    * 缺省按 1 处理。仅影响相邻两段样条的圆润程度，不改变点位。
@@ -66,8 +77,55 @@ export type RoadSurfaceMaterial =
       transparent?: boolean
     }
 
-/** 贴地方式：跟随地形 / 贴地面 / 绝对高程 */
-export type RoadClampMode = 'terrain' | 'ground' | 'absolute'
+/** 贴地方式：跟随地形 / 贴地面 / 贴模型 / 混合贴地 / 绝对高程 */
+export type RoadClampMode = 'terrain' | 'ground' | 'model' | 'mixed' | 'absolute'
+
+/** 模型表面采样结果（带来源标记，供混合贴地判断命中模型还是地面） */
+export interface RoadSurfaceSample {
+  /** 高程（米） */
+  height: number
+  /** 实际来源：模型表面 / 地面 */
+  source: 'model' | 'terrain'
+}
+
+/** 混合贴地配置（`clamp === 'mixed'` 时生效） */
+export interface RoadMixedClampConfig {
+  /**
+   * 未显式标记控制点的默认策略：
+   * - `'model-first'`（默认）：逐采样点检测，命中模型用模型高程，否则贴地面；
+   * - `'by-point'`：以控制点 `clamp` 标记为准，未标记点仍按模型优先检测兜底。
+   */
+  mode?: RoadMixedClampMode
+  /** 目标模型 / 3D Tileset 标识；不传表示场景内任意模型 */
+  modelId?: string
+  /** 模型 / 地面来源切换处的过渡距离（米），默认 3；0 表示硬切换 */
+  blendMeters?: number
+  /** 过渡带允许的最大高差（米），超过则保持硬切换并告警，默认 1.5 */
+  maxBlendStep?: number
+  /** 未命中模型 / 无模型结果时的兜底表面，默认 'terrain' */
+  fallback?: 'terrain' | 'ground'
+}
+
+/** 混合贴地逐点采样诊断信息（`getClampSamples` 返回） */
+export interface RoadClampSampleInfo {
+  lng: number
+  lat: number
+  height: number
+  /** 实际来源 */
+  source: 'model' | 'terrain'
+  /** 所属控制点区间索引 */
+  segmentIndex: number
+  /** 期望来源（显式标记或 auto） */
+  desired: RoadPointClamp
+}
+
+/** 贴模型时的目标配置（可选） */
+export interface RoadModelSurfaceConfig {
+  /** 目标模型 / 3D Tileset 标识（不传表示任意场景模型） */
+  id?: string
+  /** 取高来源：scene（Cesium 深度采样，默认）/ provider（外部注入采样器） */
+  source?: 'scene' | 'provider'
+}
 
 /** 路面配置（对外只暴露这些直观项） */
 export interface RoadSurfaceConfig {
@@ -77,6 +135,10 @@ export interface RoadSurfaceConfig {
   material?: RoadSurfaceMaterial
   /** 贴地方式，默认 'terrain' */
   clamp?: RoadClampMode
+  /** 贴模型配置（clamp 为 'model' 时生效） */
+  model?: RoadModelSurfaceConfig
+  /** 混合贴地配置（clamp 为 'mixed' 时生效） */
+  mixed?: RoadMixedClampConfig
   /** 相对地形抬高量（米） */
   heightOffset?: number
   /**
@@ -152,6 +214,78 @@ export interface VehicleBindConfig {
   followCamera?: boolean | { heading?: number; pitch?: number; range?: number }
   /** 业务自定义挂载数据 */
   meta?: Record<string, unknown>
+  /**
+   * 允许路线 / 当前路线：按顺序经过的道路段；缺省等价于 `[{ roadId: 所属道路 }]`。
+   * 斜边融合产生岔路口后，用它指定车辆走主干还是支路。
+   */
+  route?: RoadRouteLeg[]
+  /** 多路线时的选择策略（一期只做 fixed） */
+  routePolicy?: 'fixed' | 'random'
+}
+
+/** 车辆路线的一段：按顺序经过的道路 */
+export interface RoadRouteLeg {
+  /** 道路 id */
+  roadId: string
+  /** 该段是否反向行走（从终点向起点） */
+  reverse?: boolean
+}
+
+/** 融合形态：端对端（直边）/ 斜边（岔路） */
+export type RoadMergeKind = 'end-to-end' | 'oblique'
+
+/** 岔路口：支路端点接入主干的位置 */
+export interface RoadJunction {
+  id: string
+  kind: 'oblique'
+  /** 主干道路 id */
+  hostRoadId: string
+  /** 主干中心线上的锚点 */
+  anchor: { lng: number; lat: number }
+  /** 锚点所在的主干控制点段索引 */
+  hostSegmentIndex: number
+  /** 距主干起点的弧长（米） */
+  hostArcLength: number
+  /** 接入的支路端点 */
+  branches: Array<{
+    roadId: string
+    end: 'start' | 'end'
+  }>
+  createdAt: string
+}
+
+/** 单次融合记录：用于「取消融合」完整还原 */
+export interface RoadFusionRecord {
+  id: string
+  kind: RoadMergeKind
+  createdAt: string
+  /** 发起融合 / 合并后存活的主路 id */
+  sourceRoadId: string
+  /** 被融合的另一条路 id */
+  targetRoadId: string
+  /** 斜边融合对应的岔路口 id */
+  junctionId?: string
+  /** 融合前两条道路的完整快照（含 points / surface / vehicles / meta） */
+  before: {
+    source: RoadState
+    target: RoadState
+  }
+  /** 端对端：被合并路是否被反转后拼接 */
+  targetReversed?: boolean
+  /** 端对端：被合并路拼在 source 之后（after）还是之前（before） */
+  mergePosition?: 'before' | 'after'
+  /** 端对端：合并后中心线上接缝距起点的里程（米） */
+  seamMeters?: number
+  /** 端对端融合时被吸收的支路挂接转移信息（取消融合时还原引用） */
+  branchTransfer?: {
+    hostRoadId: string
+    targetRoadId: string
+    previousEnd: 'start' | 'end'
+    newEnd: 'start' | 'end'
+  }
+  /** active 可用；stale 因后续编辑 / 融合已失效，不可直接取消 */
+  status: 'active' | 'stale'
+  staleReason?: string
 }
 
 /** 一条道路的可存档状态 */
@@ -166,6 +300,12 @@ export interface RoadState {
   vehicles?: VehicleBindConfig[]
   /** 业务挂载元数据 */
   meta?: Record<string, unknown>
+  /** 主干 / 合并后道路上挂载的岔路口 */
+  junctions?: RoadJunction[]
+  /** 支路记录自己接在哪个岔路口 */
+  mergeRef?: { junctionId: string; hostRoadId: string; end: 'start' | 'end' }
+  /** 融合记录（取消融合用；端对端存于存活主路，斜边存于主干路） */
+  fusionRecords?: RoadFusionRecord[]
   /** 创建时间（ISO 字符串） */
   createdAt: string
 }
@@ -189,6 +329,10 @@ export type RoadEventType =
   | 'vehicleStop'
   | 'vehicleArrive'
   | 'vehicleError'
+  | 'merge'
+  | 'unmerge'
+  | 'routeRequired'
+  | 'routeChange'
 
 /** 事件载荷（按 type 区分） */
 export type RoadEventPayload =
@@ -201,6 +345,38 @@ export type RoadEventPayload =
   | { type: 'vehicleStop'; bindingId: string; roadId: string }
   | { type: 'vehicleArrive'; bindingId: string; roadId: string }
   | { type: 'vehicleError'; bindingId: string; roadId: string; message: string }
+  | {
+      type: 'merge'
+      kind: RoadMergeKind
+      fusionId: string
+      sourceRoadId: string
+      targetRoadId: string
+      junctionId?: string
+      affectedBindings: string[]
+    }
+  | {
+      type: 'unmerge'
+      fusionId: string
+      kind: RoadMergeKind
+      restoredRoadIds: string[]
+      affectedBindings: string[]
+    }
+  | {
+      type: 'routeRequired'
+      reason: 'merge' | 'unmerge'
+      fusionId: string
+      bindings: Array<{
+        bindingId: string
+        roadId: string
+        options: RoadRouteLeg[][]
+      }>
+    }
+  | {
+      type: 'routeChange'
+      bindingId: string
+      roadId: string
+      route: RoadRouteLeg[]
+    }
 
 /** 事件处理器 */
 export type RoadEventHandler = (payload: RoadEventPayload) => void
