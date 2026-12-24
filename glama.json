@@ -1,0 +1,27 @@
+{
+  "$schema": "https://glama.ai/mcp/schemas/server.json",
+  "name": "cesium-dev-kit-mcp",
+  "displayName": "cesium-dev-kit-mcp",
+  "description": "MCP server for looking up cesium_dev_kit API docs, Cesium examples, quickstart guides, terrain plans, and twin-scene / performance diagnostics.",
+  "license": "MIT",
+  "maintainers": [
+    "dengxiaoning"
+  ],
+  "homepage": "https://github.com/dengxiaoning/cesium_dev_kit/tree/main/mcp",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dengxiaoning/cesium_dev_kit"
+  },
+  "categories": [
+    "Developer Tools",
+    "Documentation",
+    "Location Services"
+  ],
+  "keywords": [
+    "mcp",
+    "cesium",
+    "cesiumjs",
+    "cesium_dev_kit",
+    "model-context-protocol"
+  ]
+}

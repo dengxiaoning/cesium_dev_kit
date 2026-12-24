@@ -199,7 +199,7 @@ import { defaultStatic } from '../defaultStaticConf'
 import { provide } from 'vue'
 let customLoader = null
 /** 默认观察位置：泰山一带，地形起伏明显，适合演示开挖 */
-const DEFAULT_CENTER = [101.011947, 28.394003] // [117.1, 36.25]
+const DEFAULT_CENTER = [117.1, 36.25]
 
 const TDT_KEY = '7eb11c0c503429878691ac917238f87f'
 const TDT_SUBDOMAINS = ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7']
@@ -334,7 +334,10 @@ export default {
         window.THREE = THREE
       }
 
-      const { scene } = kit.threeJs.initThree({ center: DEFAULT_CENTER, threeHabit: false, fusion: 'single-context', depth: 'canvas-blit' })
+      // 地形编辑以影像判读为主：关闭 globe 的真实太阳光照，
+      // 否则夜间 / 低太阳高度角时影像会被 Lambert 漫反射压得漆黑；
+      // 同时避免本地 CesiumLab 瓦片法线噪声造成的斑驳暗块。
+      const { scene } = kit.threeJs.initThree({ center: DEFAULT_CENTER, threeHabit: false, fusion: 'single-context', depth: 'canvas-blit', enableLighting: false })
       this.scene = scene
       // 单帧循环交给 three 统一驱动：先渲染 cesium，再用同一帧的相机矩阵渲染 three
       kit.threeJs.loop(() => this.scene.update())

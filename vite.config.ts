@@ -80,7 +80,7 @@ export default ({ command, mode }: ConfigEnv): UserConfigExport => {
       proxy: {
         // 选项写法
         '/terrainData': {
-          target: 'http://localhost:9801/terrain/',
+          target: 'http://localhost:9801/terrain2/',
           changeOrigin: true,
           rewrite: (path) => path.replace(/^\/terrainData/, '')
         }
