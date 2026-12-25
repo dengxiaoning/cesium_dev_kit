@@ -55,6 +55,12 @@ kit.road.setHeightProvider((lng, lat) => kit.terrainEdit.sampleHeight(lng, lat))
 kit.road.setSurfacePicker((win) => kit.terrainEdit.pickSurface(win))
 ```
 
+> Once `setSurfacePicker` is set, the picker is authoritative: returning `null` means there is no
+> visible surface under the cursor (outside the edited region with no tiles loaded / sky). The pick
+> fails for that event (no point placed, drag ignored) instead of falling back to `scene.pickPosition`
+> or an ellipsoid intersection guess. Put any fallback inside the picker itself
+> (`terrainEdit.pickSurface` already falls back to `globe.pick`).
+
 ## Usage 1: draw and select
 
 ```ts

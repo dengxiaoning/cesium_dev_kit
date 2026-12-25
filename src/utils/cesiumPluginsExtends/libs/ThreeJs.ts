@@ -317,8 +317,10 @@ ThreeJs.prototype = {
         alpha: true,
         stencil: true,
         depth: true,
-        //对数深度必须与 Cesium 保持一致：两者公式同为 log2(1+w)/log2(far+1)，
-        //near/far 对齐后可以直接共享同一深度缓冲，无需解码/重映射
+        //对数深度必须与 Cesium 保持一致：两边都是 log2(1+w)/log2(far+1) 这一路，
+        //但 Cesium 用的是工作视锥（按可见内容收缩过）的 near/far，刻度与 three 不同；
+        //ThreeScene 挂 postRender 时会把 Cesium 的 near/far 对齐回相机视锥，之后同一份
+        //深度缓冲才能直接比较（见 _alignCesiumLogDepthFrustum）
         logarithmicDepthBuffer: cesiumScene.logarithmicDepthBuffer !== false,
         preserveDrawingBuffer: false,
         powerPreference: 'high-performance'
@@ -370,9 +372,12 @@ ThreeJs.prototype = {
 
     //深度共享的前提：单视锥。多视锥会在每个视锥之间 clearDepth，
     //帧末深度只剩最近一段（远段几何的深度已被清掉），任何深度比较都失去意义。
+    //注意：这只保证「只有一个视锥」；该视锥的 near/far 仍是 Cesium 按可见内容算出来的
+    //紧包围（与相机视锥 0.1/1e10 不同），对数深度的刻度对齐由 ThreeScene 在挂上
+    //postRender 时包装 uniformState.updateFrustum 完成（见 _alignCesiumLogDepthFrustum）。
     if (useSingleContext && depthOption !== 'none') {
       if (cesiumScene.logarithmicDepthBuffer) {
-        //log2(far/near)/log2(MAX_VALUE) < 1 => 恒为单视锥，且对数深度下没有精度损失
+        //log2(far/near)/log2(MAX_VALUE) < 1 => 恒为单视锥
         cesiumScene.logarithmicDepthFarToNearRatio = Number.MAX_VALUE
       }
       if (cesiumScene.msaaSamples > 1) {

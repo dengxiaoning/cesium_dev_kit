@@ -289,6 +289,7 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
       this._depthProbeFrames = 0
       this._depthWarned = false
       this._postRenderRemove = null
+      this._frustumPatch = null
       this._matrixScratch = {
         sceneToEcef: new Cesium.Matrix4(),
         viewLocal: new Cesium.Matrix4()
@@ -457,6 +458,73 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
       this._postRenderRemove = scene.postRender.addEventListener(() => {
         this._renderFusedFrame()
       })
+      //深度共享要求 Cesium 的对数深度与 three 用同一把尺（见方法注释）
+      if (this._depthEnabled) this._alignCesiumLogDepthFrustum()
+    }
+
+    /**
+     * 让 Cesium 的对数深度编码与 three 对齐，否则 blit 过来的深度和 three 自己的深度不可比。
+     *
+     * 两边公式同源但刻度不同：
+     * - Cesium（本仓库的 1.1xx）`czm_vertexLogDepth()` 写的是
+     *     depth = log2(w - near + 1) / log2(far - near + 1)
+     *   其中 near/far 是「本次绘制的工作视锥」——`View.updateFrustums` 按
+     *   `frustumCommands`（可见命令包围球）算出来的紧包围，每帧随视野内容变；
+     * - three 的 `logdepthbuf_vertex` 写的是 `vFragDepth = 1 + w`，
+     *   `logDepthBufFC = 2 / log2(camera.far + 1)`，即 log2(w + 1) / log2(far + 1)，
+     *   这里 far 取的是相机视锥（0.1 / 1e10）。
+     *
+     * 结果：同一个世界点，Cesium 存的深度和 three 算的深度差着好几倍（如近处工作 near=93m
+     * 时 Cesium≈0.29、three≈0.67），three 的数永远更小 → 深度测试永远赢 → three 的物体
+     * 怎么都被画在 Cesium 的模型 / 地形之上（路面在模型上「印」着，旋转视角时印的位置随视角滑动）。
+     *
+     * 修法：包装 `uniformState.updateFrustum`，把工作视锥的 near/far 暂时换回相机视锥的
+     * near/far 再同步 uniform（x/y/w 本来就由 fov/aspect 决定，不受影响；只改对数深度的刻度）。
+     * 2D 模式自己有一套 `nearToFarDistance2D` 缩放，不碰；深度共享关掉后自动恢复原样。
+     * @private
+     */
+    _alignCesiumLogDepthFrustum() {
+      if (this._frustumPatch) return this
+      const scene = this.cesiumViewer && this.cesiumViewer.scene
+      const uniformState = scene && scene.context && scene.context.uniformState
+      if (!scene || !uniformState || typeof uniformState.updateFrustum !== 'function') return this
+      if (scene.logarithmicDepthBuffer === false) return this
+      if (scene.mode === Cesium.SceneMode.SCENE2D) return this
+
+      const self = this
+      const original = uniformState.updateFrustum
+      const patched = function (this: any, frustum: any) {
+        if (!self._depthEnabled || !frustum || frustum === scene.camera.frustum) {
+          return original.call(this, frustum)
+        }
+        const cameraFrustum = scene.camera.frustum
+        const near = frustum.near
+        const far = frustum.far
+        frustum.near = cameraFrustum.near
+        frustum.far = cameraFrustum.far
+        try {
+          return original.call(this, frustum)
+        } finally {
+          frustum.near = near
+          frustum.far = far
+        }
+      }
+      uniformState.updateFrustum = patched
+      this._frustumPatch = { uniformState, original, patched }
+      return this
+    }
+
+    /**
+     * 还原对数深度视锥对齐
+     * @private
+     */
+    _restoreCesiumLogDepthFrustum() {
+      const patch = this._frustumPatch
+      if (!patch) return
+      this._frustumPatch = null
+      if (patch.uniformState.updateFrustum === patch.patched) {
+        patch.uniformState.updateFrustum = patch.original
+      }
     }
 
     /**
@@ -629,7 +697,15 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
 
     /**
      * 取本帧实际承载深度的离屏 FBO。
-     * 开启后处理时整帧画在 sceneFramebuffer，否则在 globeDepth。
+     *
+     * 按 Cesium 自己的选择顺序（Scene.js 的 executeCommands / resolveFramebuffers）：
+     * - 存在 `view.globeDepth` 时，地球 / 3D Tiles / 模型 / 实体等不透明物全都画在
+     *   `view.globeDepth.framebuffer` 里；就算开了后处理，后处理也只是读它的颜色与深度纹理
+     *   做输入，真正存深度的一直是它；
+     * - 没有 globeDepth（上下文不支持深度纹理）时，后处理开启才轮到 sceneFramebuffer。
+     *
+     * 之前优先取 sceneFramebuffer：那个 FBO 的深度恒为清屏值 1（上面一个像素都没画），
+     * blit 过来等于没有深度 → three 的物体永远画在 Cesium 的模型 / 地形之上。
      * @private
      */
     _getDepthFramebuffer() {
@@ -644,12 +720,15 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
         return null
       }
 
-      if (env && env.usePostProcess && view.sceneFramebuffer) {
-        const fb = view.sceneFramebuffer.framebuffer
+      //globeDepth 优先：不透明 pass 真正渲染的 FBO。
+      //picking 期间它的 framebuffer getter 会切到拾取用的那一套，那时不能当场景深度用。
+      const globeDepth = view.globeDepth
+      if (globeDepth && !globeDepth.picking) {
+        const fb = globeDepth.framebuffer
         if (fb && fb._framebuffer) return fb
       }
-      if (view.globeDepth && view.globeDepth.framebuffer) {
-        const fb = view.globeDepth.framebuffer
+      if (env && env.usePostProcess && view.sceneFramebuffer) {
+        const fb = view.sceneFramebuffer.framebuffer
         if (fb && fb._framebuffer) return fb
       }
       return null
@@ -813,6 +892,8 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
       if (!this._depthEnabled) return
       this._depthEnabled = false
       this.depthMode = 'none'
+      //视锥不再需要迁就 three 的深度刻度，恢复 Cesium 原生行为
+      this._restoreCesiumLogDepthFrustum()
       if (this._depthWarned) return
       this._depthWarned = true
       console.warn(
@@ -833,6 +914,8 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
       return {
         fusion: this.fusionMode,
         depth: this._depthEnabled ? this.depthMode : 'none',
+        //是否已把 Cesium 的对数深度刻度对齐到相机视锥（与 three 同尺）
+        logDepthAligned: !!this._frustumPatch,
         precision: this.precisionMode,
         webgl2: !!context.webgl2,
         frustums: scene.numberOfFrustums,
@@ -1362,6 +1445,7 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
     dispose() {
       //先摘掉 postRender 监听，否则销毁过程中 postRender 还会回调到半销毁的场景
       this._uninstallPostRender()
+      this._restoreCesiumLogDepthFrustum()
       this._frameCallbacks = []
       this._disposed = true
       ;(this as any).update = () => {}

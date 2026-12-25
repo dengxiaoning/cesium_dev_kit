@@ -460,6 +460,11 @@ export interface RoadInstance {
   /**
    * 注入外部地表拾取（如 `terrainEdit.pickSurface(windowPosition)`）。
    * 设置后绘制 / 插点优先用它取落点，能命中 three.js 编辑后的地形网格。
+   *
+   * 设置了拾取器后**以它为准**：返回 `null`（或抛错）表示光标下没有可见地表点（区域外且瓦片未加载 /
+   * 天空 / 地平线外），本次取点按失败处理（绘制不落点、拖拽不动），不会再退回 `scene.pickPosition`
+   * 或椭球求交去猜一个点——那样猜出来的点会沿视线漂到几百米外，看起来像「取点失败还乱飘」。
+   * 拾取器内部需要兜底（如 `terrainEdit.pickSurface` 自带的 `globe.pick`）请自己写在拾取器里。
    * @param picker - 拾取器，第二个参数为当前拾取贴地方式（`model` / `mixed` 时可优先命中模型表面）；`null` 表示清除
    */
   setSurfacePicker(picker: RoadSurfacePicker | null): void
@@ -5028,18 +5033,28 @@ export function createRoadModule(): RoadConstructor {
       if (typeof cached === 'number' && Number.isFinite(cached)) return cached
 
       const { models, tilesets } = this._collectSceneSurfacePrimitives()
-      if (!models.length && !tilesets.length) return undefined
+      const plausible = (h: any): h is number => {
+        if (typeof h !== 'number' || !Number.isFinite(h)) return false
+        if (typeof terrainH === 'number' && Number.isFinite(terrainH)) {
+          // 与地表差出 2km 一定是伪值（远平面 / 兜底填充）
+          return Math.abs(h - terrainH) <= 2000
+        }
+        return h > -1000 && h < 10000
+      }
+      // 场景里既没有 glTF 模型也没有 3D Tiles：CPU 求交无从下手，允许退回 Cesium 场景深度采样
+      // （旧行为：scene.sampleHeight → scene.getHeight(..., CLAMP_TO_3D_TILE)）。
+      // 只在「一个模型都没有」时才走这一步——只要场景里有模型，sampleHeight 按屏幕深度取值，
+      // 镜头一转就可能把地面点采成模型顶面高（旋转后整条路偏离模型就是这么来的），不能当兜底。
+      if (!models.length && !tilesets.length) {
+        const legacy = this._sampleLegacySceneHeight(lng, lat, plausible)
+        if (legacy === undefined) return undefined
+        if (this._sceneSurfaceCache.size > 60000) this._sceneSurfaceCache.clear()
+        this._sceneSurfaceCache.set(cacheKey, legacy)
+        return legacy
+      }
       let terrain = terrainH
       if (typeof terrain !== 'number' || !Number.isFinite(terrain)) {
         terrain = this._sampleTerrainHeight(lng, lat)
-      }
-      const plausible = (h: any): h is number => {
-        if (typeof h !== 'number' || !Number.isFinite(h)) return false
-        if (typeof terrain === 'number' && Number.isFinite(terrain)) {
-          // 与地表差出 2km 一定是伪值（远平面 / 兜底填充）
-          return Math.abs(h - terrain) <= 2000
-        }
-        return h > -1000 && h < 10000
       }
 
       let found: number | undefined
@@ -5118,6 +5133,47 @@ export function createRoadModule(): RoadConstructor {
       if (this._sceneSurfaceCache.size > 60000) this._sceneSurfaceCache.clear()
       this._sceneSurfaceCache.set(cacheKey, found)
       return found
+    }
+
+    /**
+     * 旧版「贴模型」兜底：场景里没有可 CPU 求交的对象（无 glTF 模型、无 3D Tiles）时，
+     * 退回 Cesium 场景深度缓冲采样：先 `scene.sampleHeight`（需 sampleHeightSupported !== false），
+     * 再 `scene.getHeight(carto, CLAMP_TO_3D_TILE)`；两者都过值域校验才认。
+     * @returns 命中高程；不可信 / 取不到返回 undefined
+     * @private
+     */
+    private _sampleLegacySceneHeight(
+      lng: number,
+      lat: number,
+      plausible: (h: any) => h is number
+    ): number | undefined {
+      const Cesium: any = this._Cesium
+      const scene: any = this._viewer?.scene
+      if (!scene || !Cesium?.Cartographic?.fromDegrees) return undefined
+      let carto: any
+      try {
+        carto = Cesium.Cartographic.fromDegrees(lng, lat)
+      } catch {
+        return undefined
+      }
+      if (scene.sampleHeightSupported !== false && typeof scene.sampleHeight === 'function') {
+        try {
+          const h = scene.sampleHeight(carto)
+          if (plausible(h)) return h
+        } catch (err) {
+          reportError(err, { scope: 'Road.modelSceneSample' })
+        }
+      }
+      if (typeof scene.getHeight === 'function') {
+        try {
+          const ref = Cesium.HeightReference?.CLAMP_TO_3D_TILE ?? 3
+          const h = scene.getHeight(carto, ref)
+          if (plausible(h)) return h
+        } catch (err) {
+          reportError(err, { scope: 'Road.modelSceneGetHeight' })
+        }
+      }
+      return undefined
     }
 
     /** 清空场景 3D 表面采样缓存（地表 / 模型变化后调用） @private */
@@ -6232,6 +6288,11 @@ export function createRoadModule(): RoadConstructor {
         } catch (err) {
           reportError(err, { scope: 'Road.surfacePicker' })
         }
+        // 外部拾取器返回 null（或抛错）= 光标下取不到可见地表（编辑区外且瓦片没加载 / 天空 / 地平线外）。
+        // 这里必须当作「取点失败」直接返回 null，不能继续往下兜底：下面的 scene.pickPosition 会读到
+        // 深度缓冲伪值，ellipsoid 兜底则给出 h=0 的椭球交点——比地面低一千多米，而路面按真实地表高程画出来，
+        // 落点就沿视线滑到几百米开外（也就是「取点失败还乱漂」）。宁可这一下不落点，也不放一个假点。
+        return null
       }
       // 0.5 贴模型 / 混合贴地：优先深度拾取直接命中 3D Tiles / glTF Model 表面
       if (

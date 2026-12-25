@@ -6,6 +6,40 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.16.2 - 2026-12-25
+
+### 修复（Fixed）
+
+- 修复贴模型道路（`clamp: 'model'` / `'mixed'`）的高程采样：
+  
+  - 场景里有 glTF 模型或 3D Tiles 时，只用与视角无关的 CPU 射线求交采样模型 / 瓦片表面，
+    不再用 Cesium 屏幕深度 `scene.sampleHeight` 兜底——那个值按屏幕深度取值，镜头一转
+    就可能把地面点采成模型顶面高，整条路跟着偏离模型。
+  - 场景里既没有 glTF 模型也没有 3D Tiles 时（CPU 求交无从下手），保留旧行为：先
+    `scene.sampleHeight`，再 `scene.getHeight(carto, CLAMP_TO_3D_TILE)`，两者都要通过值域校验
+    （与地表高差不超过 2km）才认。
+- 修复道路绘制时「取点失败还会漂」：`setSurfacePicker` 设置后以拾取器为准，返回 `null` 即本次取点失败。
+  
+  - 拾取器返回 `null` 或抛错，表示光标下取不到可见地表（编辑区外且瓦片未加载 / 天空 / 地平线外）：
+    这一次取点直接按失败处理（绘制不落点、拖拽不动），不再退回 `scene.pickPosition`
+    （会读到深度缓冲伪值）或椭球求交（`h = 0` 的假点，比真实地表低一千多米，落点沿视线飘到几百米外）。
+  - 需要兜底请在拾取器内部自己写（`terrainEdit.pickSurface` 自带的 `globe.pick` 兜底保持不变）。
+  - `guides/road.zh.md` / `guides/road.en.md` 补充了这条语义说明，`tests/road.test.ts` 增加对应用例。
+- 修复 `fusion: 'single-context'` + `depth: 'canvas-blit'` 下 three 内容永远盖在 Cesium 模型 / 地形上
+  （贴地物看起来「印」在模型表面，旋转视角时贴着模型滑动）：深度共享此前并未真正生效。
+  
+  - 深度来源改为 `view.globeDepth.framebuffer`——Cesium 不透明物（地球 / 3D Tiles / 模型 / 实体）
+    真正写入深度的 FBO（picking 期间不用它）；之前优先取 `sceneFramebuffer`，那张 FBO 的深度恒为
+    清屏值 1，blit 过来等于没有深度。仅在没有 globeDepth 且开启后处理时才退回它。
+  - 对齐两边的对数深度刻度：Cesium 用按可见内容每帧收紧的「工作视锥」near/far，three 用相机视锥
+    （0.1 / 1e10），同一个世界点算出的深度值差几倍，three 永远更近。现在挂 postRender 时会包装
+    `uniformState.updateFrustum`，把工作视锥的 near/far 临时换成相机视锥再同步 uniform（用完即还原；
+    2D 模式、关闭对数深度时跳过），`_disableDepth()` / `dispose()` 时恢复原生实现。
+  - `getFusionStatus()` 新增 `logDepthAligned`，用于确认刻度是否已对齐。
+  - 想让 three 内容保持「永远画在最上层」的旧表现，传 `depth: 'none'` 即可。
+  - `guides/cesium-three-fusion.zh.md` / `.en.md` 更新了深度来源、刻度对齐与排查说明，
+    新增 `tests/threeDepthShare.test.ts`。
+
 ## 1.16.1 - 2026-12-25
 
 ### 修复（Fixed）

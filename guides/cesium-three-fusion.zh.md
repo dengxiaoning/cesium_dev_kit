@@ -53,11 +53,21 @@ kit.threeJs.loop(() => {
 | `depth` | `'canvas-blit'`（仅 single-context） | 把 Cesium 的深度 blit 到画布，让物体既能被地形遮挡、也能遮挡地形 |
 | `precision` | `'double'` | 在 float64 中合成视图矩阵、只降一次精度；`'legacy'` 还原旧实现 |
 
-## 它自动做了两件事
+## 它自动做了四件事
 
 1. 把 `scene.logarithmicDepthFarToNearRatio` 抬到单视锥——多视锥会在帧中清深度，
    帧末只剩最近一段有深度；
-2. 跳过旧方案里用于「伪造遮挡」的 ECEF 模拟球。
+2. 每帧把 Cesium **真正承载深度的 FBO**（`view.globeDepth.framebuffer`，即地球 / 3D Tiles /
+   模型 / 实体等不透明物真正写入深度的那张；没有 globeDepth 时才是后处理开启后的
+   `sceneFramebuffer`）的深度 blit 到画布，再画 three。**不是** `sceneFramebuffer`——
+   那个 FBO 的深度恒为清屏值 1，blit 过来等于没有深度，three 的物体永远盖在模型上；
+3. 对齐两边的**对数深度刻度**。两边公式同源但刻度不同：Cesium 用「工作视锥」的 near/far
+   （`View.updateFrustums` 按可见内容算出来的紧包围，每帧随视野变），three 用相机视锥的
+   near/far（0.1 / 1e10）。同一个世界点两边算出的深度值差好几倍，three 的数永远更小 →
+   深度测试永远赢。所以挂上 postRender 时会包装 `uniformState.updateFrustum`，把工作视锥的
+   near/far 临时换成相机视锥的再同步 uniform（用完立刻还原，不影响剔除）；`_disableDepth()`
+   或 `dispose()` 时还原原生函数。
+4. 跳过旧方案里用于「伪造遮挡」的 ECEF 模拟球。
 
 ## 边界条件（务必读完）
 
@@ -94,9 +104,22 @@ const r = kit.threeJs.renderer
 
 ```ts
 const status = kit.threeJs.getFusionStatus()
-// 返回：视锥数量、对数深度开关、MSAA 采样数、当前深度来源
+// 返回：视锥数量、对数深度开关、MSAA 采样数、当前深度来源、刻度是否对齐
 console.log(status)
 ```
+
+重点看三个字段：
+
+- `depth`：`'canvas-blit'` 才在共享深度；变成 `'none'` 说明被降级了（控制台会打印原因：
+  没有 WebGL2 / blit 连续失败 / 开了 OIT / 找不到承载深度的 FBO）；
+- `logDepthAligned`：`true` 表示已经把 Cesium 的对数深度刻度对齐到相机视锥。
+  如果是 `false` 而 `depth` 还是 `'canvas-blit'`，检查是否 2D 模式或
+  `scene.logarithmicDepthBuffer === false`（这两种情况不做对齐）；
+- `globeDepth`：`true` 表示 `view.globeDepth` 存在，深度来源是它；为 `false` 时只有
+  开了后处理才会退到 `sceneFramebuffer`。
+
+自查思路：如果 three 的物体**永远**画在模型 / 地形之上、旋转视角时像「印」在模型表面
+随视角滑动，基本就是深度值不可比——按上面两条核对 `depth` 与 `logDepthAligned`。
 
 ## 完整示例
 

@@ -52,6 +52,10 @@ kit.road.setHeightProvider((lng, lat) => kit.terrainEdit.sampleHeight(lng, lat))
 kit.road.setSurfacePicker((win) => kit.terrainEdit.pickSurface(win))
 ```
 
+> `setSurfacePicker` 设置后以拾取器为准：返回 `null` 表示光标下取不到可见地表（区域外且瓦片没加载 / 天空），
+> 这一次取点直接按失败处理（不落点 / 不拖动），不会再退回 `scene.pickPosition` 或椭球求交猜点。
+> 需要兜底请写在拾取器里（`terrainEdit.pickSurface` 自身已经带 `globe.pick` 兜底）。
+
 ## 用法一：绘制与选中
 
 ```ts

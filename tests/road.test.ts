@@ -1238,6 +1238,26 @@ describe('Road M2 沿程绑定', () => {
     road.destroy()
   })
 
+  it('setSurfacePicker 返回 null 视为取点失败：不再退回 pickPosition / 椭球交点乱猜一个假点', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    // 场景深度拾取即便能返回结果，外部拾取器已经说「光标下没有可见地表」，就不能再兜底猜点
+    const pickPosition = vi.fn(() => ({ longitude: 104.1, latitude: 30.2, height: 0 }))
+    ;(viewer.scene as any).pickPosition = pickPosition
+    const road: any = new Road(viewer, Cesium)
+    road.setSurfacePicker(() => null)
+    expect(road._pickLngLat({ x: 10, y: 10 })).toBeNull()
+    expect(road._pickLngLat({ x: 10, y: 10 }, 'mixed')).toBeNull()
+    expect(road._pickLngLat({ x: 10, y: 10 }, 'terrain')).toBeNull()
+    expect(pickPosition).not.toHaveBeenCalled()
+    // 拾取器抛错同样按取点失败处理，不往外抛
+    road.setSurfacePicker(() => {
+      throw new Error('boom')
+    })
+    expect(road._pickLngLat({ x: 10, y: 10 }, 'mixed')).toBeNull()
+    road.destroy()
+  })
+
   it('exportJson 输出可解析的道路状态', () => {
     const road: any = new Road(makeViewer(), makeCesium())
     road.applyState([VALID_ROAD])

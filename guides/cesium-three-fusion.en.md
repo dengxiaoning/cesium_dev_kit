@@ -56,11 +56,26 @@ kit.threeJs.loop(() => {
 | `depth` | `'canvas-blit'` (single-context only) | Blits Cesium's depth onto the canvas so objects can be occluded by, and occlude, the terrain |
 | `precision` | `'double'` | Composes the view matrix in float64 and drops precision once; `'legacy'` restores the old path |
 
-## It does two things automatically
+## It does four things automatically
 
 1. Raises `scene.logarithmicDepthFarToNearRatio` to force a single frustum — multiple
    frustums clear depth between passes, leaving only the nearest slab;
-2. Skips the ECEF "fake occluder" spheres used by the old approach.
+2. Each frame it blits the FBO that **actually holds Cesium's depth** —
+   `view.globeDepth.framebuffer`, where the globe / 3D Tiles / models / entities write their
+   depth; only when there is no globeDepth (and post-processing is on) does it fall back to
+   `sceneFramebuffer`. **Not** `sceneFramebuffer` by default: its depth is always the clear
+   value 1, so blitting it means no depth at all and every three object draws on top of the
+   models;
+3. Aligns the **logarithmic depth scale** of the two sides. The formulas match but the scale
+   doesn't: Cesium uses the "working frustum" near/far (a tight bound computed by
+   `View.updateFrustums` from visible commands, changing every frame), while three uses its
+   camera frustum near/far (0.1 / 1e10). The same world point encodes to depth values several
+   times apart, three's is always smaller, so depth test always passes for three. Therefore
+   when postRender is installed it wraps `uniformState.updateFrustum` to temporarily swap
+   the working frustum's near/far for the camera frustum's before syncing uniforms (restored
+   immediately after, so culling is untouched). The original is restored on `_disableDepth()`
+   or `dispose()`.
+4. Skips the ECEF "fake occluder" spheres used by the old approach.
 
 ## Caveats (read before shipping)
 
@@ -99,9 +114,24 @@ In single-context mode it shares Cesium's canvas and GL context, so:
 
 ```ts
 const status = kit.threeJs.getFusionStatus()
-// reports frustum count, logarithmic depth, MSAA samples and the current depth source
+// reports frustum count, logarithmic depth, MSAA samples, current depth source and scale alignment
 console.log(status)
 ```
+
+Watch three fields:
+
+- `depth`: depth sharing is active only while it is `'canvas-blit'`. If it becomes `'none'`
+  the fallback kicked in (the console logs why: no WebGL2 / repeated blit failures / OIT on /
+  no FBO holding depth);
+- `logDepthAligned`: `true` means Cesium's log-depth scale has been aligned to the camera
+  frustum. If it is `false` while `depth` is still `'canvas-blit'`, check for 2D mode or
+  `scene.logarithmicDepthBuffer === false` (both skip the alignment);
+- `globeDepth`: `true` means `view.globeDepth` exists and is the depth source; when `false`,
+  only post-processing enabled lets it fall back to `sceneFramebuffer`.
+
+Rule of thumb: if three objects **always** draw on top of models / terrain and seem "printed"
+onto a model surface that slides as you orbit, the depth values are out of scale — check
+`depth` and `logDepthAligned` as above.
 
 ## Full example
 
