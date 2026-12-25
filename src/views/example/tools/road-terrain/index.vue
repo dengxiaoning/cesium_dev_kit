@@ -472,8 +472,14 @@ export default defineComponent({
       strokeHandler: null as Cesium.ScreenSpaceEventHandler | null,
       /** 相机停稳（moveEnd）监听：用来在镜头换 LOD 后重贴道路 */
       cameraSettleHandler: null as (() => void) | null,
+      /** 地形瓦片加载进度监听：瓦片精化完（remaining=0）后按新 LOD 重贴道路 */
+      tileProgressHandler: null as ((remaining: number) => void) | null,
       /** 重贴道路的防抖定时器（连续缩放时只算最后一次） */
       roadResampleTimer: 0,
+      /** 待执行的重采样是否来自瓦片精化 / 建区补贴（不受镜头位移阈值限制） */
+      roadResampleForce: false,
+      /** 上次真正重采样时的相机位姿：仅旋转镜头 / 微小平移时跳过，避免无谓卡顿 */
+      lastResampleView: null as { lng: number; lat: number; height: number } | null,
       /** 重建后延时补贴路面的定时器集合，卸载时统一清掉 */
       roadFollowTimers: [] as number[],
       /** 地形瓦片渲染出错后是否已退回 0 高程平面（只退一次） */
@@ -551,6 +557,16 @@ export default defineComponent({
       this.viewer.camera.moveEnd.removeEventListener(this.cameraSettleHandler)
     }
     this.cameraSettleHandler = null
+    if (this.tileProgressHandler && this.viewer) {
+      try {
+        this.viewer.scene.globe.tileLoadProgressEvent.removeEventListener(
+          this.tileProgressHandler
+        )
+      } catch (err) {
+        /* 忽略取消监听失败 */
+      }
+    }
+    this.tileProgressHandler = null
     this.bindings = []
     if (this.viewer && this.renderErrorHandler) {
       this.viewer.scene.renderError.removeEventListener(this.renderErrorHandler)
@@ -738,8 +754,8 @@ export default defineComponent({
 
       // 两个关键注入：高程来源 + 地表拾取都指向地形编辑器，而不是 Cesium 的原生地形
       this.applyTerrainBindings()
-      // 刻意不在 camera.moveEnd 里重贴路面：缩放时 LOD 每变一次就重取几千个
-      // 高程点，既卡又让路面跟着抖。路面只在地形真正被编辑 / 重建时重算。
+      // 镜头换 LOD / 瓦片精化完成后的重贴见 bindTerrainSettle()：带镜头位移阈值 +
+      // 600ms 防抖，只有确实换了 LOD 才清缓存重采样，原地旋转不会卡。
 
       kit.road.on('create', (payload) => {
         this.drawing = false
@@ -836,6 +852,9 @@ export default defineComponent({
 
       await this.buildArea()
       this.focusArea()
+      // 镜头停稳 / 瓦片精化完成后按当前 LOD 重贴道路（避免路面被精化后的地形盖住）
+      this.bindTerrainSettle()
+      this.lastResampleView = this.currentResampleView()
       // 在初始视角中心放一块 foundation.glb 测试台，方便验证 clamp: 'model' 贴模型表面
       this.addFoundationModel()
       this.ready = true
@@ -916,12 +935,15 @@ export default defineComponent({
     /** 把道路的高程 / 拾取接到地形编辑器上；可重复调用，等价于「按当前地形重算」 */
     applyTerrainBindings() {
       if (!this.kit) return
-      // 路面离地抬量：近景（缩放到几百米）时路面三角面与地形瓦片深度打架，
-      // 路面会被地形啃成虚线甚至整段消失（用户反馈「缩放后路面带消失」）。
-      // 抬 0.35m 视觉上察觉不到，却能让路面稳定压在地表之上。
+      // 路面离地抬量：近景时路面三角面与 Cesium 地形瓦片 / 模型表面深度打架，
+// 抬 0.35m 视觉上察觉不到，却能保证路面稳定压在地表之上（RoadThree 还会再加
+// ROAD_SURFACE_LIFT 0.3m）。同时把 surfaceLift 声明到 heightProvider.lift，
+// 让贴地守卫把它算作已有净空，避免重复补抬把缓坡抬出肿块。
       const surfaceLift = 0.35
-      // 复用同一个 options 对象：`sampleHeight` 只读不写，省掉每次调用的对象分配
-      const sampleOpts = { fallback: 'none' as const }
+      // 复用同一个 options 对象：`sampleHeight` 只读不写，省掉每次调用的对象分配。
+      // `surface: 'mesh'`：编辑地形渲染出来的是按对角线切分的三角网格，双线性取高
+      // 在陡台阶 / 坑壁格内会比三角面低近 1 m，路面会被网格顶穿（「道路陷进编辑后的地形」）。
+      const sampleOpts = { fallback: 'none' as const, surface: 'mesh' as const }
       // 两个关键注入：高程来源 + 地表拾取都指向地形编辑器，而不是 Cesium 的原生地形
       // key 用整数拼串（Math.round(lng*1e6)）代替 toFixed(6)：拖拽时每帧要查几千次，
       // 两次 toFixed + 模板串是这里最大的一笔纯开销；精度仍是 1e-6°（≈0.1 m），与原来一致。
@@ -954,6 +976,7 @@ export default defineComponent({
       // 告诉道路：落在编辑区格网里的点取高是纯内存插值（便宜），道路对区内顶点
       // 必须逐个取真值，不能隔站线性插值 —— 否则刷出来的陡坎 / 坑底落在两站之间
       // 的那一段路面会悬空或埋土（「部分点漂移」）。区外仍走 200 点采样预算。
+      heightProvider.lift = surfaceLift
       heightProvider.coversRegion = (lng: number, lat: number) => {
         for (const region of this.regions) {
           const b = region.bounds
@@ -964,6 +987,12 @@ export default defineComponent({
             lat >= b.minLat &&
             lat <= b.maxLat
           ) {
+            // 包围盒内还要看掩膜是否真的可见：没刷过的格子屏幕上是 Cesium 原生
+            // 卫星地形，若也按编辑区细分 / 做贴地守卫，会把原生坡面抬出肿块。
+            const te: any = this.terrainEdit
+            if (te && typeof te.maskVisibilityAt === 'function') {
+              if (te.maskVisibilityAt(lng, lat) < 0.02) continue
+            }
             return true
           }
         }
@@ -1103,29 +1132,90 @@ export default defineComponent({
      * 远景粗、近景细，同一经纬度能差十几米。滚轮缩放到新层级后不重贴，就会看到
      * 路面悬在地面上一截；重建到新地点后尤其明显（新地点的瓦片是刚加载的）。
      *
-     * 触发点用 `camera.moveEnd`（滚轮、拖拽、flyTo 结束都会抛），而不是瓦片进度：
-     * 实测 tileLoadProgressEvent 在连续缩放时长期停在几十个待加载，等不到 0。
+     * 触发点两条互补：
+     * - `camera.moveEnd`（滚轮、拖拽、flyTo 结束都会抛）——镜头停稳后请求重采样，
+     *   但仅当高度 / 位置变化确实会换 LOD 时才真正执行（原地旋转、微小平移跳过）；
+     * - `globe.tileLoadProgressEvent` 归零——瓦片队列清空说明地形 LOD 已细到位，
+     *   此时即便相机没动也要强制重贴（用户画完路后瓦片继续精化，路面会被精化后的
+     *   地形盖住，看着像「沉进地下」）。
      */
     bindTerrainSettle() {
       const camera = this.viewer?.camera
+      const globe = this.viewer?.scene?.globe as any
       if (!camera) return
       if (this.cameraSettleHandler) {
         camera.moveEnd.removeEventListener(this.cameraSettleHandler)
       }
-      this.cameraSettleHandler = () => this.scheduleRoadResample()
+      this.cameraSettleHandler = () => this.scheduleRoadResample(false)
       camera.moveEnd.addEventListener(this.cameraSettleHandler)
+      if (
+        globe?.tileLoadProgressEvent &&
+        typeof globe.tileLoadProgressEvent.addEventListener === 'function'
+      ) {
+        if (this.tileProgressHandler) {
+          try {
+            globe.tileLoadProgressEvent.removeEventListener(this.tileProgressHandler)
+          } catch (err) {
+            /* 忽略 */
+          }
+        }
+        this.tileProgressHandler = (remaining: number) => {
+          if (remaining === 0) this.scheduleRoadResample(true)
+        }
+        globe.tileLoadProgressEvent.addEventListener(this.tileProgressHandler)
+      }
     },
 
-    /** 防抖后重贴道路；正在建区 / 画路时不打扰 */
-    scheduleRoadResample() {
+    /** 当前相机位姿（经纬度 + 高度） */
+    currentResampleView(): { lng: number; lat: number; height: number } | null {
+      const camera = this.viewer?.camera
+      const carto = camera?.positionCartographic
+      if (!carto) return null
+      return {
+        lng: Cesium.Math.toDegrees(carto.longitude),
+        lat: Cesium.Math.toDegrees(carto.latitude),
+        height: carto.height
+      }
+    },
+
+    /** 相机是否发生了会改变地形 LOD 的变化（高度明显变化，或水平位移超过视高一定比例） */
+    cameraResampleChanged(): boolean {
+      const prev = this.lastResampleView
+      const cur = this.currentResampleView()
+      if (!cur) return true
+      if (!prev) return true
+      const prevH = Math.max(1, prev.height)
+      if (Math.abs(cur.height - prev.height) / prevH > 0.12) return true
+      const dLat = (cur.lat - prev.lat) * 111320
+      const dLng =
+        (cur.lng - prev.lng) * 111320 * Math.cos((cur.lat * Math.PI) / 180)
+      return Math.hypot(dLat, dLng) > Math.max(120, prevH * 0.18)
+    },
+
+    /**
+     * 防抖后按当前可见地表重贴道路；正在建区 / 画路时不打扰。
+     * `force=true`（瓦片精化完成 / 建区补贴采样）无视镜头位移阈值直接重采样。
+     */
+    scheduleRoadResample(force = false) {
       if (!this.roads.length || this.loading || this.drawing) return
+      if (force) this.roadResampleForce = true
       if (this.roadResampleTimer) window.clearTimeout(this.roadResampleTimer)
       // 留 600 ms 让这一批瓦片精化完，再按新的 LOD 取样
       this.roadResampleTimer = window.setTimeout(() => {
         this.roadResampleTimer = 0
+        const forced = this.roadResampleForce
+        this.roadResampleForce = false
         if (!this.roads.length || this.loading || this.drawing) return
+        if (!forced && !this.cameraResampleChanged()) return
+        // 关键：先作废道路高程缓存，再调用 applyTerrainBindings()。
+        // heightProvider 优先命中 roadHeightCache，而缓存里存的是上一个 LOD 下取到的
+        // 地形高度（未编辑格子 / 区域外来自 globe.getHeight，会随瓦片精化变化）；
+        // 不清理的话 setHeightProvider 重建几何时拿到的还是旧高度，道路永远「没重贴」，
+        // 精化后的地形一抬高就把路面盖住 —— 用户反馈的「道路贴地进入了地下」。
+        this.roadHeightCache.clear()
         // 只重取高程，不动选中态和面板上的其他状态
         this.applyTerrainBindings()
+        this.lastResampleView = this.currentResampleView()
       }, 600)
     },
 
@@ -1135,7 +1225,7 @@ export default defineComponent({
         this.roadFollowTimers = this.roadFollowTimers.filter(
           (item) => item !== timer
         )
-        this.scheduleRoadResample()
+        this.scheduleRoadResample(true)
       }, delay)
       this.roadFollowTimers.push(timer)
     },

@@ -6,6 +6,19 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.16.3 - 2026-12-25
+
+### 修复（Fixed）
+
+- 修复道路与多区域编辑地形贴合相关的一系列问题：
+  
+  - V 型交叉融合缝隙：`clipBranchBandToHost` 增加导流带圆角并只向主干走廊内收，避免锐角岔口露出宽楔形草地。
+  - 编辑地形取高与观察贴合：`TerrainEdit.sampleHeight` 支持 `surface: 'mesh'`（与渲染网格同对角线并扣减下沉/缝合量），新增 `maskVisibilityAt` 区分可见编辑区与包围盒内透明区域；可见区渐隐混合取 `max(渲染地形, 编辑高度)`，并统一掩膜 alpha 阈值。
+  - 道路贴地守卫：新增 `roadTerrainGuard`，逐三角面采样地表、按三角面内最大高差抬升路面；扣除 RoadThree 的 `ROAD_SURFACE_LIFT` 渲染抬升，按站横向取齐并沿纵向膨胀+加权平滑抬升量，同时平滑左右边线横坡抖动，避免路面被地形压住以及坡道上出现肿块、一段宽一段窄。
+  - 示例页与渲染：道路带支持左/中/右三列三角化，混合贴地及编辑区边界高程缓存随地形更新正确失效；示例页保留 `surfaceLift = 0.35` 的离地净空并通过 `RoadHeightProvider.lift` 传入道路，贴地守卫将其计入 `renderLift`（与 `ROAD_SURFACE_LIFT` 合计 0.65m）后再计算补抬量，既避免缓坡与编辑区边界穿模，也不会重复补抬鼓包。
+  - 编辑区路带横坡与混合贴地模型边界：编辑区边线横坡限幅保持 ±3m 横坡 / 6m 高差，避免路带沿格网斜边大幅侧倾显得宽厚；混合贴地「模型 ↔ 地形」来源切换段按 2m 细分、整条横断面统一按中心点判来源，模型边沿处全宽切换且条带保持满宽，不再在模型边上收窄或折断。
+  - 补充/更新 `junctionClip`、`road`、`roadThree`、`terrainSampleHeight`、`terrainVisibleFit` 及新增 `roadTerrainGuard` 单元测试。
+
 ## 1.16.2 - 2026-12-25
 
 ### 修复（Fixed）

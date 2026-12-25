@@ -85,6 +85,24 @@ describe('RoadThreeLayer.setRoad 顶点清洗（路面带整条消失加固）',
     expect(span(posAfter)).toBeGreaterThan(span(posBefore))
   })
 
+it('传入中间列时按左-中-右三列三角化，中间顶点高程生效', () => {
+    const layer = makeLayer()
+    const left = base.map((p) => ({ ...p, height: p.height - 1 }))
+    const right = base.map((p) => ({ ...p, height: p.height - 1 }))
+    const mid = base.map((p) => ({ ...p, height: p.height + 2 }))
+    const ok = layer.setRoad('rm', { points: base, width: 12, left, right, mid })
+    expect(ok).toBe(true)
+    const pos = meshPositions(layer, 'rm')
+    // 每段 2 个四边形 × 2 个三角 × 3 顶点 = 12 个顶点
+    expect(pos.length).toBe((base.length - 1) * 12 * 3)
+    expect(Array.from(pos).every((v) => Number.isFinite(v))).toBe(true)
+    // 中间列顶点的高度（+ 路面抬升 0.3）确实写进了几何
+    const zs = []
+    for (let i = 2; i < pos.length; i += 3) zs.push(pos[i])
+    expect(zs.some((v) => Math.abs(v - 1002.3) < 1e-3)).toBe(true)
+    expect(zs.some((v) => Math.abs(v - 1007.3) < 1e-3)).toBe(true)
+  })
+
 })
 
 describe('RoadThreeLayer.updateVehiclePath 原地替换路径', () => {

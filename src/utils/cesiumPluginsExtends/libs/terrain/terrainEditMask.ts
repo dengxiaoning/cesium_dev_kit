@@ -119,9 +119,130 @@ function simplifyRing(ring: Array<[number, number]>): Array<[number, number]> {
     const next = ring[(i + 1) % n]
     const cross =
       (cur[0] - prev[0]) * (next[1] - cur[1]) - (cur[1] - prev[1]) * (next[0] - cur[0])
-    if (cross !== 0) out.push(cur)
+    if (Math.abs(cross) > 1e-9) out.push(cur)
   }
   return out.length >= 3 ? out : ring
+}
+
+/**
+ * 沿标量场的等值线追踪闭合环（Marching Squares）。
+ *
+ * 旧实现直接沿 `clipCells` 的格子外边界描洞，只走横平竖直的格边 —— 洞边必然
+ * 是一个格子一个格子的 90° 锯齿。这里改成对顶点距离场取半格等值线：跨格边时按
+ * 线性插值给出任意位置，斜边 / 拐角会被削成 45° 斜切，边界不再是一块块方齿。
+ *
+ * @param fieldAt - 顶点场值访问器（行/列可越界，越界由调用方返回大值）
+ * @param level - 等值线阈值
+ */
+export function traceContourRings(
+  fieldAt: (r: number, c: number) => number,
+  level: number,
+  r0: number,
+  r1: number,
+  c0: number,
+  c1: number
+): Array<Array<[number, number]>> {
+  const keyOf = (p: [number, number]) => `${Math.round(p[0] * 1e5)}:${Math.round(p[1] * 1e5)}`
+  const pts = new Map<string, [number, number]>()
+  const outgoing = new Map<string, string[]>()
+  const addSegment = (a: [number, number], b: [number, number]) => {
+    const ka = keyOf(a)
+    const kb = keyOf(b)
+    if (ka === kb) return
+    if (!pts.has(ka)) pts.set(ka, a)
+    if (!pts.has(kb)) pts.set(kb, b)
+    const la = outgoing.get(ka)
+    if (la) la.push(kb)
+    else outgoing.set(ka, [kb])
+    const lb = outgoing.get(kb)
+    if (lb) lb.push(ka)
+    else outgoing.set(kb, [ka])
+  }
+  const interp = (v0: number, v1: number): number => {
+    const dv = v1 - v0
+    if (Math.abs(dv) < 1e-12) return 0.5
+    const t = (level - v0) / dv
+    return t < 0 ? 0 : t > 1 ? 1 : t
+  }
+
+  for (let r = r0; r <= r1; r++) {
+    for (let c = c0; c <= c1; c++) {
+      const tl = fieldAt(r, c)
+      const tr = fieldAt(r, c + 1)
+      const br = fieldAt(r + 1, c + 1)
+      const bl = fieldAt(r + 1, c)
+      const itl = tl <= level
+      const itr = tr <= level
+      const ibr = br <= level
+      const ibl = bl <= level
+      const insideCount = (itl ? 1 : 0) + (itr ? 1 : 0) + (ibr ? 1 : 0) + (ibl ? 1 : 0)
+      if (insideCount === 0 || insideCount === 4) continue
+      // 边的编号：0 上、1 右、2 下、3 左；同一条公共边两端取值顺序固定，
+      // 相邻格算出的插值点坐标逐位一致，串环时能按 key 无缝接上。
+      const edgePoint = (e: number): [number, number] => {
+        if (e === 0) return [c + interp(tl, tr), r]
+        if (e === 1) return [c + 1, r + interp(tr, br)]
+        if (e === 2) return [c + interp(bl, br), r + 1]
+        return [c, r + interp(tl, bl)]
+      }
+      if (insideCount === 2) {
+        const edges: number[] = []
+        if (itl !== itr) edges.push(0)
+        if (itr !== ibr) edges.push(1)
+        if (ibl !== ibr) edges.push(2)
+        if (itl !== ibl) edges.push(3)
+        if (edges.length === 2) addSegment(edgePoint(edges[0]), edgePoint(edges[1]))
+        continue
+      }
+      // 鞍点（对角两内两外）：按格心均值决定走「连内角」还是「连外角」
+      const centerInside = (tl + tr + br + bl) / 4 <= level
+      const corners: Array<[boolean, number, number]> = [
+        [itl, 0, 3],
+        [itr, 0, 1],
+        [ibr, 1, 2],
+        [ibl, 2, 3]
+      ]
+      for (const [inside, eA, eB] of corners) {
+        if (inside === centerInside) continue
+        addSegment(edgePoint(eA), edgePoint(eB))
+      }
+    }
+  }
+
+  const rings: Array<Array<[number, number]>> = []
+  const maxSteps = 8 * (Math.abs(r1 - r0) + 2) * (Math.abs(c1 - c0) + 2) + 64
+  while (true) {
+    let start: string | null = null
+    for (const [k, list] of outgoing) {
+      if (list.length) {
+        start = k
+        break
+      }
+    }
+    if (start == null) break
+    const startList = outgoing.get(start)!
+    let cur = start
+    let next = startList.pop() as string
+    const ring: Array<[number, number]> = [pts.get(cur)!]
+    let closed = false
+    let steps = 0
+    while (steps++ < maxSteps) {
+      const nextList = outgoing.get(next)
+      if (!nextList) break
+      const rev = nextList.indexOf(cur)
+      if (rev >= 0) nextList.splice(rev, 1)
+      if (next === start) {
+        closed = true
+        break
+      }
+      ring.push(pts.get(next)!)
+      if (!nextList.length) break
+      cur = next
+      next = nextList.pop() as string
+    }
+    if (closed && ring.length >= 3) rings.push(simplifyRing(ring))
+  }
+  return rings
 }
 
 /**
@@ -427,8 +548,16 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
 
   // 4. 洞口：四角都在「平台再内缩 inset 格」以内的格，且避开块边界羽化带。
   //    内缩是为了让洞边一定压在 alpha=1 的区域里，渐隐带底下仍保留真实地形。
+  //
+  //    洞环不再沿格子外边界直角描边（那会形成一格一个方齿的锯齿），而是在距离场
+  //    上取「limit + 半格」的等值线：边界落在格内任意位置、拐角被斜切成 45°，
+  //    同时等值线仍完全落在 dist ≤ pad 的实心平台里（相邻格距离最多差 1 格），
+  //    洞边依然是 alpha=1，不会透空。inset=0 时无法再外扩半格（会碰渐隐带），
+  //    保留旧的格边追踪。
   let clipCount = 0
+  let usedAttempt = inset
   for (let attempt = inset; attempt >= 0 && !clipCount; attempt--) {
+    usedAttempt = attempt
     for (let r = cRow0; r <= cRow1; r++) {
       const from = r * segments + cCol0
       clipCells.fill(0, from, from + (cCol1 - cCol0) + 1)
@@ -450,15 +579,33 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
     }
   }
 
+  let rings: Array<Array<[number, number]>> = []
+  if (clipCount) {
+    if (usedAttempt >= 1) {
+      const level = pad - usedAttempt + 0.5
+      const fieldAt = (r: number, c: number): number => {
+        if (r < 0 || c < 0 || r > segments || c > segments) return INF
+        const i = r * stride + c
+        if (!insideAt(i)) return INF
+        if (margin > 0 && (r < margin || c < margin || r > segments - margin || c > segments - margin)) {
+          return INF
+        }
+        return dist[i]
+      }
+      rings = traceContourRings(fieldAt, level, cRow0, cRow1, cCol0, cCol1)
+    }
+    if (!rings.length) {
+      rings = traceMaskRings(clipCells, segments, { minR: cRow0, maxR: cRow1, minC: cCol0, maxC: cCol1 })
+    }
+  }
+
   return {
     alpha,
     active: true,
     range: { minR: Math.max(0, minR), maxR, minC: Math.max(0, minC), maxC },
     cells,
     clipCells,
-    rings: clipCount
-      ? traceMaskRings(clipCells, segments, { minR: cRow0, maxR: cRow1, minC: cCol0, maxC: cCol1 })
-      : [],
+    rings,
     buffers
   }
 }

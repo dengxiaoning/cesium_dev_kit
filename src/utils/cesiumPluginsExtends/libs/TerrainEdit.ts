@@ -28,6 +28,7 @@ import {
   relaxThinRidges,
   resolveWaterLevel,
   sampleGridHeight,
+  sampleGridMeshHeight,
   terrainStats,
   terrainVertexColor
 } from './terrain/terrainGrid'
@@ -850,6 +851,16 @@ export interface TerrainHeightField {
 export type TerrainSurfaceSampleMode = 'bilinear' | 'max'
 
 /**
+ * 格内高度插值口径（`sampleHeight()` 的 `surface` 选项）。
+ *
+ * - `'bilinear'`（默认）：双线性插值，与格网顶点高程场一致（导出 / 统计 / 真值都按它）；
+ * - `'mesh'`：按渲染三角网格的分片平面插值（与屏幕上看到的编辑地表逐点一致）。
+ *   贴地道路 / 模型要压住渲染出来的三角面时用这个 —— 陡台阶上双线性与三角面
+ *   最多能差近 1 m，用双线性取高路面会被网格三角面顶穿。
+ */
+export type TerrainSurfaceInterpolation = 'bilinear' | 'mesh'
+
+/**
  * 多区域下「这一笔写哪几块」的路由方式（`strokeAt` / `beginStroke` 的 `options.mode`）。
  *
  * - `'active'`（默认）：只写活动区域。老代码不传 options 时走的就是这条路，与单区域版本完全一致；
@@ -877,6 +888,12 @@ export interface TerrainStrokeOptions {
 export interface TerrainSampleHeightOptions {
   /** 取高方式，默认 `bilinear`（与网格顶点插值结果一致） */
   mode?: TerrainSurfaceSampleMode
+  /**
+   * 格内高度插值口径，默认 `'bilinear'`（双线性，与高度场真值一致）。
+   * 传 `'mesh'` 时按渲染三角网格的同一套对角线做分片平面插值，结果与屏幕上的
+   * 编辑地表严格一致；贴地物体（道路等）用它取高，才不会被网格三角面穿插。
+   */
+  surface?: TerrainSurfaceInterpolation
   /**
    * 采样半径（米），默认 0（只取中心点）。
    *
@@ -1616,6 +1633,20 @@ export interface TerrainEditInstance {
   ): number | null
 
   /**
+   * 取某个经纬度处编辑地表的**掩膜可见度**（0–1，1 表示完全显示编辑网格，
+   * 0 表示该处完全透明、屏幕上仍是 Cesium 原生地形）。
+   *
+   * 用于区分「编辑后的地形」与「编辑区包围盒内但没刷过的原生地形」：例如
+   * 道路只在 `>= TERRAIN_MASK_ALPHA_TEST` 的可见编辑区内做逐点细分与贴地守卫，
+   * 透明区继续走原生取样，避免把卫星坡面也按编辑网格口径处理。
+   *
+   * @param lng - 经度（度）
+   * @param lat - 纬度（度）
+   * @returns 掩膜可见度 0–1；多点区域按落点路由到上层可见区域
+   */
+  maskVisibilityAt(lng: number, lat: number): number
+
+  /**
    * 把一个 three 对象钉在编辑后的地形表面上，并在地形变化后自动重新贴地。
    *
    * 解决的就是「挖完坑模型还悬在坑口 / 堆完土模型被埋掉」这件事：
@@ -1949,6 +1980,8 @@ export function createTerrainEditModule() {
   const EDIT_EPS = 0.05
   /** 拾取时块面「透明到什么程度就算没命中」 */
   const PICK_SHOWN_MIN = 0.02
+  /** 地表材质 alphaTest 阈值：掩膜 alpha 低于它时片元被丢弃（不画、也不写深度），与 `_makeSurfaceMaterial` 保持一致 */
+  const TERRAIN_MASK_ALPHA_TEST = 0.02
   /** 编辑区出现后，外圈再保持不透明的一格数（保证裁剪洞边被完全盖住） */
   const EDIT_PLATEAU_CELLS = 1
   /**
@@ -2240,6 +2273,8 @@ export function createTerrainEditModule() {
     this._editCells = null
     this._editClipBounds = null
     this._editClipRings = null
+    // 洞环的格坐标版本（[col, row]）：`_followVisibleBlend` 判「这点底下原地形有没有被挖掉」用
+    this._editClipRingsGrid = null
     this._editClipSig = 0
     // 上一次重建裁剪集合的时间（拖拽期限流用，见 CLIP_REFRESH_MS）
     this._lastClipAt = 0
@@ -5780,7 +5815,7 @@ export function createTerrainEditModule() {
         map: tex,
         vertexColors: true,
         transparent: true,
-        alphaTest: 0.02,
+        alphaTest: TERRAIN_MASK_ALPHA_TEST,
         depthWrite: true,
         polygonOffset: true,
         polygonOffsetFactor: -1,
@@ -5919,7 +5954,7 @@ export function createTerrainEditModule() {
       this._staticMat = new THREE.MeshBasicMaterial({
         vertexColors: true,
         transparent: true,
-        alphaTest: 0.02,
+        alphaTest: TERRAIN_MASK_ALPHA_TEST,
         depthWrite: true,
         // 与活动区域同样的多边形偏移：两块块面接缝处才不会互相扎穿
         polygonOffset: true,
@@ -6101,6 +6136,7 @@ export function createTerrainEditModule() {
         this._editCells = null
         this._editClipBounds = null
         this._editClipRings = null
+        this._editClipRingsGrid = null
         this._updateEditMaskTexture(alpha, grid.stride)
         this._writeEditAlpha(geometry)
         return this
@@ -6146,6 +6182,7 @@ export function createTerrainEditModule() {
       if (!mask.active) {
         this._editClipBounds = null
         this._editClipRings = null
+        this._editClipRingsGrid = null
         this._syncTerrainClip()
         return this
       }
@@ -6161,6 +6198,7 @@ export function createTerrainEditModule() {
         if (lngLat.length >= 3) rings.push(lngLat)
       }
       this._editClipRings = rings.length ? rings : null
+      this._editClipRingsGrid = mask.rings && mask.rings.length ? mask.rings : null
       this._editClipBounds = mask.range
         ? {
             minLng: b.minLng + mask.range.minC * dLng,
@@ -7324,7 +7362,7 @@ export function createTerrainEditModule() {
         forceSinglePass: true,
         // 未编辑区域的 alpha 由 aEdit 顶点属性压到 0；alphaTest 把这些片元直接丢弃，
         // 既不写深度也不盖住底下的真实地球影像。编辑区域 alpha=1，正常参与深度测试。
-        alphaTest: 0.02,
+        alphaTest: TERRAIN_MASK_ALPHA_TEST,
         // **必须参与深度测试**：块面是 DoubleSide + 一整块网格，关掉深度测试之后，
         // 三角形只能按索引顺序互相覆盖 —— 坑的**远处内壁**排在后面，会整片糊到坑底
         // 和坑口上，一个几十米深的坑就渲染成「立在原地的一根带竖条纹的圆柱」。
@@ -10804,18 +10842,19 @@ export function createTerrainEditModule() {
       lng: number,
       lat: number,
       fallback: 'rendered' | 'none' = 'rendered',
-      regionId?: string
+      regionId?: string,
+      surface: TerrainSurfaceInterpolation = 'bilinear'
     ): number | null {
       const grid: TerrainGrid | null = this._grid
       // 指定区域：只认这一块（它的格网；找不到 / 没有格网就走兜底）
       if (regionId != null && regionId !== '') {
         const record: TerrainRegion | null = this._regions.get(regionId)
         if (record && record.grid) {
-          if (record.grid === grid) return this._sampleActiveGrid(lng, lat, fallback)
-          return this._sampleStaticGrid(record.grid, lng, lat, fallback, this._views.get(record.id))
+          if (record.grid === grid) return this._sampleActiveGrid(lng, lat, fallback, surface)
+          return this._sampleStaticGrid(record.grid, lng, lat, fallback, this._views.get(record.id), surface)
         }
         if (!record && regionId === (this._regionId || DEFAULT_REGION_ID) && grid) {
-          return this._sampleActiveGrid(lng, lat, fallback)
+          return this._sampleActiveGrid(lng, lat, fallback, surface)
         }
         return fallback === 'none' ? null : this._sampleRenderedHeight(lng, lat)
       }
@@ -10824,18 +10863,21 @@ export function createTerrainEditModule() {
         const hits: TerrainRegion[] = this._recordsAt(lng, lat, true)
         const top: TerrainRegion | null = hits.length ? hits[hits.length - 1] : null
         if (top && top.grid) {
-          if (top.grid === grid) return this._sampleActiveGrid(lng, lat, fallback)
-          return this._sampleStaticGrid(top.grid, lng, lat, fallback, this._views.get(top.id))
+          if (top.grid === grid) return this._sampleActiveGrid(lng, lat, fallback, surface)
+          return this._sampleStaticGrid(top.grid, lng, lat, fallback, this._views.get(top.id), surface)
         }
       }
       // 没命中任何区域多边形：先按旧行为在活动格网（含 6% 外扩容差带）里采样 ——
       // 老版本格网范围内一律返回格网高度，这里必须保持一致，否则边缘一圈的取值会变
       if (grid) {
-        const height = sampleGridHeight(grid, lng, lat, {
+        const sampleFn = surface === 'mesh' ? sampleGridMeshHeight : sampleGridHeight
+        const height = sampleFn(grid, lng, lat, {
           sink: this._sinkDepth || 0,
           stitch: this._stitch
         })
-        if (height != null) return this._followVisibleBlend(grid, lng, lat, height, this._editAlpha)
+        if (height != null) {
+          return this._followVisibleBlend(grid, lng, lat, height, this._editAlpha, this._editClipRingsGrid)
+        }
       }
       // 格网外 / 还没圈定范围：退回真实地形。它读的是当前 LOD，
       // 会随视角变（同一座山能差一两米），只适合当兜底，不能当编辑后的基准面。
@@ -10852,11 +10894,13 @@ export function createTerrainEditModule() {
       this: TerrainEditInstance & Record<string, any>,
       lng: number,
       lat: number,
-      fallback: 'rendered' | 'none'
+      fallback: 'rendered' | 'none',
+      surface: TerrainSurfaceInterpolation = 'bilinear'
     ): number | null {
       const grid: TerrainGrid | null = this._grid
       if (!grid) return fallback === 'none' ? null : this._sampleRenderedHeight(lng, lat)
-      const height = sampleGridHeight(grid, lng, lat, {
+      const sampleFn = surface === 'mesh' ? sampleGridMeshHeight : sampleGridHeight
+      const height = sampleFn(grid, lng, lat, {
         sink: this._sinkDepth || 0,
         stitch: this._stitch
       })
@@ -10866,7 +10910,14 @@ export function createTerrainEditModule() {
         return this._sampleRenderedHeight(lng, lat)
       }
       if (this._followVisible && this._areaMode) {
-        return this._followVisibleBlend(grid, lng, lat, height, this._editAlpha)
+        return this._followVisibleBlend(
+          grid,
+          lng,
+          lat,
+          height,
+          this._editAlpha,
+          this._editClipRingsGrid
+        )
       }
       return height
     },
@@ -10882,25 +10933,72 @@ export function createTerrainEditModule() {
       lng: number,
       lat: number,
       fallback: 'rendered' | 'none',
-      view?: any
+      view?: any,
+      surface: TerrainSurfaceInterpolation = 'bilinear'
     ): number | null {
       if (!grid) return fallback === 'none' ? null : this._sampleRenderedHeight(lng, lat)
-      const height = sampleGridHeight(grid, lng, lat)
+      const sampleFn = surface === 'mesh' ? sampleGridMeshHeight : sampleGridHeight
+      const height = sampleFn(grid, lng, lat)
       if (height == null) {
         if (fallback === 'none') return null
         return this._sampleRenderedHeight(lng, lat)
       }
       const alpha: Float32Array | null = view && view.alpha ? view.alpha : null
       if (alpha) {
-        const shown = this._gridAlphaAt(grid, alpha, lng, lat)
-        if (shown < 0.999) return this._followVisibleBlend(grid, lng, lat, height, alpha)
+        return this._followVisibleBlend(grid, lng, lat, height, alpha, view.clipRings)
       }
       return height
     },
 
     /**
-     * 「看得见的那层地表」插值：透明处取渲染地形、半透明过渡带按掩膜比例插值。
-     * 只在 `followVisible` 打开时生效（默认关闭 = 返回真值）。
+     * 格坐标点（lng/lat）是否落在某个洞口环内（射线法，支持多个环）。
+     * @private
+     */
+    _pointInGridRings(
+      this: TerrainEditInstance & Record<string, any>,
+      grid: TerrainGrid,
+      rings: any,
+      lng: number,
+      lat: number
+    ): boolean {
+      if (!Array.isArray(rings) || !rings.length) return false
+      const b = grid.bounds
+      const dLng = grid.dLng > 0 ? grid.dLng : 1e-9
+      const dLat = grid.dLat > 0 ? grid.dLat : 1e-9
+      const x = (lng - b.minLng) / dLng
+      const y = (lat - b.minLat) / dLat
+      for (const ring of rings) {
+        if (!Array.isArray(ring) || ring.length < 3) continue
+        let inside = false
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+          const xi = Number(ring[i]?.[0])
+          const yi = Number(ring[i]?.[1])
+          const xj = Number(ring[j]?.[0])
+          const yj = Number(ring[j]?.[1])
+          if (!Number.isFinite(xi) || !Number.isFinite(yi) || !Number.isFinite(xj) || !Number.isFinite(yj)) {
+            continue
+          }
+          const intersects =
+            yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi
+          if (intersects) inside = !inside
+        }
+        if (inside) return true
+      }
+      return false
+    },
+
+    /**
+     * 「看得见的那层地表」高度：洞里只有编辑网格；洞外原地形还在，挖方时它比
+     * 网格高、会挡在网格前面，所以取两层里更高的那层（不是按 alpha 插值的中间值）。
+     *
+     * 洞环（`clipRings`，格坐标）必须参与判断：掩膜平台（alpha=1）比裁剪洞
+     * 多外扩一圈，那一圈上原地形并没有被挖掉。以前只看 alpha——`shown >= 0.999`
+     * 一律返回编辑网格高度——挖方时这一圈里原地形比网格高、真实可见的是原地形，
+     * 道路 / 贴地守卫却拿到更低的网格高度，沿编辑区边缘走到这里就会陷到原地形
+     * 底下去（「道路在编辑区边界被地形压住」）。
+     *
+     * 没有洞环信息时（旧调用 / 单测）退回原逻辑。掩膜低于 alphaTest 阈值时片元
+     * 被丢弃，只有渲染地形可见。
      * @private
      */
     _followVisibleBlend(
@@ -10909,16 +11007,27 @@ export function createTerrainEditModule() {
       lng: number,
       lat: number,
       height: number,
-      alpha: Float32Array | null
+      alpha: Float32Array | null,
+      clipRings?: any
     ): number {
       if (!this._followVisible) return height
-      // 活动区域只对 `area` 模式做插值（旧行为）；静态区域传进来的 alpha 只有它自己那份
       const shown = this._gridAlphaAt(grid, alpha, lng, lat)
-      if (shown >= 0.999) return height
+      if (shown < TERRAIN_MASK_ALPHA_TEST) {
+        const rendered = this._sampleRenderedHeight(lng, lat)
+        return rendered != null ? rendered : height
+      }
+      const hasRings = Array.isArray(clipRings) && clipRings.length > 0
+      if (hasRings) {
+        // 洞内：原地形已经被 clippingPolygons 挖掉，再高也不可见 —— 只能是编辑网格
+        if (this._pointInGridRings(grid, clipRings, lng, lat)) return height
+        // 洞外（含 alpha=1 的平台外圈 / 渐隐带）：原地形与网格同时在画，可见的是更高那层
+      } else if (shown >= 0.999) {
+        return height
+      }
       const rendered = this._sampleRenderedHeight(lng, lat)
       const base = sampleGridHeight(grid, lng, lat, { height: grid.base })
       if (rendered != null && base != null && Math.abs(rendered - base) <= SEAM_TRUST_GAP) {
-        return rendered + (height - rendered) * shown
+        return Math.max(rendered, height)
       }
       return height
     },
@@ -10928,8 +11037,10 @@ export function createTerrainEditModule() {
      *
      * 默认返回的是**编辑后的真值**（导出的高度场、挖填方统计都以它为准）。
      * 建区域时传了 `followVisible: true` 时改为「屏幕上看得见的那层地表」：
-     * 没刷过的格子返回当前渲染地形高度，半透明过渡带按掩膜比例插值。
-     * 道路 / 贴地模型要跟着可见地形走，就用后一种语义。
+     * 没刷过的格子返回当前渲染地形高度，半透明过渡带取编辑网格与原地形里看得见的
+     * 那一层（更高的那层，见 `_followVisibleBlend`）。
+     * 道路 / 贴地模型要跟着可见地形走，就用后一种语义；再传 `surface: 'mesh'`
+     * 可以让取高与渲染三角网格逐点一致，避免被三角面顶穿。
      * @function
      */
     sampleHeight(
@@ -10942,6 +11053,8 @@ export function createTerrainEditModule() {
       const mode: TerrainSurfaceSampleMode =
         options && options.mode === 'max' ? 'max' : 'bilinear'
       const footprint = Math.max(0, Number(options && options.footprint) || 0)
+      const surface: TerrainSurfaceInterpolation =
+        options && options.surface === 'mesh' ? 'mesh' : 'bilinear'
       const fallback: 'rendered' | 'none' =
         options && options.fallback === 'none' ? 'none' : 'rendered'
       // 指定区域：多区域下从某一块取高；不传则按落点路由到 zIndex 最高的可见区域
@@ -10949,7 +11062,7 @@ export function createTerrainEditModule() {
         options && typeof options.regionId === 'string' && options.regionId
           ? options.regionId
           : undefined
-      const center = this._sampleSurfaceOnce(lng, lat, fallback, regionId)
+      const center = this._sampleSurfaceOnce(lng, lat, fallback, regionId, surface)
       if (!footprint) return center
 
       // 环绕采样：中心 + 8 个方向。台阶 / 坑壁是高度突变面，单点采样会让宽底座模型
@@ -10973,12 +11086,38 @@ export function createTerrainEditModule() {
             lng + Math.cos(angle) * dLng,
             lat + Math.sin(angle) * dLat,
             fallback,
-            regionId
+            regionId,
+            surface
           )
         )
       }
       if (!count) return null
       return mode === 'max' ? max : sum / count
+    },
+
+    /**
+     * 取该点编辑掩膜的可见度（0–1）；多点区域按落点路由到上层可见区域。
+     * 与 `_sampleSurfaceOnce` 的区域选择规则保持一致。
+     * @function
+     */
+    maskVisibilityAt(
+      this: TerrainEditInstance & Record<string, any>,
+      lng: number,
+      lat: number
+    ): number {
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) return 0
+      const grid: TerrainGrid | null = this._grid
+      if (grid && this._regions.size) {
+        const hits: TerrainRegion[] = this._recordsAt(lng, lat, true)
+        const top: TerrainRegion | null = hits.length ? hits[hits.length - 1] : null
+        if (top && top.grid) {
+          if (top.grid === grid) return this._gridAlphaAt(grid, this._editAlpha, lng, lat)
+          const view: any = this._views.get(top.id)
+          const alpha: Float32Array | null = view && view.alpha ? view.alpha : null
+          return this._gridAlphaAt(top.grid, alpha, lng, lat)
+        }
+      }
+      return this._gridAlphaAt(grid, this._editAlpha, lng, lat)
     },
 
     /**

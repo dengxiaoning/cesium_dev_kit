@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   sampleGridHeight,
+  sampleGridMeshHeight,
   type TerrainGrid
 } from '../src/utils/cesiumPluginsExtends/libs/terrain/terrainGrid'
 
@@ -99,5 +100,41 @@ describe('sampleGridHeight', () => {
     }
     const grid = makeGrid(heights, 3)
     expect(sampleGridHeight(grid, 0.01, 0.01)).toBeCloseTo(30, 6)
+  })
+})
+
+describe('sampleGridMeshHeight', () => {
+  it('顶点处与高度场一致，格内按渲染网格对角线 b–c 分片线性插值', () => {
+    // a=0, b=10, c=10, d=0：四角呈棋盘状，双线性会给出 3.75，三角网格是 5
+    const grid = makeGrid([0, 10, 10, 0])
+    expect(sampleGridMeshHeight(grid, 0, 0)).toBeCloseTo(0, 6)
+    expect(sampleGridMeshHeight(grid, 0.01, 0)).toBeCloseTo(10, 6)
+    expect(sampleGridMeshHeight(grid, 0, 0.01)).toBeCloseTo(10, 6)
+    expect(sampleGridMeshHeight(grid, 0.01, 0.01)).toBeCloseTo(0, 6)
+    // a 侧三角面 (a, b, c)：tx=ty=0.25 → 0 + 0.25*10 + 0.25*10 = 5
+    expect(sampleGridMeshHeight(grid, 0.0025, 0.0025)).toBeCloseTo(5, 6)
+    expect(sampleGridHeight(grid, 0.0025, 0.0025)).toBeCloseTo(3.75, 6)
+    // d 侧三角面 (b, c, d)：tx=ty=0.75 → 5
+    expect(sampleGridMeshHeight(grid, 0.0075, 0.0075)).toBeCloseTo(5, 6)
+    expect(sampleGridHeight(grid, 0.0075, 0.0075)).toBeCloseTo(3.75, 6)
+    // 对角线上两片三角面连续：tx=0.75, ty=0.25 → 10
+    expect(sampleGridMeshHeight(grid, 0.0075, 0.0025)).toBeCloseTo(10, 6)
+    expect(sampleGridMeshHeight(grid, 0.0025, 0.0075)).toBeCloseTo(10, 6)
+  })
+
+  it('落在格网外返回 null', () => {
+    const grid = makeGrid([0, 10, 10, 0])
+    expect(sampleGridMeshHeight(grid, -0.0001, 0.005)).toBeNull()
+    expect(sampleGridMeshHeight(grid, 0.005, 0.0101)).toBeNull()
+  })
+
+  it('sink / stitch 按与顶点一致的方式扣减', () => {
+    const grid = makeGrid([0, 10, 10, 0])
+    // a 侧中心三角面高度 5（不是双线性的 3.75）
+    expect(sampleGridMeshHeight(grid, 0.0025, 0.0025, { sink: 2 })).toBeCloseTo(3, 6)
+    // stitch 同心棋盘：减去 2
+    const stitch = new Float32Array([2, 2, 2, 2])
+    expect(sampleGridMeshHeight(grid, 0.0025, 0.0025, { stitch })).toBeCloseTo(3, 6)
+    expect(sampleGridMeshHeight(grid, 0.0025, 0.0025, { stitch: new Float32Array([2]) })).toBeCloseTo(5, 6)
   })
 })

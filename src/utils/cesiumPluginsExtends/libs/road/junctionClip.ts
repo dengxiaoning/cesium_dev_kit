@@ -16,6 +16,18 @@ const METER_PER_DEG_LAT = 111_320
 const HOST_EDGE_EXTEND_METERS = 300
 /** 走廊判定容差（米）：避免浮点误差把边界点判成走廊内 */
 const CORRIDOR_EPS = 1e-4
+/** V 型路口导流带圆角：支路内边线离主干路缘的缝宽不超过该值时完全贴回主干路缘（米） */
+const GORE_FILL_FULL_METERS = 3
+/** 导流带圆角：缝宽达到该值时圆角渐隐、回到支路原边线（米） */
+const GORE_FILL_END_METERS = 7
+
+/** 导流带圆角权重：缝宽 ≤ FULL 为 1（贴主干路缘），≥ END 为 0（原边线），中间 smoothstep */
+function goreFillWeight(gap: number): number {
+  if (!(gap > GORE_FILL_FULL_METERS)) return 1
+  if (gap >= GORE_FILL_END_METERS) return 0
+  const t = (gap - GORE_FILL_FULL_METERS) / (GORE_FILL_END_METERS - GORE_FILL_FULL_METERS)
+  return 1 - t * t * (3 - 2 * t)
+}
 
 interface Vec2 {
   x: number
@@ -407,6 +419,38 @@ export function clipBranchBandToHost(input: RoadBandClipInput): RoadBandClipResu
     pairs.push({ left: clonePoint(left[i]), right: clonePoint(right[i]) })
   }
   if (pairs.length < 2) return fallbackInput(input)
+
+  // 6) V 型路口导流带圆角：支路离开主干后，靠主干一侧的边线与主干路缘会立刻张开成
+  //    一条很长的楔形草缝（夹角越小越长）。在贴近路口的一小段内，把这条内边线平滑地
+  //    向主干路缘收拢（自然缝宽 ≤ GORE_FILL_FULL 时完全贴合主干路缘，≤ GORE_FILL_END
+  //    时按 smoothstep 渐变回原边线），形成一段向两端都渐隐的导流岛圆角：
+  //    - 不再从路口尖角起就是一条大缝；
+  //    - 最大外扩只有几米且两端平滑过渡，不会像整段向路缘展开那样「多出一大块路面」。
+  for (const pair of pairs) {
+    const lLocal = proj.toLocal(pair.left)
+    const rLocal = proj.toLocal(pair.right)
+    const lDist = distanceToPolyline(lLocal, hostCenterV).dist
+    const rDist = distanceToPolyline(rLocal, hostCenterV).dist
+    const innerOnLeft = lDist <= rDist
+    const inner = innerOnLeft ? pair.left : pair.right
+    const innerLocal = innerOnLeft ? lLocal : rLocal
+    const gap = Math.min(lDist, rDist) - hostHalfWidth
+    // 过渡区扇形截面本来已经压在主干路缘内（gap < 0），不用再动
+    if (gap <= 0) continue
+    if (gap >= GORE_FILL_END_METERS) continue
+    const nearEdge = distanceToPolyline(innerLocal, boundaryV)
+    const edgePoint = samplePolylineAt(boundary, nearEdge.index + nearEdge.t)
+    const target = insetToHost(edgePoint)
+    const fill = goreFillWeight(gap)
+    if (fill <= 1e-6) continue
+    const next: RoadLngLat = {
+      lng: inner.lng + (target.lng - inner.lng) * fill,
+      lat: inner.lat + (target.lat - inner.lat) * fill,
+      height: finiteHeight(inner) + (finiteHeight(target) - finiteHeight(inner)) * fill
+    }
+    if (innerOnLeft) pair.left = next
+    else pair.right = next
+  }
 
   const outPoints: RoadLngLat[] = pairs.map((pair) => ({
     lng: (pair.left.lng + pair.right.lng) / 2,

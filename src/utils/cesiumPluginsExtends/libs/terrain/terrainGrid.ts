@@ -495,6 +495,65 @@ export function sampleGridHeight(
   return h
 }
 
+/**
+ * 取格网上任意一点**渲染三角网格**的高度（与屏幕上看到的地表完全一致）。
+ *
+ * 和 `sampleGridHeight()` 的双线性插值不同：编辑地形的渲染网格是按每个格的对角线
+ * `b–c` 切成两个三角面（`(a, c, b)` 与 `(b, c, d)`，见 `TerrainEdit._rebuildCore`），
+ * 格内是分片平面而不是双曲面。双线性与三角面在四角高差呈棋盘状时最大能差出
+ * 约 1/4 的棋盘振幅（几十米格网、陡台阶上可达近 1 m）——贴地道路用双线性取高，
+ * 路面就会被渲染出来的三角面顶穿（「道路陷进编辑后的地形」）。
+ *
+ * 这里按渲染网格的同一套对角线做插值，`stitch` / `sink` 的扣减顺序与顶点一致，
+ * 返回值就是三角网格表面上该点的高度；格网外同样返回 `null`。
+ */
+export function sampleGridMeshHeight(
+  grid: TerrainGrid,
+  lng: number,
+  lat: number,
+  options: { height?: Float32Array; sink?: number; stitch?: Float32Array | null } = {}
+): number | null {
+  const b = grid.bounds
+  if (!(lng >= b.minLng && lng <= b.maxLng && lat >= b.minLat && lat <= b.maxLat)) return null
+  const segments = grid.segments
+  if (segments < 1) return null
+  const stride = grid.stride
+  const heights = options.height || grid.current
+  const fx = ((lng - b.minLng) / (b.maxLng - b.minLng)) * segments
+  const fy = ((lat - b.minLat) / (b.maxLat - b.minLat)) * segments
+  const col = Math.max(0, Math.min(segments - 1, Math.floor(fx)))
+  const row = Math.max(0, Math.min(segments - 1, Math.floor(fy)))
+  const tx = Math.max(0, Math.min(1, fx - col))
+  const ty = Math.max(0, Math.min(1, fy - row))
+  const i00 = row * stride + col
+  const i01 = i00 + 1
+  const i10 = i00 + stride
+  const i11 = i10 + 1
+  // 对角线 b–c（tx + ty = 1）把格分成两个三角面：a 侧 (i00, i01, i10)、d 侧 (i01, i10, i11)
+  const ha = heights[i00]
+  const hb = heights[i01]
+  const hc = heights[i10]
+  const hd = heights[i11]
+  let h =
+    tx + ty <= 1
+      ? ha + tx * (hb - ha) + ty * (hc - ha)
+      : hd + (1 - tx) * (hc - hd) + (1 - ty) * (hb - hd)
+  const stitch = options.stitch
+  if (stitch && stitch.length === grid.vertexCount) {
+    const sa = stitch[i00]
+    const sb = stitch[i01]
+    const sc = stitch[i10]
+    const sd = stitch[i11]
+    h -=
+      tx + ty <= 1
+        ? sa + tx * (sb - sa) + ty * (sc - sa)
+        : sd + (1 - tx) * (sc - sd) + (1 - ty) * (sb - sd)
+  }
+  const sink = options.sink
+  if (sink) h -= sink
+  return h
+}
+
 /** 内圈平均高度，作为「平整」的默认目标高度 */
 export function innerAverageHeight(grid: TerrainGrid, heights: Float32Array): number {
   let sum = 0

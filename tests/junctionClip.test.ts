@@ -130,6 +130,43 @@ describe('junctionClip 纯函数', () => {
     }
   })
 
+  it('V 型锐角接入：路口附近内边线贴主干路缘形成导流圆角，远端恢复正常路宽', () => {
+    const host = hostStraight(6)
+    // 约 30° 小夹角岔路：自然楔形缝会一路张开
+    const center = line([0, 0], [90, 52], 4, 60)
+    const res = clipBranchBandToHost(branchInput(center, 6, host))
+    expect(res.clipped).toBe(true)
+    const gaps = res.points.map((_, i) => {
+      const l = distToHostCenter(res.left[i], host.center)
+      const r = distToHostCenter(res.right[i], host.center)
+      return Math.min(l, r) - 6
+    })
+    // 靠近路口的若干截面内边线完整贴回主干路缘（仅 0.6m 接缝重叠）
+    expect(gaps[0]).toBeLessThan(0.05)
+    expect(gaps[1]).toBeLessThan(0.05)
+    expect(gaps[2]).toBeLessThan(0.05)
+    // 远端圆角渐隐，内边线回到自然位置（正常路宽 12m，内边线离主干中心远大于 12m）
+    const lastGap = gaps[gaps.length - 1]
+    expect(lastGap).toBeGreaterThan(12)
+    // 圆角段缝宽单调不减且平滑（无折返/阶跃）
+    for (let i = 1; i < gaps.length; i++) {
+      expect(gaps[i]).toBeGreaterThanOrEqual(gaps[i - 1] - 0.05)
+    }
+    // 任意截面中心线仍在主干走廊之外（除了首截面接缝）
+    for (const p of res.points.slice(1)) {
+      expect(distToHostCenter(p, host.center)).toBeGreaterThanOrEqual(6 - 0.7)
+    }
+    // 圆角渐隐之后两侧边点保持真实路宽（圆角段只贴边/向外扩，不把路变窄）
+    for (let i = 0; i < res.points.length; i++) {
+      if (gaps[i] < 7) continue
+      const lx = (res.left[i].lng - REF_LNG) / LNG_PER_M
+      const ly = (res.left[i].lat - REF_LAT) / LAT_PER_M
+      const rx = (res.right[i].lng - REF_LNG) / LNG_PER_M
+      const ry = (res.right[i].lat - REF_LAT) / LAT_PER_M
+      expect(Math.hypot(lx - rx, ly - ry)).toBeGreaterThanOrEqual(12 - 0.5)
+    }
+  })
+
   it('钝角接入同样裁切成功', () => {
     const host = hostStraight(6)
     const center = line([0, 0], [-60, 50], 8, 60)

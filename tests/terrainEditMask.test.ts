@@ -117,7 +117,7 @@ describe('buildEditMask', () => {
     }
   })
 
-  it('洞口环组成的多边形面积与洞格数量一致', () => {
+  it('洞口环为半格等值线：包住全部洞格、拐角斜切，且仍压在 alpha=1 区域里', () => {
     const grid = flatGrid(40)
     sinkCellBlock(grid, 10, 20, 14, 16, 30)
     const mask = buildEditMask({ ...grid, padCells: 3, fadeCells: 2, clipInsetCells: 1 })
@@ -132,7 +132,51 @@ describe('buildEditMask', () => {
       }
       area += Math.abs(sum) / 2
     }
-    expect(Math.abs(area - hollow)).toBeLessThan(1e-6 + hollow * 0.01)
+    // 等值线比洞格整体外扩半格：面积应大于洞格总面积，但不会超过「外扩一圈」的量
+    expect(area).toBeGreaterThan(hollow)
+    expect(area - hollow).toBeLessThanOrEqual(2 * Math.sqrt(hollow) + 2)
+    // 拐角不再是直角方齿：环上必须有落在格内的非整数坐标（45° 斜切）
+    expect(
+      mask.rings.some((ring) =>
+        ring.some(
+          ([x, y]) =>
+            Math.abs(x - Math.round(x)) > 1e-6 || Math.abs(y - Math.round(y)) > 1e-6
+        )
+      )
+    ).toBe(true)
+    // 等值线每一点都落在四角 alpha=1 的格里
+    for (const ring of mask.rings) {
+      for (const [x, y] of ring) {
+        const c = Math.min(grid.segments - 1, Math.max(0, Math.floor(x)))
+        const r = Math.min(grid.segments - 1, Math.max(0, Math.floor(y)))
+        const i = r * grid.stride + c
+        expect(mask.alpha[i]).toBe(1)
+        expect(mask.alpha[i + 1]).toBe(1)
+        expect(mask.alpha[i + grid.stride]).toBe(1)
+        expect(mask.alpha[i + grid.stride + 1]).toBe(1)
+      }
+    }
+    // 所有洞格中心都应落在环内（采样面积）
+    const insideRing = (px: number, py: number) => {
+      for (const ring of mask.rings) {
+        let inside = false
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+          const [xi, yi] = ring[i]
+          const [xj, yj] = ring[j]
+          if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) {
+            inside = !inside
+          }
+        }
+        if (inside) return true
+      }
+      return false
+    }
+    for (let r = 0; r < grid.segments; r++) {
+      for (let c = 0; c < grid.segments; c++) {
+        if (!mask.clipCells[r * grid.segments + c]) continue
+        expect(insideRing(c + 0.5, r + 0.5)).toBe(true)
+      }
+    }
   })
 
   it('贴边的笔迹也能生成闭合洞环（不会漏在格网外）', () => {

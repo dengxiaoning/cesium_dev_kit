@@ -108,10 +108,14 @@ import type {
   VehicleBindConfig,
   RoadBandClipResult
 } from './road/types'
-import { RoadThreeLayer } from './road/roadThree'
+import { RoadThreeLayer, ROAD_SURFACE_LIFT } from './road/roadThree'
 import type { RoadThreePoint } from './road/roadThree'
 import { clipBranchBandToHost } from './road/junctionClip'
 import { pickModelCached } from './road/modelSurfacePick'
+import {
+  guardBandTrianglesOverTerrain,
+  smoothBandEdgeOffsets
+} from './road/roadTerrainGuard'
 
 export type { RoadModelOrientation } from './road/types'
 export {
@@ -172,8 +176,22 @@ const ROAD_EDITED_RENDER_MAX_POINTS = 12000
 /** 相机跟随配置：true / false，或带朝向、俯仰、距离的对象 */
 export type VehicleFollowConfig = boolean | { heading?: number; pitch?: number; range?: number }
 
-/** 外部地表高程提供者：返回米制高程，取不到返回 undefined 走 Cesium 原生采样 */
-export type RoadHeightProvider = (lng: number, lat: number) => number | undefined | null
+/**
+ * 外部地表高程提供者：返回米制高程，取不到返回 undefined 走 Cesium 原生采样。
+ * 若提供者返回的高程相对真实地表带固定抬升（如示例页为防止与 Cesium 地形瓦片
+ * 深度打架统一加的 `surfaceLift`），可通过 `lift` 声明；道路渲染时还会再加
+ * `ROAD_SURFACE_LIFT`，贴地守卫用 `lift + ROAD_SURFACE_LIFT` 作为已有净空，
+ * 避免把本来就盖住的小凸起再补抬一次。
+ */
+export type RoadHeightProvider = ((
+  lng: number,
+  lat: number
+) => number | undefined | null) & {
+  /** 返回高程中已经包含的、相对真实地表的额外抬升（米），默认 0 */
+  lift?: number
+  /** 落在编辑区格网内（纯内存精确取高）时返回 true */
+  coversRegion?: (lng: number, lat: number) => boolean
+}
 
 /**
  * 模型表面高程提供者（`clamp: 'model'` 时使用）。
@@ -3968,6 +3986,60 @@ export function createRoadModule(): RoadConstructor {
       return map.get(this._modelPointKey(p.lng, p.lat))?.source
     }
 
+    /**
+     * 某点是否「可能」有模型命中（包围球粗筛）。
+     *
+     * 混合贴地判定整条横断面来源时需要对左右边线也探模型；每条路几百个站
+     * 全做 CPU 射线求交太重，先用模型包围球把绝大多数远离模型的站挡掉。
+     * 有自定义模型 provider / 3D Tiles 时无法粗筛，保守返回 true。
+     * @private
+     */
+    private _modelMayHitAt(lng: number, lat: number): boolean {
+      if (this._modelHeightProvider) return true
+      const Cesium: any = this._Cesium
+      const scene: any = this._viewer?.scene
+      if (!scene || !Cesium?.Cartesian3?.fromDegrees) return true
+      const { models, tilesets } = this._collectSceneSurfacePrimitives()
+      if (!models.length) return tilesets.length > 0
+      let p: any
+      try {
+        p = Cesium.Cartesian3.fromDegrees(lng, lat)
+      } catch {
+        return true
+      }
+      for (const model of models) {
+        const bs = model?.boundingSphere
+        if (!bs || !bs.center) return true
+        const r = (Number.isFinite(bs.radius) ? bs.radius : 0) + 5
+        const dx = p.x - bs.center.x
+        const dy = p.y - bs.center.y
+        const dz = p.z - bs.center.z
+        if (dx * dx + dy * dy + dz * dz <= r * r) return true
+      }
+      return false
+    }
+
+    /** 记一条混合采样诊断（按中心点 key 覆盖） @private */
+    private _writeMixedSampleInfo(
+      state: RoadState,
+      p: RoadLngLat,
+      record: { height: number; source: 'model' | 'terrain'; desired?: RoadPointClamp; segmentIndex?: number }
+    ): void {
+      let map = this._mixedSampleInfo.get(state.id)
+      if (!map) {
+        map = new Map<string, MixedSampleRecord>()
+        this._mixedSampleInfo.set(state.id, map)
+      }
+      const key = this._modelPointKey(p.lng, p.lat)
+      const prev = map.get(key)
+      map.set(key, {
+        height: record.height,
+        source: record.source,
+        desired: record.desired ?? prev?.desired ?? 'auto',
+        segmentIndex: record.segmentIndex ?? prev?.segmentIndex ?? 0
+      })
+    }
+
     /** 在精确区域内直接采边线点地表高程，并限制在带面允许的上下限内 */
     private _sampleBandEdgeHeight(
       state: RoadState,
@@ -4003,17 +4075,83 @@ export function createRoadModule(): RoadConstructor {
       const maxTilt = Math.min(4, Math.max(1, width * 0.25))
       const maxRise = Math.min(10, Math.max(maxTilt * 2, width * 0.5))
       const { left, right } = this._buildBandEdges(centerline, points, crossSlope, half, maxTilt, maxRise)
-      // 编辑地形精确区：边线不再只靠隔站探针外推，逐点取真实地表高程（点数不变，车辆高程同样受益）
       const clampMode = state.surface.clamp ?? 'terrain'
-      for (let i = 0; i < left.length; i++) {
-        // 混合贴地的模型来源站：边线沿用中心线（已贴模型）+ 横向坡度推导出的高度，
-        // 不再对左右边线各做一次模型深度拾取，避免模型上拖动时每帧大量阻塞。
-        if (
-          clampMode === 'mixed' &&
-          this._mixedSampleSourceAt(state, centerline[i]) === 'model'
-        ) {
-          continue
+      const heightOffset = state.surface.heightOffset ?? 0
+
+      // 混合贴地：按「整条横断面」决定这一站贴模型还是贴地面。
+      //
+      // 只看中心线会漏掉斜着穿过模型边的一侧边线：中心线已经出模型范围、边线
+      // 还压在模型顶面上时，边线会被按地形取高，模型顶面比它高一截，直接把
+      // 那一段路缘啃掉（模型边上的缺口 / 锯齿）。所以地面来源站也要探一下左右
+      // 边线，只要任一边线还命中模型，整站三列一起提回模型顶面；反过来模型
+      // 来源站整站压平在模型顶面（含低于模型表面的过渡高度），避免模型把路面吃掉。
+      if (clampMode === 'mixed') {
+        for (let i = 0; i < left.length; i++) {
+          const c = centerline[i]
+          const base = points[i]?.height ?? 0
+          if (this._mixedSampleSourceAt(state, c) === 'model') {
+            let h = base
+            if (this._modelMayHitAt(c.lng, c.lat)) {
+              const ms = this._sampleModelWithSource(c.lng, c.lat, state)
+              if (ms && ms.source === 'model' && Number.isFinite(ms.height)) {
+                h = Math.max(h, ms.height + heightOffset)
+              }
+            }
+            if (points[i]) points[i].height = h
+            left[i].height = h
+            right[i].height = h
+            continue
+          }
+          let modelTop: number | undefined
+          const stationKey = this._modelPointKey(c.lng, c.lat)
+          const record = this._mixedSampleInfo.get(state.id)?.get(stationKey)
+          const detailedSrc = this._modelDetailedSource.get(state.id)?.get(stationKey)
+          // 显式贴地（控制点 clamp:'terrain'）或高精度重烘焙已判定为地面来源的站，
+          // 尊重既有结果，不因为边线探到模型投影就改判整站来源
+          const lockedTerrain = record?.desired === 'terrain' || detailedSrc === 'terrain'
+          if (!lockedTerrain) {
+            for (const edge of [left[i], right[i]]) {
+              if (!this._modelMayHitAt(edge.lng, edge.lat)) continue
+              const ms = this._sampleModelWithSource(edge.lng, edge.lat, state)
+              if (ms && ms.source === 'model' && Number.isFinite(ms.height)) {
+                modelTop = modelTop === undefined ? ms.height : Math.max(modelTop, ms.height)
+              }
+            }
+          }
+          if (modelTop !== undefined) {
+            const h = modelTop + heightOffset
+            if (points[i]) points[i].height = h
+            left[i].height = h
+            right[i].height = h
+            this._writeMixedSampleInfo(state, c, { height: h, source: 'model' })
+            continue
+          }
+          const lh = this._sampleBandEdgeHeight(
+            state,
+            left[i].lng,
+            left[i].lat,
+            base,
+            maxTilt,
+            maxRise,
+            true
+          )
+          if (lh !== undefined) left[i].height = lh
+          const rh = this._sampleBandEdgeHeight(
+            state,
+            right[i].lng,
+            right[i].lat,
+            base,
+            maxTilt,
+            maxRise,
+            true
+          )
+          if (rh !== undefined) right[i].height = rh
         }
+        return { points, left, right }
+      }
+
+      // 编辑地形精确区：边线不再只靠隔站探针外推，逐点取真实地表高程（点数不变，车辆高程同样受益）
+      for (let i = 0; i < left.length; i++) {
         const base = points[i]?.height ?? 0
         const lh = this._sampleBandEdgeHeight(
           state,
@@ -4051,12 +4189,28 @@ export function createRoadModule(): RoadConstructor {
       baseBand: { points: RoadThreePoint[]; left: RoadThreePoint[]; right: RoadThreePoint[] }
     ): { points: RoadThreePoint[]; left: RoadThreePoint[]; right: RoadThreePoint[] } | undefined {
       const provider: any = this._heightProvider
-      if (!provider || typeof provider.coversRegion !== 'function') return undefined
+      const hasExactRegion = !!(provider && typeof provider.coversRegion === 'function')
       const clamp = state.surface.clamp ?? 'terrain'
       if (clamp === 'absolute') return undefined
+      // 非混合贴地没有任何精确区就只能沿用原带宽；混合贴地即使没有编辑地形
+      // （coversRegion），模型边缘的来源切换段也必须细分（见下）
+      if (!hasExactRegion && clamp !== 'mixed') return undefined
       const n = centerline.length
       if (n < 2) return undefined
       const step = ROAD_EDITED_RENDER_STEP_METERS
+
+      const stationSource = (a: number): 'model' | 'terrain' => {
+        const idx = Math.max(0, Math.min(n - 1, a))
+        return clamp === 'mixed' && this._mixedSampleSourceAt(state, centerline[idx]) === 'model'
+          ? 'model'
+          : 'terrain'
+      }
+      const stationTerrainOnly = (a: number): boolean => {
+        if (clamp !== 'mixed') return true
+        return stationSource(a) !== 'model' && stationSource(a + 1) !== 'model'
+      }
+      const mixedBoundarySegment = (a: number): boolean =>
+        clamp === 'mixed' && stationSource(a) !== stationSource(a + 1)
 
       const dense: RoadLngLat[] = []
       // 每个细分点对应的原始站段索引与段内参数，用于回退插值原边线高程
@@ -4071,13 +4225,13 @@ export function createRoadModule(): RoadConstructor {
         const dist = haversineDistance(p1, p2)
         if (!(dist > step)) continue
         const mid = { lng: (p1.lng + p2.lng) / 2, lat: (p1.lat + p2.lat) / 2 }
-        if (
-          !this._isExactHeightRegion(p1.lng, p1.lat) &&
-          !this._isExactHeightRegion(p2.lng, p2.lat) &&
-          !this._isExactHeightRegion(mid.lng, mid.lat)
-        ) {
-          continue
-        }
+        const exactCovered =
+          (hasExactRegion &&
+            (this._isExactHeightRegion(p1.lng, p1.lat) ||
+              this._isExactHeightRegion(p2.lng, p2.lat) ||
+              this._isExactHeightRegion(mid.lng, mid.lat))) ||
+          mixedBoundarySegment(i)
+        if (!exactCovered) continue
         const k = Math.ceil(dist / step)
         if (dense.length + k > ROAD_EDITED_RENDER_MAX_POINTS) return undefined
         for (let j = 1; j < k; j++) {
@@ -4097,15 +4251,28 @@ export function createRoadModule(): RoadConstructor {
       if (dense.length <= n) return undefined
 
       const offset = state.surface.heightOffset ?? 0
-      // 细分点取高：编辑区地面用 heightProvider 直接取（内存插值，便宜）；
-      // 混合贴地在模型来源附近退化为两站线性插值，避免对每个细分点做模型 scene.pick
-      const stationTerrainOnly = (a: number): boolean => {
-        if (clamp !== 'mixed') return true
-        const b = Math.min(n - 1, a + 1)
-        return (
-          this._mixedSampleSourceAt(state, centerline[a]) !== 'model' &&
-          this._mixedSampleSourceAt(state, centerline[b]) !== 'model'
-        )
+      const half = width / 2
+      const leftGeo = laneOffsetPoints(dense, half)
+      const rightGeo = laneOffsetPoints(dense, -half)
+      // 每个细分点的横断面统一按「左 / 中 / 右三列里任一列命中模型」取模型高，
+      // 某列在模型投影外时也跟着一起等高 — 否则模型顶面会把它啃掉（模型边缺口）。
+      const denseIsModel: boolean[] = new Array(dense.length).fill(false)
+      const denseSectionModel: Array<number | undefined> = new Array(dense.length).fill(undefined)
+      const sectionModelTop = (idx: number): number | undefined => {
+        const candidates: Array<[number, number]> = [
+          [dense[idx].lng, dense[idx].lat],
+          [leftGeo[idx].lng, leftGeo[idx].lat],
+          [rightGeo[idx].lng, rightGeo[idx].lat]
+        ]
+        let top: number | undefined
+        for (const [lng, lat] of candidates) {
+          if (!this._modelMayHitAt(lng, lat)) continue
+          const ms = this._sampleModelWithSource(lng, lat, state)
+          if (ms && ms.source === 'model' && Number.isFinite(ms.height)) {
+            top = top === undefined ? ms.height : Math.max(top, ms.height)
+          }
+        }
+        return top
       }
       const points: RoadThreePoint[] = dense.map((p, idx) => {
         const a = srcA[idx]
@@ -4114,9 +4281,34 @@ export function createRoadModule(): RoadConstructor {
         const baseB = baseBand.points[Math.min(n - 1, a + 1)]
         const hA = baseA?.height ?? 0
         const hB = baseB?.height ?? hA
-        if (t === 0) return { lng: p.lng, lat: p.lat, height: hA }
+        if (t === 0) {
+          denseIsModel[idx] = stationSource(a) === 'model'
+          return { lng: p.lng, lat: p.lat, height: hA }
+        }
         const fallback = hA + (hB - hA) * t
-        if (!stationTerrainOnly(a)) return { lng: p.lng, lat: p.lat, height: fallback }
+        if (mixedBoundarySegment(a)) {
+          // 模型 ↔ 地形来源切换的边界段：逐点按「整条横断面」判来源，
+          // 无论从哪一侧进入，只要断面还有一列压在模型上，整断面就停在模型顶面，
+          // 离开模型投影后下一站才落到地形 —— 下降段完全在模型轮廓之外。
+          const top = sectionModelTop(idx)
+          if (top !== undefined) {
+            denseIsModel[idx] = true
+            denseSectionModel[idx] = top
+            return { lng: p.lng, lat: p.lat, height: top + offset }
+          }
+          const ts = this._sampleTerrainHeight(p.lng, p.lat)
+          return {
+            lng: p.lng,
+            lat: p.lat,
+            height:
+              typeof ts === 'number' && Number.isFinite(ts) ? ts + offset : fallback
+          }
+        }
+        if (!stationTerrainOnly(a)) {
+          // 纯模型段（两端都在模型上）：沿用线性插值，不逐点 scene.pick
+          denseIsModel[idx] = stationSource(a) === 'model'
+          return { lng: p.lng, lat: p.lat, height: fallback }
+        }
         const sampled =
           clamp === 'mixed'
             ? this._sampleTerrainHeight(p.lng, p.lat)
@@ -4125,11 +4317,12 @@ export function createRoadModule(): RoadConstructor {
           typeof sampled === 'number' && Number.isFinite(sampled) ? sampled + offset : fallback
         return { lng: p.lng, lat: p.lat, height }
       })
-      const half = width / 2
+      // 横坡限幅保持「路带横断面基本平顺」：编辑区里坡面横坡若完全放开，路带会
+      // 随格网斜边 / 笔刷垄脊大幅侧倾，从斜视角看就是被拉宽、变厚。
+      // 仍按经验横坡限幅（±3m），超出部分由下方守卫以整站三列一起、沿纵向
+      // 平滑抬升的方式补齐，既盖住地表又不让路带扭成肿块。
       const maxTilt = Math.min(4, Math.max(1, width * 0.25))
       const maxRise = Math.min(10, Math.max(maxTilt * 2, width * 0.5))
-      const leftGeo = laneOffsetPoints(dense, half)
-      const rightGeo = laneOffsetPoints(dense, -half)
       const edgeHeight = (
         geo: RoadLngLat[],
         baseEdges: RoadThreePoint[],
@@ -4142,24 +4335,73 @@ export function createRoadModule(): RoadConstructor {
         const b0 = baseEdges[a]?.height ?? base
         const b1 = baseEdges[Math.min(baseEdges.length - 1, a + 1)]?.height ?? b0
         const fallback = b0 + (b1 - b0) * t
-        // 模型来源附近：细分边线沿用线性插值，不对每个 2 m 点做模型深度拾取
-        if (!stationTerrainOnly(a)) return { lng: p.lng, lat: p.lat, height: fallback }
-        const sampled = this._sampleBandEdgeHeight(
-          state,
-          p.lng,
-          p.lat,
-          base,
-          maxTilt,
-          maxRise,
-          true
-        )
-        return { lng: p.lng, lat: p.lat, height: sampled !== undefined ? sampled : fallback }
+        const isModelPoint = denseIsModel[idx] === true
+        const boundary = mixedBoundarySegment(a) && t > 0
+        const sectionTop = denseSectionModel[idx]
+        if (isModelPoint) {
+          // 纯模型段沿用线性插值，不对每 2m 点做模型深度拾取；边界段整断面
+          // 统一用本点横断面命中的模型顶面高（左右边线同样等宽等高收口）。
+          if (!boundary) return { lng: p.lng, lat: p.lat, height: fallback }
+          if (sectionTop !== undefined) {
+            return { lng: p.lng, lat: p.lat, height: sectionTop + offset }
+          }
+          return { lng: p.lng, lat: p.lat, height: base }
+        }
+        // 地形来源点（含边界段地形侧）：边线按地形边线取高
+        if (stationTerrainOnly(a) || boundary) {
+          const sampled = this._sampleBandEdgeHeight(
+            state,
+            p.lng,
+            p.lat,
+            base,
+            maxTilt,
+            maxRise,
+            true
+          )
+          return { lng: p.lng, lat: p.lat, height: sampled !== undefined ? sampled : fallback }
+        }
+        return { lng: p.lng, lat: p.lat, height: fallback }
       }
       const left = leftGeo.map((_, idx) => edgeHeight(leftGeo, baseBand.left, idx))
       const right = rightGeo.map((_, idx) => edgeHeight(rightGeo, baseBand.right, idx))
+      // 抹平左右边线相对中心线的横坡逐站抖动（格网斜边 / 笔刷垄脊会让路带反复扭转，
+      // 斜视角下看起来「一段大一段小」）；平滑后若边线略低于地形，再由下方守卫
+      // 以整站三列一起、沿纵向平滑的方式补齐。
+      smoothBandEdgeOffsets(left, points, right, 2, (idx) =>
+        stationTerrainOnly(srcA[idx])
+      )
+      // 编辑地形里的陡坎 / 笔刷垄脊是凸棱：三角面的三个顶点各自贴在网格上，三角面内部
+      // 仍会从凸棱下面穿过去（地形三角面高过路面弦线好几米，路面整段被吞）。
+      // 逐三角面采样地表，路面渲染面低于地表多少就把该站三列一起平滑抬多少。
+      const sampleGround = (lng: number, lat: number): number | undefined => {
+        const sampled =
+          clamp === 'mixed'
+            ? this._sampleTerrainHeight(lng, lat)
+            : this._sampleHeightAt(lng, lat, clamp, state.id)
+        return typeof sampled === 'number' && Number.isFinite(sampled)
+          ? sampled + offset
+          : undefined
+      }
+      const providerLift =
+        typeof (this._heightProvider as any)?.lift === 'number'
+          ? Math.max(0, (this._heightProvider as any).lift)
+          : 0
+      guardBandTrianglesOverTerrain({
+        left,
+        points,
+        right,
+        // 混合贴地：模型来源的站点不参与（边线高度来自模型而不是地形）
+        stationAllowed: (a, b) => stationTerrainOnly(srcA[a]) && stationTerrainOnly(srcA[b]),
+        sampleGround,
+        // 路面渲染时还会整体抬 ROAD_SURFACE_LIFT；provider 返回值里若已含固定抬升
+        // （示例页 surfaceLift）也要算进已有净空，否则会把缓坡凸起多补 0.35m
+        renderLift: ROAD_SURFACE_LIFT + providerLift,
+        // 2m 一站：纵向按 ±6 站（约 ±12m）膨胀 + 同半径平滑，把局部凸棱的抬升摊成
+        // 十几米长的缓坡过渡，避免相邻三角面高低错落成「一段大一段小」的硬块
+        smoothStations: 6
+      })
       return { points, left, right }
     }
-
     /** 生成道路的渲染带：基带用于 `_bandEdges`（车辆高程），渲染带在编辑地形区更细 */
     private _buildRenderBand(
       state: RoadState,
@@ -4278,8 +4520,17 @@ export function createRoadModule(): RoadConstructor {
         this._bandEdges.set(state.id, { left: band.base.left, right: band.base.right })
         // 岔路口：主干写走廊缓存 / 支路按主干路缘裁切；普通道路原样返回
         const staged = this._stageJunctionBand(state, band.render, width)
+        // 未被支路裁切的原始带：把中心线作为中列一起传下去，路面按左-中-右三列三角化。
+        // 宽路只连左右边线时横断面是一根弦，地形在路中拱起（陡台阶 / 山脊 / 网格三角面）
+        // 就会从弦下面顶出来，表现为「路面被地形吃掉一段」。支路裁切后点数/点位已变，
+        // 仍按两列渲染（接缝处由主干路缘盖住）。
+        const withMid =
+          staged.points === band.render.points &&
+          staged.left.length === band.render.points.length &&
+          staged.right.length === band.render.points.length
         this._three.setRoad(state.id, {
           points: staged.points,
+          mid: withMid ? band.render.points : undefined,
           width,
           left: staged.left,
           right: staged.right,
@@ -4435,6 +4686,14 @@ export function createRoadModule(): RoadConstructor {
           slopes[j] = va + (vb - va) * t
         }
       }
+      // 混合贴地：探针是隔站稀疏取的，模型来源站若落在两个探针之间会被线性
+      // 插出一个非零横坡，把边线压到模型顶面以下（模型顶面随即把它遮掉）。
+      // 模型来源的每个站都把横坡归零，整条断面平铺在模型上。
+      if (clamp === 'mixed' && state) {
+        for (let i = 0; i < n; i++) {
+          if (this._mixedSampleSourceAt(state, centerline[i]) === 'model') slopes[i] = 0
+        }
+      }
       return slopes
     }
 
@@ -4505,21 +4764,14 @@ export function createRoadModule(): RoadConstructor {
       } else if (clamp === 'mixed') {
         // 混合贴地：中心线按混合来源烘焙，左右边线沿用同一套带面高程，
         // 与 three 后端 / 车辆路径共享 `_bandEdges`，避免半边贴模型半边贴地面时接缝错台。
-        const { points, crossSlope } = this._sampleCenterlineCached(state, centerline)
-        const maxTilt = Math.min(4, Math.max(1, width * 0.25))
-        const maxRise = Math.min(10, Math.max(maxTilt * 2, width * 0.5))
-        const { left, right } = this._buildBandEdges(
-          centerline,
-          points,
-          crossSlope,
-          half,
-          maxTilt,
-          maxRise
-        )
+        // 直接走 `_computeRoadBand`，保证「整条横断面任一列压模型就整站贴模型」
+        // 的判定在 Cesium 后端与 three 后端一致（否则 Cesium 多边形仍会在模型边被啃）。
+        const band = this._computeRoadBand(state, centerline, width)
+        const { left, right } = band
         this._bandEdges.set(state.id, { left, right })
         const ring = [...left, ...right.slice().reverse()]
         positions = ring.map((p) =>
-          Cesium.Cartesian3.fromDegrees(p.lng, p.lat, p.height)
+          Cesium.Cartesian3.fromDegrees(p.lng, p.lat, typeof p.height === 'number' ? p.height : 0)
         )
       } else {
         const left = laneOffsetPoints(centerline, half)
@@ -6490,6 +6742,7 @@ export type {
   RoadJunction,
   RoadFusionRecord
 } from './road/types'
+
 
 
 

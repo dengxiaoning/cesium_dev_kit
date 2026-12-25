@@ -3217,6 +3217,96 @@ describe('Road Step7：混合采样、缓存、拾取与渲染', () => {
     expect(samples[samples.length - 1].source).toBe('terrain')
     road.destroy()
   })
+
+  it('混合贴地：只有边线压在模型上时整条横断面一起贴模型，模型顶面不再啃掉路缘', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 10)
+    // 模型台地 lat ≥ 30.00003：中心线（lat=30）在模型外，北侧边线（+6m）压在模型投影里
+    const box = { minLng: 104.004, maxLng: 104.007, minLat: 30.00003, maxLat: 30.02, h: 60 }
+    const hit = (lng: number, lat: number) =>
+      lng >= box.minLng && lng <= box.maxLng && lat >= box.minLat && lat <= box.maxLat
+    road.setModelHeightProvider({
+      sampleHeight: (lng: number, lat: number) => (hit(lng, lat) ? box.h : null),
+      sampleHeightWithSource: (lng: number, lat: number) =>
+        hit(lng, lat) ? { height: box.h, source: 'model' } : null
+    })
+    road.applyState([
+      mixedRoad('edge', { width: 12, mixed: { blendMeters: 0 } }, [
+        { lng: 104.0, lat: 30 },
+        { lng: 104.012, lat: 30 }
+      ])
+    ])
+    const state = road.getRoad('edge')
+    const centerline = road._centerlineLngLat(state)
+    const band = road._buildRenderBand(state, centerline, 12)
+    const covered = band.base.left
+      .map((p: any, i: number) => ({ p, i }))
+      .filter(({ p }: any) => hit(p.lng, p.lat))
+    expect(covered.length).toBeGreaterThan(0)
+    for (const { i } of covered) {
+      expect(band.base.left[i].height).toBeCloseTo(60, 5)
+      expect(band.base.right[i].height).toBeCloseTo(60, 5)
+      expect(band.base.points[i].height).toBeCloseTo(60, 5)
+    }
+    // 模型范围外的站仍贴地形
+    const outside = band.base.points.filter((p: any) => p.lng < 104.002)
+    expect(outside.length).toBeGreaterThan(0)
+    expect(outside.every((p: any) => Math.abs(p.height - 10) < 1e-6)).toBe(true)
+    road.destroy()
+  })
+
+  it('混合贴地：模型 ↔ 地形边界段自动细分，下降段位于模型轮廓外', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 10)
+    const box = { minLng: 104.004, maxLng: 104.007, minLat: 29.998, maxLat: 30.002, h: 60 }
+    const hit = (lng: number, lat: number) =>
+      lng >= box.minLng && lng <= box.maxLng && lat >= box.minLat && lat <= box.maxLat
+    road.setModelHeightProvider({
+      sampleHeight: (lng: number, lat: number) => (hit(lng, lat) ? box.h : null),
+      sampleHeightWithSource: (lng: number, lat: number) =>
+        hit(lng, lat) ? { height: box.h, source: 'model' } : null
+    })
+    road.applyState([
+      mixedRoad('cross', { width: 12, mixed: { blendMeters: 0 } }, [
+        { lng: 104.0, lat: 30 },
+        { lng: 104.012, lat: 30 }
+      ])
+    ])
+    const state = road.getRoad('cross')
+    const centerline = road._centerlineLngLat(state)
+    const band = road._buildRenderBand(state, centerline, 12)
+    // 即使 heightProvider 没有 coversRegion，模型边界段也会细分（2m 级）
+    expect(band.render.points.length).toBeGreaterThan(band.base.points.length)
+    const inside = band.render.points
+      .map((p: any, i: number) => ({ p, i }))
+      .filter(({ p }: any) => p.lng > 104.0041 && p.lng < 104.0069)
+    expect(inside.length).toBeGreaterThan(2)
+    for (const { p, i } of inside) {
+      expect(p.height).toBeCloseTo(60, 5)
+      expect(band.render.left[i].height).toBeCloseTo(60, 5)
+      expect(band.render.right[i].height).toBeCloseTo(60, 5)
+    }
+    const ground = band.render.points.filter((p: any) => p.lng < 104.003)
+    expect(ground.length).toBeGreaterThan(0)
+    expect(ground.every((p: any) => Math.abs(p.height - 10) < 1e-6)).toBe(true)
+    // 两条模型边界所在的段都被细分到 2m 级（跨边界相邻点间距 < 2.5m）
+    const pts = band.render.points
+    let crossings = 0
+    for (let k = 1; k < pts.length; k++) {
+      const a = pts[k - 1]
+      const b = pts[k]
+      const crossesStart = a.lng <= box.minLng && b.lng >= box.minLng
+      const crossesEnd = a.lng <= box.maxLng && b.lng >= box.maxLng
+      if (crossesStart || crossesEnd) {
+        crossings++
+        expect(haversineDistance(a, b)).toBeLessThan(2.5)
+      }
+    }
+    expect(crossings).toBe(2)
+    road.destroy()
+  })
 })
 
 describe('Road Step8：车辆、融合与存档联动', () => {
@@ -3898,14 +3988,18 @@ describe('道路在编辑地形上的贴合（覆盖区细分 + 边线真实取�
     // `_bandEdges` 保持未细分点数（车辆索引对齐）
     expect(road._bandEdges.get('edited').left.length).toBe(centerline.length)
 
-    // 细分点高程等于真实地表（不是两站线性插值）
-    let matched = 0
+    // 细分点高程以真实地表为底（不是两站线性插值）；三角面内在凸包处会做保守抬升，
+    // 且抬升量会沿纵向平滑铺开（避免一段高一段低的硬块），所以只要求不低于地表，
+    // 并且不会离谱地飞到天上（这里周期 8m 的 1.2m 凸包最多抬升约 1m）。
+    let reasonable = 0
     for (let i = 1; i < surface.points.length - 1; i++) {
       const p = surface.points[i]
-      expect(p.height).toBeCloseTo(baseHeight(p.lng, p.lat), 2)
-      matched++
+      const base = baseHeight(p.lng, p.lat)
+      expect(p.height).toBeGreaterThanOrEqual(base - 0.01)
+      expect(p.height).toBeLessThanOrEqual(base + 2)
+      if (p.height - base < 1.5) reasonable++
     }
-    expect(matched).toBeGreaterThan(10)
+    expect(reasonable).toBeGreaterThan(10)
 
     // 左右边线按真实地表取高：同一截面上坡侧（y>0）应比下坡侧高约 0.8m
     const mid = Math.floor(surface.points.length / 2)

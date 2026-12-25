@@ -92,7 +92,7 @@ export interface RoadThreeOptions {
  * 会 z-fighting —— 表现为路面一半埋进山里、只剩零碎几块露出来。抬 30 cm 肉眼看不出来，
  * 但足以吃掉「双线性采样」与「三角面插值」之间的那点差，稳定压过地形深度。
  */
-const ROAD_SURFACE_LIFT = 0.3
+export const ROAD_SURFACE_LIFT = 0.3
 
 /**
  * 控制点手柄的绘制序号，必须**大于路面的 300**。
@@ -120,6 +120,14 @@ export interface RoadThreeSurface {
    */
   left?: RoadThreePoint[]
   right?: RoadThreePoint[]
+  /**
+   * 可选：中间列（与 `points` / `left` / `right` 一一对应，带采样高程）。
+   *
+   * 只传左右边线时，整条路宽的横断面是一根直线：地形在路中间拱起（宽路跨过陡台阶、
+   * 山脊或网格三角面转折）时，路面弦线会从地形下面钻过去。带上中间列后按
+   * 左-中-右三列三角化，横断面能跟地形贴合，12~24m 宽的路也不会被地表顶穿。
+   */
+  mid?: RoadThreePoint[]
   color?: string
   opacity?: number
   /** 贴图地址（支持 data URL / blob URL） */
@@ -347,59 +355,71 @@ export class RoadThreeLayer {
     const finiteVec = (v: any): boolean =>
       !!v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z)
 
-    // 第一遍只算左右顶点。只要出现一个非有限顶点，computeBoundingSphere 就会得到 NaN，
+    // 三列（左-中-右）还是两列（左-右）：中列长度和左右边线都对齐才启用
+    const midInput = surface.mid
+    const useMid =
+      Array.isArray(midInput) &&
+      midInput.length === samples.length &&
+      left.length === samples.length &&
+      right.length === samples.length
+    const cols = useMid ? 3 : 2
+
+    // 第一遍只算每站各列顶点。只要出现一个非有限顶点，computeBoundingSphere 就会得到 NaN，
     // three 的视锥剔除会把整条带判成不可见——屏幕上就是「控制点手柄还在、路面带整条消失」。
-    // 所以先清洗再建几何：单个顶点坏了退到中心线同高点，再不行用相邻有效顶点对回填。
-    const pairs: number[][] = samples.map((s, i) => {
+    // 所以先清洗再建几何：单个顶点坏了退到中心线同高点，再不行用相邻有效站点回填。
+    const stations: number[][] = samples.map((s, i) => {
       const l = left[i] ?? s
       const r = right[i] ?? s
       const h = resolveHeight(s, 0)
-      const lv = this.toVec(l.lng, l.lat, resolveHeight(l, h) + ROAD_SURFACE_LIFT)
-      const rv = this.toVec(r.lng, r.lat, resolveHeight(r, h) + ROAD_SURFACE_LIFT)
-      const okL = finiteVec(lv)
-      const okR = finiteVec(rv)
-      if (okL && okR) return [lv.x, lv.y, lv.z, rv.x, rv.y, rv.z]
       const cv = this.toVec(s.lng, s.lat, h + ROAD_SURFACE_LIFT)
-      if (finiteVec(cv)) {
-        return [
-          okL ? lv.x : cv.x, okL ? lv.y : cv.y, okL ? lv.z : cv.z,
-          okR ? rv.x : cv.x, okR ? rv.y : cv.y, okR ? rv.z : cv.z
-        ]
+      const c = finiteVec(cv) ? [cv.x, cv.y, cv.z] : null
+      const pick = (p: any): number[] | null => {
+        const v = this.toVec(p.lng, p.lat, resolveHeight(p, h) + ROAD_SURFACE_LIFT)
+        return finiteVec(v) ? [v.x, v.y, v.z] : c
       }
-      return [NaN, NaN, NaN, NaN, NaN, NaN]
+      const lv = pick(l)
+      const rv = pick(r)
+      const m = useMid ? pick(midInput![i] ?? s) : null
+      if (!lv || !rv || (useMid && !m)) return new Array(cols * 3).fill(NaN)
+      return useMid ? [...lv, ...m!, ...rv] : [...lv, ...rv]
     })
-    const pairValid = (p: number[]) => p.every((v) => Number.isFinite(v))
+    const stationValid = (p: number[]) => p.every((v) => Number.isFinite(v))
     let prev: number[] | null = null
-    for (let i = 0; i < pairs.length; i++) {
-      if (pairValid(pairs[i])) prev = pairs[i]
-      else if (prev) pairs[i] = prev.slice()
+    for (let i = 0; i < stations.length; i++) {
+      if (stationValid(stations[i])) prev = stations[i]
+      else if (prev) stations[i] = prev.slice()
     }
     let next: number[] | null = null
-    for (let i = pairs.length - 1; i >= 0; i--) {
-      if (pairValid(pairs[i])) next = pairs[i]
-      else if (next) pairs[i] = next.slice()
-      else pairs[i] = [0, 0, 0, 0, 0, 0]
+    for (let i = stations.length - 1; i >= 0; i--) {
+      if (stationValid(stations[i])) next = stations[i]
+      else if (next) stations[i] = next.slice()
+      else stations[i] = new Array(cols * 3).fill(0)
     }
 
     samples.forEach((s, i) => {
-      const pair = pairs[i]
-      positions.push(pair[0], pair[1], pair[2], pair[3], pair[4], pair[5])
-      const cx = (pair[0] + pair[3]) / 2
-      const cy = (pair[1] + pair[4]) / 2
-      const cz = (pair[2] + pair[5]) / 2
-      centers.push(cx, cy, cz, cx, cy, cz)
+      const st = stations[i]
+      for (let c = 0; c < cols; c++) positions.push(st[c * 3], st[c * 3 + 1], st[c * 3 + 2])
+      const cx = (st[0] + st[(cols - 1) * 3]) / 2
+      const cy = (st[1] + st[(cols - 1) * 3 + 1]) / 2
+      const cz = (st[2] + st[(cols - 1) * 3 + 2]) / 2
+      for (let c = 0; c < cols; c++) centers.push(cx, cy, cz)
       if (i > 0) {
         const prevSample = samples[i - 1]
         run += distanceMeters(prevSample.lng, prevSample.lat, s.lng, s.lat)
       }
       const u = run / tile
       // 贴图方向修正：横放的贴图（swap）会让黄线顺着道路走；再按需镜像 / 旋转
-      const uv0 = transformUv(u, 0, surface.uv)
-      const uv1 = transformUv(u, acrossRepeat, surface.uv)
-      uvs.push(uv0[0], uv0[1], uv1[0], uv1[1])
+      for (let c = 0; c < cols; c++) {
+        const uv = transformUv(u, (acrossRepeat * c) / (cols - 1), surface.uv)
+        uvs.push(uv[0], uv[1])
+      }
       if (i > 0) {
-        const a = (i - 1) * 2
-        indices.push(a, a + 2, a + 1, a + 1, a + 2, a + 3)
+        // 相邻两站之间按列各连一个四边形，每格拆成两个三角面（绕序与旧两列版本一致）
+        for (let c = 0; c < cols - 1; c++) {
+          const a = (i - 1) * cols + c
+          const b = i * cols + c
+          indices.push(a, b, a + 1, a + 1, b, b + 1)
+        }
       }
     })
 
