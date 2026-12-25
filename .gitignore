@@ -9,6 +9,7 @@ dist-ssr
 cesiumDevKit
 .workbuddy
 .tmp-frames
+.probe
 coverage
 playwright-report
 test-results

@@ -672,10 +672,11 @@ export default defineComponent({
               const maxLat = bounds.maxLat + pad
               // 直接遍历 Map 的 key 并原地删（规范允许边遍历边删当前项），
               // 不再每笔 Array.from 拷一份十几万条的数组再逐个解析。
+              // key 约定：`Math.round(lng*1e6),Math.round(lat*1e6)`（整数拼串，比 toFixed 快数倍）
               for (const key of this.roadHeightCache.keys()) {
                 const comma = key.indexOf(',')
-                const lng = Number(key.slice(0, comma))
-                const lat = Number(key.slice(comma + 1))
+                const lng = Number(key.slice(0, comma)) / 1e6
+                const lat = Number(key.slice(comma + 1)) / 1e6
                 if (
                   lng >= minLng &&
                   lng <= maxLng &&
@@ -919,9 +920,13 @@ export default defineComponent({
       // 路面会被地形啃成虚线甚至整段消失（用户反馈「缩放后路面带消失」）。
       // 抬 0.35m 视觉上察觉不到，却能让路面稳定压在地表之上。
       const surfaceLift = 0.35
+      // 复用同一个 options 对象：`sampleHeight` 只读不写，省掉每次调用的对象分配
+      const sampleOpts = { fallback: 'none' as const }
       // 两个关键注入：高程来源 + 地表拾取都指向地形编辑器，而不是 Cesium 的原生地形
+      // key 用整数拼串（Math.round(lng*1e6)）代替 toFixed(6)：拖拽时每帧要查几千次，
+      // 两次 toFixed + 模板串是这里最大的一笔纯开销；精度仍是 1e-6°（≈0.1 m），与原来一致。
       const heightProvider: any = (lng: number, lat: number) => {
-        const key = `${lng.toFixed(6)},${lat.toFixed(6)}`
+        const key = Math.round(lng * 1e6) + ',' + Math.round(lat * 1e6)
         // 缓存优先：拖一次路宽滑块会连续触发几十次 _renderRoad，
         // 每条路 3000+ 采样点若每次都走 globe.getHeight（~1.3 ms/点）就是几十秒的同步阻塞。
         // 缓存由 surfacechange 按 bounds 精确作废，所以拖宽度 / 切缩放时直接命中。
@@ -934,7 +939,7 @@ export default defineComponent({
         // （否则会随 LOD 抖动，路面飘起来）。
         // 缓存上限护栏：拖路宽带出很多不同边线坐标，超限时整体丢掉重采，避免无限增长。
         if (this.roadHeightCache.size > 120000) this.roadHeightCache.clear()
-        const h = te?.sampleHeight(lng, lat, { fallback: 'none' })
+        const h = te?.sampleHeight(lng, lat, sampleOpts)
         if (typeof h === 'number' && Number.isFinite(h)) {
           this.roadHeightCache.set(key, h)
           return h + surfaceLift
@@ -1015,6 +1020,24 @@ export default defineComponent({
     pickModelSurfaceAt(position: { x: number; y: number }) {
       const viewer = this.viewer
       if (!viewer) return null
+      // 优先走道路模块的 CPU 射线求交（Model.prototype.pick，视角无关）：
+      // GPU 的 scene.pick + pickPosition 每动一次鼠标要重渲染 + 回读两遍，拖控制点明显卡顿，
+      // 而且深度缓冲里偶尔读到远平面伪坐标，控制点会瞬间飞走。
+      const cpuPick = this.kit?.road?.pickModelSurfaceAt?.(position)
+      if (cpuPick && Number.isFinite(cpuPick.lng) && Number.isFinite(cpuPick.lat)) {
+        return {
+          lng: cpuPick.lng,
+          lat: cpuPick.lat,
+          height:
+            typeof cpuPick.height === 'number' && Number.isFinite(cpuPick.height)
+              ? cpuPick.height
+              : undefined
+        }
+      }
+      // CPU 射线已经确认「场景里的 glTF 模型就这些、光标射线没打中任何一个」时，
+      // 结果就是未命中模型，直接返回 null：不再让 GPU 的 scene.pick + pickPosition
+      // 再判一遍（每动一次鼠标 +6~65ms，拖控制点时指针明显发涩）。
+      if (this.kit?.road?.hasPickableModels?.()) return null
       try {
         const win = new Cesium.Cartesian2(position.x, position.y)
         const picked: any = viewer.scene.pick(win)

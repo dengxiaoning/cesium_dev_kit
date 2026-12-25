@@ -392,3 +392,37 @@ export type RoadEventHandler = (payload: RoadEventPayload) => void
 
 /** `applyState` 入参允许的宽松形态（容错：缺字段时计入 failed） */
 export type RoadStateInput = Partial<RoadState> & { points?: Array<Partial<RoadLngLat>> }
+
+/**
+ * 岔路口支路裁切输入（渲染期临时数据，不写入 `RoadState`、不进存档）。
+ */
+export interface RoadBandClipInput {
+  /** 支路中心线采样点（已带渲染高程） */
+  points: RoadLngLat[]
+  /** 支路左边线，与 `points` 一一对应 */
+  left: RoadLngLat[]
+  /** 支路右边线，与 `points` 一一对应 */
+  right: RoadLngLat[]
+  /** 支路接入端：`'start'` 表示 `points[0]` 端接入主干 */
+  branchEnd: 'start' | 'end'
+  /** 主干中心线采样点 */
+  hostCenterline: RoadLngLat[]
+  /** 主干左侧路缘（已带高程） */
+  hostLeft: RoadLngLat[]
+  /** 主干右侧路缘（已带高程） */
+  hostRight: RoadLngLat[]
+  /** 主干半宽（米） */
+  hostHalfWidth: number
+}
+
+/**
+ * 岔路口支路裁切结果（渲染期临时数据）。
+ * 未裁切时 `clipped === false`，`points/left/right` 为原输入副本。
+ */
+export interface RoadBandClipResult {
+  points: RoadLngLat[]
+  left: RoadLngLat[]
+  right: RoadLngLat[]
+  /** 是否发生裁切 */
+  clipped: boolean
+}

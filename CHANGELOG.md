@@ -6,6 +6,38 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.16.1 - 2026-12-25
+
+### 修复（Fixed）
+
+- - 1：新增 `libs/road/junctionClip.ts` 纯函数（`pointInCorridor` / `intersectPolylinePair` / `clipBranchBandToHost`），`road/types.ts` 增加渲染期类型 `RoadBandClipInput / RoadBandClipResult`（不写入 `RoadState`）；新增 `tests/junctionClip.test.ts` 9 个用例。
+  - 2：`Road.ts` 增加 `_renderBands` / `_junctionHostBands` / `_junctionRendering`、`_junctionContextFor` / `_rerenderJunctionBranches` / `_stageJunctionBand`；`_bandEdges` 始终保留未裁切原边线（车辆高程不受影响）；主干渲染完成后自动重渲染挂接支路；`merge / unmerge / remove / clear / applyState / _cleanupFusionReferences` 统一清理裁切缓存；陈旧 `mergeRef` 自动退化为普通渲染。
+  - 3：three 后端支路按主干外侧路缘裁切并封口（封口顶点高程取主干路缘插值）；`RoadThreeSurface.layerPriority` 主干 `1` / 支路 `-1` / 普通缺省 `0`，`renderOrder` 支路 100、普通 300（不变）、主干 320，`uLayerBias` 支路 0.05m 兜底；`signature` 纳入 `layerPriority`。
+  - 4：Cesium 后端参与融合的道路统一走裁切后的 `polygon + perPositionHeight`（与 three 同几何同接缝高程）；非融合道路保持原 `corridor` / `_renderSurfaceRoad` 逻辑。
+  
+  
+  - 修复道路模块若干渲染问题：
+  
+  - 道路融合岔路口（含 V 型锐角接入）支路按主干外侧路缘裁切并沿路缘封口，解决贴图错位、路口黑斑与楔形缝隙；主干连续完整，标线在路口边缘收口。
+  - 编辑地形上的道路按 2 m 细分并在覆盖区内逐点取真实高程（含左右边线），解决地形从路面中穿出、路缘锯齿的问题；未声明 `coversRegion` 的普通高程 provider 行为不变。
+  - 编辑地形 + 混合贴地场景下绘制完成时的卡顿优化：地面来源的细分点与边线点不再逐点触发模型拾取。
+  - 调整道路取点标记与绘制完成后控制点的显示尺寸，近景/远景下大小更稳定。
+  
+  - 修复（`Road.ts`）：
+    - 新增 `_isExactHeightRegion / _sampleBandEdgeHeight`：当 `heightProvider.coversRegion(lng, lat)` 为真时，左右边线逐点取真实地表高程（仍按 maxTilt / maxRise 限幅），不再只靠探针外推；
+    - 新增 `_densifyEditedBand / _buildRenderBand`：编辑区内的渲染带按 `ROAD_EDITED_RENDER_STEP_METERS = 2` m 细分中心线并逐点取高，边线逐点取高；非覆盖区按原 8 m 边线插值回退；顶点上限 12000 防失控；`_bandEdges` 保持 8 m 原点数（车辆索引对齐）；
+    - three 后端与 Cesium 融合多边形路径统一改用 `_buildRenderBand` 的渲染带（`_bandEdges` 仍写基带）；未声明 `coversRegion` 的普通 heightProvider 不触发细分，行为不变。
+  - 修复 V 型锐角路口楔形缝隙：`junctionClip.ts` 对靠主干一侧的支路边线在离开走廊后的一段距离内平滑向主干路缘展开再收回原边线（垂直 / 大角度接入保持原形状不变）。
+  - 修复拖动道路控制点时整个场景跟着移动：`Road.ts` 在 canvas 捕获阶段监听 `pointerdown/mousedown`，命中控制点立即锁定 `screenSpaceCameraController`（早于 Cesium 相机控制器），松开恢复。
+  
+  - 控制器拖拽固定改由捕获阶段原生 pointer 事件接管：命中控制点后阻止 Cesium 相机控制器/笔刷收到 pointerdown，拖拽移动与松开走 window pointermove/pointerup，避免不同位置出现「有时带动场景、有时不带动」；同时恢复融合后道路控制点拖动（渲染期按最新几何实时重新裁切）。
+  
+  - 拖动卡顿优化（保持融合与模型贴合不变）：拖拽时手柄/切线杆即时更新，完整路面与岔路口精确重渲染通过 rAF 每帧最多合并一次，松手补一次最终精确渲染；混合贴地横向坡度探针改走便宜的地形 provider，模型来源站的边线与细分边线不再逐点做模型深度拾取。
+  
+  - 修复 V 型融合「多出一块」：移除离开走廊后向主干路缘展开的楔形填充；改为把过渡封口折线沿主干路缘向走廊内收 0.6m，让支路端头压在主干路面下由主干盖住接缝，既无发丝缝也不向走廊外扩张。
+  
+  - 修复拖动后模型上道路出现锯齿/弯曲：混合贴地时模型来源站的横向坡度固定为 0（沿模型面平铺），不再用模型下方的地形探针计算坡度，避免逐站坡度正负跳变拧歪边线。
+
 ## 1.16.0 - 2026-12-24
 
 ### 新增 / 变更（Added / Changed）

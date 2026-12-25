@@ -105,10 +105,13 @@ import type {
   RoadRouteLeg,
   RoadJunction,
   RoadFusionRecord,
-  VehicleBindConfig
+  VehicleBindConfig,
+  RoadBandClipResult
 } from './road/types'
 import { RoadThreeLayer } from './road/roadThree'
 import type { RoadThreePoint } from './road/roadThree'
+import { clipBranchBandToHost } from './road/junctionClip'
+import { pickModelCached } from './road/modelSurfacePick'
 
 export type { RoadModelOrientation } from './road/types'
 export {
@@ -155,6 +158,16 @@ const ROAD_EDGE_PROBE_BUDGET = 48
  * 外推，最终仍会被 `clampEdge` 的 maxTilt / maxRise 限幅，不会被拉成竖墙。
  */
 const ROAD_EDGE_PROBE_METERS = 6
+/**
+ * 编辑地形区域内的路面渲染采样步长（米）。
+ * 中心线按 8 m 补密后，遇到地形笔刷刷出的陡坎 / 坑洼时，相邻 8 m 之间的直线段会
+ * 直接切到地形网格下面（表现为地形三角面「穿」出路面）。heightProvider 声明了
+ * coversRegion（编辑区格网取高是内存插值、很便宜）时，在编辑区内把渲染带细分到
+ * 2 m，并逐点取真实高程，路面就能贴着编辑后的地形起伏走。
+ */
+const ROAD_EDITED_RENDER_STEP_METERS = 2
+/** 编辑区渲染细分后的顶点上限，超过则放弃细分，退回 8 m 带宽 */
+const ROAD_EDITED_RENDER_MAX_POINTS = 12000
 
 /** 相机跟随配置：true / false，或带朝向、俯仰、距离的对象 */
 export type VehicleFollowConfig = boolean | { heading?: number; pitch?: number; range?: number }
@@ -451,6 +464,16 @@ export interface RoadInstance {
    */
   setSurfacePicker(picker: RoadSurfacePicker | null): void
   /**
+   * 屏幕坐标射线与场景 glTF 模型 CPU 求交（贴模型 / 混合贴地拾取用，不走 GPU pick）。
+   * 未命中模型返回 null。
+   */
+  pickModelSurfaceAt(position: { x: number; y: number }): RoadSurfacePick | null
+  /**
+   * 场景里是否有 `pickModelSurfaceAt` 能覆盖的 glTF 模型（已挂到 scene.primitives 上的 Model）。
+   * 为 true 时 `pickModelSurfaceAt` 返回 null 即「射线没打中任何模型」，调用方不必再退回昂贵的 GPU 拾取。
+   */
+  hasPickableModels(): boolean
+  /**
    * 切换到 three.js 渲染后端：路面、控制点手柄、沿程模型都进 three 场景，
    * 与地形编辑器共用同一套渲染与深度（骨骼模型也只有这种方式能正常显示）。
    */
@@ -597,6 +620,20 @@ export function createRoadModule(): RoadConstructor {
     private _modelDetailedPending = new Set<string>()
     /** 混合贴地逐点采样记录：roadId -> (lng,lat) -> record */
     private _mixedSampleInfo = new Map<string, Map<string, MixedSampleRecord>>()
+    /**
+     * 场景 3D 表面（glTF Model / 3D Tileset）CPU 采样缓存：(lng,lat) -> 命中高程。
+     * 只缓存命中值（模型没就绪等未命中不缓存，加载完下一帧就能取到）；
+     * 地表 / 模型 provider 变化时整体清空。
+     */
+    private _sceneSurfaceCache = new Map<string, number>()
+    /** 竖直射线求交复用的临时对象（避免逐点 new） */
+    private _surfaceRayScratch: any = null
+    /**
+     * 场景 3D 原语（Model / Tileset）列表的短期缓存：
+     * 一次重渲染里 `_sampleSceneSurfaceHeight` 要被调上百次，每次都递归 walk 一遍
+     * scene.primitives（~0.09ms/次）纯属浪费；这里缓存 ~200ms，模型动态增删最多晚这么点被看到。
+     */
+    private _sceneSurfacePrimsCache: { models: any[]; tilesets: any[]; at: number; count: number } | null = null
     // 地表变更后的重烘合并：地形一笔笔改时，别每次事件都全体重建
     private _surfaceRefreshTimer: any = null
     private _surfaceRefreshAll = false
@@ -625,6 +662,23 @@ export function createRoadModule(): RoadConstructor {
      * 两者能差出十几米，车整个埋进路面带里。
      */
     private _bandEdges = new Map<string, { left: RoadThreePoint[]; right: RoadThreePoint[] }>()
+    /**
+     * 岔路口渲染期裁切结果（支路）；`_bandEdges` 始终保留未裁切原边线，
+     * 车辆车道点高程插值继续使用 `_bandEdges`，不被渲染裁切影响。
+     */
+    private _renderBands = new Map<string, RoadBandClipResult>()
+    /** 主干走廊边线缓存（岔路口支路裁切参照）：仅渲染期使用 */
+    private _junctionHostBands = new Map<
+      string,
+      {
+        points: RoadThreePoint[]
+        left: RoadThreePoint[]
+        right: RoadThreePoint[]
+        halfWidth: number
+      }
+    >()
+    /** 岔路口重渲染守卫：防止主干↔支路互相触发无限递归 */
+    private _junctionRendering = new Set<string>()
 
     // three.js 渲染后端
     private _three: RoadThreeLayer | null = null
@@ -637,6 +691,15 @@ export function createRoadModule(): RoadConstructor {
     private _drag: HandleMeta | null = null
     /** 画布外松开鼠标的兜底监听 */
     private _onWindowUp: (() => void) | null = null
+    private _onCanvasHandleDown: ((ev: any) => void) | null = null
+    /** 是否由捕获阶段的原生 pointer 监听接管本次拖拽（绕过 Cesium 的 ScreenSpaceEventHandler） */
+    private _nativeDrag = false
+    private _onWindowMove: ((ev: any) => void) | null = null
+    private _dragRenderTimer: any = null
+    private _dragRenderIsRaf = false
+    private _dragRenderRoadId: string | null = null
+    /** 拖拽中手柄需要重建（与路面重渲染合并到同一帧，避免一次 pointermove 重建两遍） */
+    private _dragHandlesDirty = false
     /** 拖拽期间被锁定的相机输入原始值，松开时还原 */
     private _cameraLock: Array<[string, boolean]> | null = null
     /** 当前显示切线杆的控制点索引 */
@@ -1537,11 +1600,14 @@ export function createRoadModule(): RoadConstructor {
       this._mixedSampleInfo.delete(target.id)
       this._bandEdges.delete(target.id)
       this._centerlineCache.delete(target.id)
+      this._renderBands.delete(target.id)
+      this._junctionHostBands.delete(target.id)
       if (this._selectedId === target.id) {
         this._selectedId = source.id
       }
       this._centerlineCache.delete(source.id)
       this._mixedSampleInfo.delete(source.id)
+      this._renderBands.delete(source.id)
       this._renderRoad(source)
       if (this._selectedId === source.id) this._refreshHandles()
 
@@ -1692,6 +1758,7 @@ export function createRoadModule(): RoadConstructor {
       this._mixedSampleInfo.delete(branch.id)
       this._modelDetailedSource.delete(branch.id)
       this._bandEdges.delete(branch.id)
+      this._renderBands.delete(host.id)
       this._renderRoad(branch)
       if (this._selectedId === branch.id || this._selectedId === host.id) this._refreshHandles()
 
@@ -1844,6 +1911,7 @@ export function createRoadModule(): RoadConstructor {
         this._mixedSampleInfo.delete(branch.id)
         this._modelDetailedSource.delete(branch.id)
         this._bandEdges.delete(branch.id)
+        this._renderBands.delete(branch.id)
         this._renderRoad(branch)
         for (const item of detachedBranch) {
           let nextConfig = item.config
@@ -1872,6 +1940,10 @@ export function createRoadModule(): RoadConstructor {
       if (!host.junctions.length) delete host.junctions
       const remaining = (host.fusionRecords ?? []).filter((_, idx) => idx !== recordIndex)
       host.fusionRecords = remaining.length ? remaining : undefined
+      // 岔路口已移除：清主干走廊缓存并重渲染（恢复普通道路层级 / 路径）
+      this._junctionHostBands.delete(host.id)
+      this._renderBands.delete(host.id)
+      this._renderRoad(host)
 
       const hostBindings = this._collectBindingConfigs(host.id)
       for (const item of hostBindings) {
@@ -1978,6 +2050,12 @@ export function createRoadModule(): RoadConstructor {
       this._mixedSampleInfo.delete(targetState.id)
       this._modelDetailedSource.delete(sourceState.id)
       this._modelDetailedSource.delete(targetState.id)
+      this._renderBands.delete(owner.id)
+      this._renderBands.delete(sourceState.id)
+      this._renderBands.delete(targetState.id)
+      this._junctionHostBands.delete(owner.id)
+      this._junctionHostBands.delete(sourceState.id)
+      this._junctionHostBands.delete(targetState.id)
       // 恢复岔路口分支道路的 mergeRef 指向（融合期间 hostRoadId 可能被改写）
       for (const hostState of [sourceState, targetState]) {
         for (const j of hostState.junctions ?? []) {
@@ -2598,6 +2676,7 @@ export function createRoadModule(): RoadConstructor {
       this._modelDetailedHeights.clear()
       this._modelDetailedSource.clear()
       this._mixedSampleInfo.clear()
+      this._invalidateSceneSurfaceCache()
       for (const road of this._roads.values()) this._renderRoad(road)
       if (this._selectedId) this._refreshHandles()
       for (const binding of this._vehicles.values()) this._syncVehicleTransform(binding)
@@ -2618,6 +2697,7 @@ export function createRoadModule(): RoadConstructor {
       this._modelDetailedHeights.clear()
       this._modelDetailedSource.clear()
       this._mixedSampleInfo.clear()
+      this._invalidateSceneSurfaceCache()
       for (const road of this._roads.values()) {
         const clamp = road.surface?.clamp ?? 'terrain'
         if (clamp === 'model' || clamp === 'mixed') this._renderRoad(road)
@@ -2879,6 +2959,8 @@ export function createRoadModule(): RoadConstructor {
       this._surfaceRefreshIds = new Set()
       if (!all && !bounds && !ids.size) return
 
+      // 地表变了：模型表面是否露出地面会跟着变，场景 3D 表面采样缓存整体作废
+      this._invalidateSceneSurfaceCache()
       const hitModelIds: string[] = []
       for (const road of this._roads.values()) {
         const hit = all
@@ -3471,6 +3553,8 @@ export function createRoadModule(): RoadConstructor {
       this._mixedSampleInfo.delete(id)
       this._bandEdges.delete(id)
       this._centerlineCache.delete(id)
+      this._renderBands.delete(id)
+      this._junctionHostBands.delete(id)
       this._three?.removeRoad(id)
       if (this._selectedId === id) this._selectedId = null
       this._removeEntity(id)
@@ -3509,6 +3593,8 @@ export function createRoadModule(): RoadConstructor {
         }
         if (changed) {
           this._centerlineCache.delete(road.id)
+          this._renderBands.delete(road.id)
+          this._junctionHostBands.delete(road.id)
           this._renderRoad(road)
           this._emit({ type: 'update', road: cloneRoadState(road) })
         }
@@ -3530,10 +3616,14 @@ export function createRoadModule(): RoadConstructor {
       this._entities.clear()
       this._bakedHeight.clear()
       this._bandEdges.clear()
+      this._renderBands.clear()
+      this._junctionHostBands.clear()
+      this._junctionRendering.clear()
       this._centerlineCache.clear()
       this._modelDetailedHeights.clear()
       this._modelDetailedSource.clear()
       this._mixedSampleInfo.clear()
+      this._invalidateSceneSurfaceCache()
       this._selectedId = null
       this._activeIndex = null
       this._pendingSurface = undefined
@@ -3560,6 +3650,8 @@ export function createRoadModule(): RoadConstructor {
       if (!Array.isArray(states)) return result
 
       const pending: Array<{ state: RoadState; vehicles: VehicleBindConfig[] }> = []
+      // 批量恢复前清一次场景 3D 表面缓存：模型可能已经换过位置 / 尺寸
+      this._invalidateSceneSurfaceCache()
       // 阶段一：先恢复全部道路（含 junction / mergeRef / fusionRecords）并完成渲染。
       // 多段车辆路线可能引用后序道路，必须先让所有道路就位，再绑定车辆。
       for (const input of states) {
@@ -3577,6 +3669,8 @@ export function createRoadModule(): RoadConstructor {
         this._mixedSampleInfo.delete(validated.state.id)
         this._modelDetailedSource.delete(validated.state.id)
         this._bandEdges.delete(validated.state.id)
+        this._renderBands.delete(validated.state.id)
+        this._junctionHostBands.delete(validated.state.id)
         this._renderRoad(validated.state)
         // 还原沿程绑定：先取出存档配置，清空后由 attachVehicle 写入规范化副本，避免重复存档
         const savedVehicles = validated.state.vehicles ?? []
@@ -3809,8 +3903,346 @@ export function createRoadModule(): RoadConstructor {
       return tail
     }
 
+    // ------------------------------------------------------------------ 岔路口渲染期上下文
+
+    /**
+     * 判定道路在岔路口里的角色。
+     * 任何引用缺失 / 陈旧（主干不存在、岔路口不存在、分支记录缺失）都返回 undefined，
+     * 调用方按普通道路渲染，不影响既有行为。
+     */
+    private _junctionContextFor(state: RoadState): {
+      role: 'host' | 'branch'
+      branchEnd?: 'start' | 'end'
+      host?: RoadState
+    } | undefined {
+      const ref = state.mergeRef
+      if (ref) {
+        const host = this._roads.get(ref.hostRoadId)
+        if (!host || !Array.isArray(host.junctions)) return undefined
+        const junction = host.junctions.find((j) => j.id === ref.junctionId)
+        if (!junction) return undefined
+        const branchEntry = junction.branches?.find((b) => b.roadId === state.id)
+        if (!branchEntry) return undefined
+        const branchEnd = branchEntry.end === 'end' ? 'end' : 'start'
+        return { role: 'branch', branchEnd, host }
+      }
+      if (Array.isArray(state.junctions) && state.junctions.length) return { role: 'host' }
+      return undefined
+    }
+
+    /** 主干渲染完后，按最新走廊边线重渲染挂接的支路 */
+    private _rerenderJunctionBranches(hostId: string): void {
+      const host = this._roads.get(hostId)
+      if (!host || !Array.isArray(host.junctions)) return
+      for (const junction of host.junctions) {
+        for (const entry of junction.branches ?? []) {
+          const branch = this._roads.get(entry.roadId)
+          if (!branch) continue
+          if (this._junctionRendering.has(branch.id)) continue
+          this._renderBands.delete(branch.id)
+          this._renderRoad(branch)
+        }
+      }
+    }
+
+    /** 高程提供者是否声明该点位于可逐点精确取高的区域（编辑地形格网 / 模型等） */
+    private _isExactHeightRegion(lng: number, lat: number): boolean {
+      const provider: any = this._heightProvider
+      if (!provider || typeof provider.coversRegion !== 'function') return false
+      try {
+        return provider.coversRegion(lng, lat) === true
+      } catch (err) {
+        return false
+      }
+    }
+
+    /** 查询某点混合贴地采样记录的来源（'model' | 'terrain'），无记录返回 undefined */
+    private _mixedSampleSourceAt(state: RoadState, p: RoadLngLat): string | undefined {
+      const map = this._mixedSampleInfo.get(state.id)
+      if (!map) return undefined
+      return map.get(this._modelPointKey(p.lng, p.lat))?.source
+    }
+
+    /** 在精确区域内直接采边线点地表高程，并限制在带面允许的上下限内 */
+    private _sampleBandEdgeHeight(
+      state: RoadState,
+      lng: number,
+      lat: number,
+      base: number,
+      maxTilt: number,
+      maxRise: number,
+      terrainOnly = false
+    ): number | undefined {
+      if (!this._isExactHeightRegion(lng, lat)) return undefined
+      const clamp = state.surface.clamp ?? 'terrain'
+      if (clamp === 'absolute') return undefined
+      // 混合贴地且中心线附近为地面来源时，边线只采地面 provider（内存插值，便宜）；
+      // 避免对每个细分/边线点再做一次模型 scene.pick，否则绘制完成瞬间会明显卡顿。
+      const sampled =
+        clamp === 'mixed' && terrainOnly
+          ? this._sampleTerrainHeight(lng, lat)
+          : this._sampleHeightAt(lng, lat, clamp, state.id)
+      if (typeof sampled !== 'number' || !Number.isFinite(sampled)) return undefined
+      const target = sampled + (state.surface.heightOffset ?? 0)
+      return Math.min(base + maxRise, Math.max(base - maxTilt, target))
+    }
+
+    /** 采样中心线 + 横向坡度并派生左右边线（three / Cesium 岔路口多边形共用） */
+    private _computeRoadBand(
+      state: RoadState,
+      centerline: RoadLngLat[],
+      width: number
+    ): { points: RoadThreePoint[]; left: RoadThreePoint[]; right: RoadThreePoint[] } {
+      const { points, crossSlope } = this._sampleCenterlineCached(state, centerline)
+      const half = width / 2
+      const maxTilt = Math.min(4, Math.max(1, width * 0.25))
+      const maxRise = Math.min(10, Math.max(maxTilt * 2, width * 0.5))
+      const { left, right } = this._buildBandEdges(centerline, points, crossSlope, half, maxTilt, maxRise)
+      // 编辑地形精确区：边线不再只靠隔站探针外推，逐点取真实地表高程（点数不变，车辆高程同样受益）
+      const clampMode = state.surface.clamp ?? 'terrain'
+      for (let i = 0; i < left.length; i++) {
+        // 混合贴地的模型来源站：边线沿用中心线（已贴模型）+ 横向坡度推导出的高度，
+        // 不再对左右边线各做一次模型深度拾取，避免模型上拖动时每帧大量阻塞。
+        if (
+          clampMode === 'mixed' &&
+          this._mixedSampleSourceAt(state, centerline[i]) === 'model'
+        ) {
+          continue
+        }
+        const base = points[i]?.height ?? 0
+        const lh = this._sampleBandEdgeHeight(
+          state,
+          left[i].lng,
+          left[i].lat,
+          base,
+          maxTilt,
+          maxRise,
+          true
+        )
+        if (lh !== undefined) left[i].height = lh
+        const rh = this._sampleBandEdgeHeight(
+          state,
+          right[i].lng,
+          right[i].lat,
+          base,
+          maxTilt,
+          maxRise,
+          true
+        )
+        if (rh !== undefined) right[i].height = rh
+      }
+      return { points, left, right }
+    }
+
+    /**
+     * 编辑地形区域内的渲染带细分：在 8 m 中心线基础上按 2 m 插点并逐点取高，
+     * 避免两站之间的直线段钻到地形网格下面导致穿模。
+     * 未声明 coversRegion 或没有编辑区覆盖时返回 undefined（沿用原带宽）。
+     */
+    private _densifyEditedBand(
+      state: RoadState,
+      centerline: RoadLngLat[],
+      width: number,
+      baseBand: { points: RoadThreePoint[]; left: RoadThreePoint[]; right: RoadThreePoint[] }
+    ): { points: RoadThreePoint[]; left: RoadThreePoint[]; right: RoadThreePoint[] } | undefined {
+      const provider: any = this._heightProvider
+      if (!provider || typeof provider.coversRegion !== 'function') return undefined
+      const clamp = state.surface.clamp ?? 'terrain'
+      if (clamp === 'absolute') return undefined
+      const n = centerline.length
+      if (n < 2) return undefined
+      const step = ROAD_EDITED_RENDER_STEP_METERS
+
+      const dense: RoadLngLat[] = []
+      // 每个细分点对应的原始站段索引与段内参数，用于回退插值原边线高程
+      const srcA: number[] = []
+      const srcT: number[] = []
+      for (let i = 0; i < n - 1; i++) {
+        const p1 = centerline[i]
+        const p2 = centerline[i + 1]
+        dense.push({ lng: p1.lng, lat: p1.lat })
+        srcA.push(i)
+        srcT.push(0)
+        const dist = haversineDistance(p1, p2)
+        if (!(dist > step)) continue
+        const mid = { lng: (p1.lng + p2.lng) / 2, lat: (p1.lat + p2.lat) / 2 }
+        if (
+          !this._isExactHeightRegion(p1.lng, p1.lat) &&
+          !this._isExactHeightRegion(p2.lng, p2.lat) &&
+          !this._isExactHeightRegion(mid.lng, mid.lat)
+        ) {
+          continue
+        }
+        const k = Math.ceil(dist / step)
+        if (dense.length + k > ROAD_EDITED_RENDER_MAX_POINTS) return undefined
+        for (let j = 1; j < k; j++) {
+          const t = j / k
+          dense.push({
+            lng: p1.lng + (p2.lng - p1.lng) * t,
+            lat: p1.lat + (p2.lat - p1.lat) * t
+          })
+          srcA.push(i)
+          srcT.push(t)
+        }
+      }
+      const last = centerline[n - 1]
+      dense.push({ lng: last.lng, lat: last.lat })
+      srcA.push(n - 1)
+      srcT.push(0)
+      if (dense.length <= n) return undefined
+
+      const offset = state.surface.heightOffset ?? 0
+      // 细分点取高：编辑区地面用 heightProvider 直接取（内存插值，便宜）；
+      // 混合贴地在模型来源附近退化为两站线性插值，避免对每个细分点做模型 scene.pick
+      const stationTerrainOnly = (a: number): boolean => {
+        if (clamp !== 'mixed') return true
+        const b = Math.min(n - 1, a + 1)
+        return (
+          this._mixedSampleSourceAt(state, centerline[a]) !== 'model' &&
+          this._mixedSampleSourceAt(state, centerline[b]) !== 'model'
+        )
+      }
+      const points: RoadThreePoint[] = dense.map((p, idx) => {
+        const a = srcA[idx]
+        const t = srcT[idx]
+        const baseA = baseBand.points[a]
+        const baseB = baseBand.points[Math.min(n - 1, a + 1)]
+        const hA = baseA?.height ?? 0
+        const hB = baseB?.height ?? hA
+        if (t === 0) return { lng: p.lng, lat: p.lat, height: hA }
+        const fallback = hA + (hB - hA) * t
+        if (!stationTerrainOnly(a)) return { lng: p.lng, lat: p.lat, height: fallback }
+        const sampled =
+          clamp === 'mixed'
+            ? this._sampleTerrainHeight(p.lng, p.lat)
+            : this._sampleHeightAt(p.lng, p.lat, clamp, state.id)
+        const height =
+          typeof sampled === 'number' && Number.isFinite(sampled) ? sampled + offset : fallback
+        return { lng: p.lng, lat: p.lat, height }
+      })
+      const half = width / 2
+      const maxTilt = Math.min(4, Math.max(1, width * 0.25))
+      const maxRise = Math.min(10, Math.max(maxTilt * 2, width * 0.5))
+      const leftGeo = laneOffsetPoints(dense, half)
+      const rightGeo = laneOffsetPoints(dense, -half)
+      const edgeHeight = (
+        geo: RoadLngLat[],
+        baseEdges: RoadThreePoint[],
+        idx: number
+      ): RoadThreePoint => {
+        const p = geo[idx]
+        const a = srcA[idx]
+        const t = srcT[idx]
+        const base = points[idx]?.height ?? 0
+        const b0 = baseEdges[a]?.height ?? base
+        const b1 = baseEdges[Math.min(baseEdges.length - 1, a + 1)]?.height ?? b0
+        const fallback = b0 + (b1 - b0) * t
+        // 模型来源附近：细分边线沿用线性插值，不对每个 2 m 点做模型深度拾取
+        if (!stationTerrainOnly(a)) return { lng: p.lng, lat: p.lat, height: fallback }
+        const sampled = this._sampleBandEdgeHeight(
+          state,
+          p.lng,
+          p.lat,
+          base,
+          maxTilt,
+          maxRise,
+          true
+        )
+        return { lng: p.lng, lat: p.lat, height: sampled !== undefined ? sampled : fallback }
+      }
+      const left = leftGeo.map((_, idx) => edgeHeight(leftGeo, baseBand.left, idx))
+      const right = rightGeo.map((_, idx) => edgeHeight(rightGeo, baseBand.right, idx))
+      return { points, left, right }
+    }
+
+    /** 生成道路的渲染带：基带用于 `_bandEdges`（车辆高程），渲染带在编辑地形区更细 */
+    private _buildRenderBand(
+      state: RoadState,
+      centerline: RoadLngLat[],
+      width: number
+    ): {
+      base: { points: RoadThreePoint[]; left: RoadThreePoint[]; right: RoadThreePoint[] }
+      render: { points: RoadThreePoint[]; left: RoadThreePoint[]; right: RoadThreePoint[] }
+    } {
+      const base = this._computeRoadBand(state, centerline, width)
+      const dense = this._densifyEditedBand(state, centerline, width, base)
+      return { base, render: dense ?? base }
+    }
+
+    /**
+     * 按岔路口角色处理渲染带：主干写入走廊缓存；支路按主干路缘裁切并存入 `_renderBands`。
+     * 返回实际用于渲染的 points / left / right 与层级优先级（普通道路不返回优先级，保持原逻辑）。
+     */
+    private _stageJunctionBand(
+      state: RoadState,
+      base: { points: RoadThreePoint[]; left: RoadThreePoint[]; right: RoadThreePoint[] },
+      width: number
+    ): {
+      points: RoadThreePoint[]
+      left: RoadThreePoint[]
+      right: RoadThreePoint[]
+      layerPriority?: number
+    } {
+      const ctx = this._junctionContextFor(state)
+      if (!ctx) return base
+      if (ctx.role === 'host') {
+        this._junctionHostBands.set(state.id, {
+          points: base.points,
+          left: base.left,
+          right: base.right,
+          halfWidth: width / 2
+        })
+        this._renderBands.delete(state.id)
+        return { ...base, layerPriority: 1 }
+      }
+      // 支路：确保主干走廊缓存可用（主干可能尚未渲染或被清理）
+      let hostBands = ctx.host ? this._junctionHostBands.get(ctx.host.id) : undefined
+      if (!hostBands && ctx.host) {
+        this._renderRoad(ctx.host)
+        hostBands = this._junctionHostBands.get(ctx.host.id)
+      }
+      if (!hostBands) {
+        // 主干仍不可用：退化为原几何，不阻塞渲染
+        return { ...base, layerPriority: -1 }
+      }
+      const clipped = clipBranchBandToHost({
+        points: base.points,
+        left: base.left,
+        right: base.right,
+        branchEnd: ctx.branchEnd ?? 'start',
+        hostCenterline: hostBands.points,
+        hostLeft: hostBands.left,
+        hostRight: hostBands.right,
+        hostHalfWidth: hostBands.halfWidth
+      })
+      this._renderBands.set(state.id, clipped)
+      if (!clipped.clipped) return { ...base, layerPriority: -1 }
+      return {
+        points: clipped.points as RoadThreePoint[],
+        left: clipped.left as RoadThreePoint[],
+        right: clipped.right as RoadThreePoint[],
+        layerPriority: -1
+      }
+    }
+
     /** 依据道路状态（重）建 corridor 实体 */
     private _renderRoad(state: RoadState): void {
+      if (!state) return
+      if (this._junctionRendering.has(state.id)) return
+      this._junctionRendering.add(state.id)
+      try {
+        this._renderRoadInner(state)
+      } finally {
+        this._junctionRendering.delete(state.id)
+      }
+      // 主干（或刚成为主干的道路）渲染完毕后，按最新走廊边线重渲染挂接的支路
+      if (Array.isArray(state.junctions) && state.junctions.length) {
+        this._rerenderJunctionBranches(state.id)
+      }
+    }
+
+    /** 渲染单条道路（实际实现）；岔路口重入保护由 {@link _renderRoad} 负责 */
+    private _renderRoadInner(state: RoadState): void {
       if (!this._viewer || !this._Cesium || !this._roadLayer) return
       const Cesium = this._Cesium
       this._removeEntity(state.id)
@@ -3835,35 +4267,23 @@ export function createRoadModule(): RoadConstructor {
         }
         const mat = state.surface.material
         const width = clampWidth(state.surface.width)
-        const half = width / 2
         // 中心线采样结果按道路缓存：改路宽 / 换材质只重算边线几何，中心线直接命中，
         // 不再把地形高程逐点重采一遍。
-        const { points, crossSlope } = this._sampleCenterlineCached(state, centerline)
-        // 边线不再各采一遍地形：由中心线高程 + 横向坡度外推。
-        // 下坠侧（悬空）封顶 maxTilt；上抬侧（埋入山体）允许更大跟随量 maxRise：
-        // 旧实现对称封顶，横坡超过 maxTilt 时上坡边被压进坡里，斜视下路面带被地形
-        // 啃成断续虚线。峭壁 / 挖方立面仍会封顶，避免路面被拉成一堵竖墙。
-        const maxTilt = Math.min(4, Math.max(1, width * 0.25))
-        const maxRise = Math.min(10, Math.max(maxTilt * 2, width * 0.5))
-        const { left, right } = this._buildBandEdges(
-          centerline,
-          points,
-          crossSlope,
-          half,
-          maxTilt,
-          maxRise
-        )
-        this._bandEdges.set(state.id, { left, right })
+        const band = this._buildRenderBand(state, centerline, width)
+        this._bandEdges.set(state.id, { left: band.base.left, right: band.base.right })
+        // 岔路口：主干写走廊缓存 / 支路按主干路缘裁切；普通道路原样返回
+        const staged = this._stageJunctionBand(state, band.render, width)
         this._three.setRoad(state.id, {
-          points,
+          points: staged.points,
           width,
-          left,
-          right,
+          left: staged.left,
+          right: staged.right,
           color: this._materialColor(state.surface),
           image: this._materialTextureUrl(state.surface),
           repeat: mat?.kind === 'image' ? mat.repeat : undefined,
           uv: mat?.kind === 'image' ? mat.uv : undefined,
-          opacity: 1
+          opacity: 1,
+          layerPriority: staged.layerPriority
         })
         return
       }
@@ -3874,7 +4294,9 @@ export function createRoadModule(): RoadConstructor {
       if (
         clamp === 'model' ||
         clamp === 'mixed' ||
-        (this._heightProvider && clamp !== 'absolute')
+        (this._heightProvider && clamp !== 'absolute') ||
+        // 参与道路融合的道路（主干 / 支路）：corridor 不支持路口裁切，统一走裁切后的多边形
+        this._junctionContextFor(state) !== undefined
       ) {
         this._renderSurfaceRoad(state, Cesium)
         return
@@ -3967,6 +4389,15 @@ export function createRoadModule(): RoadConstructor {
       if (stations[stations.length - 1] !== n - 1) stations.push(n - 1)
 
       const stationSlopes: number[] = stations.map((i) => {
+        // 混合贴地的模型来源站：路面已由中心线贴合模型，横向坡度按 0 处理（平铺在模型表面）。
+        // 不能拿模型下方的地形探针算坡度：模型下地形坑洼会让坡度逐站正负跳变，把路面拧成锯齿。
+        if (
+          clamp === 'mixed' &&
+          state &&
+          this._mixedSampleSourceAt(state, centerline[i]) === 'model'
+        ) {
+          return 0
+        }
         const prev = centerline[Math.max(0, i - 1)]
         const next = centerline[Math.min(n - 1, i + 1)]
         const dir = deltaMeters(prev, next)
@@ -3978,8 +4409,11 @@ export function createRoadModule(): RoadConstructor {
         const cur = centerline[i]
         const plus = offsetMeters(cur, nx * ROAD_EDGE_PROBE_METERS, ny * ROAD_EDGE_PROBE_METERS)
         const minus = offsetMeters(cur, -nx * ROAD_EDGE_PROBE_METERS, -ny * ROAD_EDGE_PROBE_METERS)
-        const hp = this._sampleHeightAt(plus.lng, plus.lat, clamp, stateId)
-        const hm = this._sampleHeightAt(minus.lng, minus.lat, clamp, stateId)
+        // 混合贴地时横向坡度只用便宜的地形/高程 provider 探测，避免每个探针都做模型深度拾取；
+        // 中心线与边线的模型贴合仍由后续精确采样负责。
+        const probeClamp = clamp === 'mixed' ? 'terrain' : clamp
+        const hp = this._sampleHeightAt(plus.lng, plus.lat, probeClamp, stateId)
+        const hm = this._sampleHeightAt(minus.lng, minus.lat, probeClamp, stateId)
         if (hp === undefined || hm === undefined) return 0
         return (hp - hm) / (2 * ROAD_EDGE_PROBE_METERS)
       })
@@ -4052,7 +4486,18 @@ export function createRoadModule(): RoadConstructor {
       const width = clampWidth(state.surface.width)
       const half = width / 2
       let positions: any[]
-      if (clamp === 'mixed') {
+      const junctionCtx = this._junctionContextFor(state)
+      if (junctionCtx) {
+        // 参与融合的道路：统一走带面高程 + 几何裁切，保证与 three 后端同几何、同接缝高程。
+        // `_bandEdges` 仍保留未裁切原边线，车辆高程插值不受影响。
+        const band = this._buildRenderBand(state, centerline, width)
+        this._bandEdges.set(state.id, { left: band.base.left, right: band.base.right })
+        const staged = this._stageJunctionBand(state, band.render, width)
+        const ring = [...staged.left, ...staged.right.slice().reverse()]
+        positions = ring.map((p) =>
+          Cesium.Cartesian3.fromDegrees(p.lng, p.lat, typeof p.height === 'number' ? p.height : 0)
+        )
+      } else if (clamp === 'mixed') {
         // 混合贴地：中心线按混合来源烘焙，左右边线沿用同一套带面高程，
         // 与 three 后端 / 车辆路径共享 `_bandEdges`，避免半边贴模型半边贴地面时接缝错台。
         const { points, crossSlope } = this._sampleCenterlineCached(state, centerline)
@@ -4405,113 +4850,334 @@ export function createRoadModule(): RoadConstructor {
         }
       }
 
-      const Cesium: any = this._Cesium
-      const scene: any = this._viewer?.scene
-      if (!scene) return null
-      const modelId = road?.surface.mixed?.modelId ?? road?.surface.model?.id
-      let hit: boolean | undefined
-      try {
-        // 必须用「实际地表高程」投屏再 pick：如果按椭球 0 高程投影，山地场景里
-        // 投影点会落到模型下方几百米，光标射线根本打不到模型，混合贴地会全部判成地形。
-        const groundForProject = this._sampleTerrainHeight(lng, lat)
-        const projectHeight =
-          typeof groundForProject === 'number' && Number.isFinite(groundForProject)
-            ? groundForProject
-            : 0
-        const cartesian = Cesium?.Cartesian3?.fromDegrees?.(lng, lat, projectHeight)
-        let win: any
-        const transforms: any = (Cesium as any)?.SceneTransforms
-        if (cartesian && transforms?.worldToWindowCoordinates) {
-          win = transforms.worldToWindowCoordinates(scene, cartesian)
-        } else if (
-          cartesian &&
-          typeof scene.cartesianToCanvasCoordinates === 'function'
-        ) {
-          win = scene.cartesianToCanvasCoordinates(cartesian)
-        }
-        if (
-          win &&
-          Number.isFinite(win.x) &&
-          Number.isFinite(win.y) &&
-          typeof scene.pick === 'function'
-        ) {
-          const pos =
-            Cesium?.Cartesian2 && typeof Cesium.Cartesian2 === 'function'
-              ? new Cesium.Cartesian2(win.x, win.y)
-              : win
-          const picked = scene.pick(pos)
-          if (!picked) {
-            hit = false
-          } else {
-            const primitive = picked.primitive ?? picked
-            const idHit = modelId
-              ? picked.id === modelId || primitive?.id === modelId
-              : true
-            const tilesetCtor = Cesium?.Cesium3DTileset
-            const modelCtor = Cesium?.Model
-            // Entity 的 model 图形 pick 回来 id 是 Entity、primitive 是 Model；
-            // 不同 Cesium 构建里 Model 不一定暴露 isModel，所以同时检查实体上的 model 图形。
-            const pickedEntityModel = !!(
-              picked.id &&
-              (picked.id.model || picked.id.entity?.model)
-            )
-            const isModel =
-              (typeof tilesetCtor === 'function' && primitive instanceof tilesetCtor) ||
-              (typeof modelCtor === 'function' && primitive instanceof modelCtor) ||
-              primitive?.isCesium3DTileset === true ||
-              primitive?.isModel === true ||
-              picked?.isCesium3DTileset === true ||
-              picked?.isModel === true ||
-              pickedEntityModel
-            hit = isModel && idHit
-          }
-        }
-      } catch (err) {
-        hit = undefined
+      if (!this._viewer?.scene) return null
+      // 走 CPU 竖直射线求交（与相机视角无关）：旋转 / 缩放镜头后同一经纬度仍是同一结果。
+      // 不能再「把地面点投屏再 scene.pick 判命中」——投影点落不落在模型屏幕上随视角变，
+      // 转个角度整条路就被判成地形、掉到模型底下几十米。
+      const terrain = this._sampleTerrainHeight(lng, lat)
+      const h = this._sampleSceneSurfaceHeight(lng, lat, terrain)
+      if (typeof h !== 'number' || !Number.isFinite(h)) return null
+      // 模型表面低于（被埋进）地形时，露出地面的是地形，按地形走
+      if (typeof terrain === 'number' && Number.isFinite(terrain) && h < terrain - 0.05) {
+        return null
       }
-      // 无法区分命中对象时按 fallback 地面处理，不猜测来源
-      if (hit !== true) return null
-      const h = this._sampleSceneModelHeight(lng, lat)
-      if (typeof h === 'number' && Number.isFinite(h)) {
-        return { height: h, source: 'model' }
-      }
-      return null
+      return { height: h, source: 'model' }
     }
 
-    /** Cesium 场景深度取模型高程（仅取高，不判断来源） @private */
-    private _sampleSceneModelHeight(lng: number, lat: number): number | undefined {
+    /**
+     * 收集场景里的 glTF Model / 3D Tileset 原语（Entity 的 model 图形也直接挂在 scene.primitives 上）
+     * @private
+     */
+    private _collectSceneSurfacePrimitives(): { models: any[]; tilesets: any[] } {
+      const root: any = this._viewer?.scene?.primitives
+      const now = Date.now()
+      const cached = this._sceneSurfacePrimsCache
+      if (
+        cached &&
+        now - cached.at < 200 &&
+        cached.count === (root?.length ?? 0)
+      ) {
+        return cached
+      }
+      const { models, tilesets } = this._walkSceneSurfacePrimitives()
+      this._sceneSurfacePrimsCache = {
+        models,
+        tilesets,
+        at: now,
+        count: root?.length ?? 0
+      }
+      return this._sceneSurfacePrimsCache
+    }
+
+    /** 真正递归遍历 scene.primitives 收集 Model / Tileset（`_collectSceneSurfacePrimitives` 的未缓存内核） @private */
+    private _walkSceneSurfacePrimitives(): { models: any[]; tilesets: any[] } {
+      const Cesium: any = this._Cesium
+      const root: any = this._viewer?.scene?.primitives
+      const models: any[] = []
+      const tilesets: any[] = []
+      if (!root || typeof root.get !== 'function' || typeof root.length !== 'number') {
+        return { models, tilesets }
+      }
+      const modelCtor = Cesium?.Model
+      const tilesetCtor = Cesium?.Cesium3DTileset
+      const seen = new Set<any>()
+      const walk = (collection: any, depth: number): void => {
+        let len = 0
+        try {
+          len = collection.length
+        } catch {
+          len = 0
+        }
+        for (let i = 0; i < len; i++) {
+          let p: any = null
+          try {
+            p = typeof collection.get === 'function' ? collection.get(i) : null
+          } catch {
+            p = null
+          }
+          if (!p || seen.has(p)) continue
+          seen.add(p)
+          const isModel =
+            p.isModel === true || (typeof modelCtor === 'function' && p instanceof modelCtor)
+          const isTileset =
+            p.isCesium3DTileset === true ||
+            (typeof tilesetCtor === 'function' && p instanceof tilesetCtor)
+          if (isModel) {
+            models.push(p)
+            continue
+          }
+          if (isTileset) {
+            tilesets.push(p)
+            continue
+          }
+          // 嵌套的 PrimitiveCollection（如自定义图层）
+          if (
+            depth < 6 &&
+            Array.isArray(p._primitives) &&
+            typeof p.get === 'function' &&
+            typeof p.length === 'number'
+          ) {
+            walk(p, depth + 1)
+          }
+        }
+      }
+      walk(root, 0)
+      return { models, tilesets }
+    }
+
+    /**
+     * 世界坐标射线与若干 glTF Model 做 CPU 三角形求交（`Model.prototype.pick`），
+     * 返回离射线起点最近的命中点（Cartesian3 拷贝）；未命中返回 undefined。
+     * 先用包围球粗筛，模型未就绪 / 包围球缺失直接跳过。
+     * @private
+     */
+    private _pickSceneModelsByRay(ray: any, models: any[]): any | undefined {
       const Cesium: any = this._Cesium
       const scene: any = this._viewer?.scene
-      if (!scene || !Cesium?.Cartographic?.fromDegrees) return undefined
-      let carto: any
-      try {
-        carto = Cesium.Cartographic.fromDegrees(lng, lat)
-      } catch (err) {
-        return undefined
+      const frameState: any = scene?.frameState
+      const tests: any = Cesium?.IntersectionTests
+      if (!frameState || !tests?.raySphere || !Cesium?.Cartesian3) return undefined
+      if (!this._surfaceRayScratch) {
+        this._surfaceRayScratch = {
+          origin: new Cesium.Cartesian3(),
+          dir: new Cesium.Cartesian3(),
+          normal: new Cesium.Cartesian3(),
+          base: new Cesium.Cartesian3(),
+          scaled: new Cesium.Cartesian3(),
+          hit: new Cesium.Cartesian3()
+        }
       }
+      const scratch = this._surfaceRayScratch
+      let best: any
+      let bestDist = Number.POSITIVE_INFINITY
+      for (const model of models) {
+        if (!model || model._ready !== true || typeof model.pick !== 'function') continue
+        const bs = model.boundingSphere
+        if (!bs) continue
+        let interval: any
+        try {
+          interval = tests.raySphere(ray, bs)
+        } catch {
+          interval = undefined
+        }
+        if (!interval) continue
+        let hit: any
+        try {
+          // 快速路径：缓存的世界坐标三角形上做纯 JS 求交（语义同 model.pick）。
+          // 原生 model.pick 每次调用都把顶点 / 索引从 GPU 缓冲回读一遍（~1ms/次），
+          // 一次重渲染几十个站点竖直采样就是几十毫秒；返回 null 表示"走不了快速路径"，
+          // 再回退原生实现。
+          const fastHit = pickModelCached(Cesium, model, ray, frameState, 1.0, scratch.hit)
+          hit = fastHit === null ? model.pick(ray, frameState, 1.0, 0.0, scratch.hit) : fastHit
+        } catch {
+          hit = undefined
+        }
+        if (!hit) continue
+        const d = Cesium.Cartesian3.distance(ray.origin, hit)
+        if (Number.isFinite(d) && d < bestDist) {
+          bestDist = d
+          best = Cesium.Cartesian3.clone(hit)
+        }
+      }
+      return best
+    }
+
+    /**
+     * 采样某经纬度「正上方」场景 3D 表面（glTF Model 优先；3D Tileset 才回退 Cesium 场景采样）的高程。
+     *
+     * - glTF Model：沿椭球法线竖直向下的射线与 `Model.prototype.pick` CPU 求交，
+     *   不依赖相机视角 / 渲染帧 / 深度缓冲，转镜头、空闲不出帧、拖拽中途都是同一结果；
+     *   命中点取所有模型里最高（离射线起点最近）的那个；
+     * - 3D Tileset：没有 CPU 求交接口，退回 `scene.sampleHeight`，但必须过值域校验——
+     *   命中不到时它会返回一个远平面伪值（如 -39425），不能当真实高程用。
+     *
+     * @param terrainH - 已知地表高程（给了用于剔除伪值，并在返回前不参与比较）
+     * @returns 命中高程；未命中 / 不可信返回 undefined
+     * @private
+     */
+    private _sampleSceneSurfaceHeight(
+      lng: number,
+      lat: number,
+      terrainH?: number
+    ): number | undefined {
+      const Cesium: any = this._Cesium
+      const scene: any = this._viewer?.scene
+      if (!scene || !Cesium?.Cartographic?.fromDegrees || !Cesium?.Cartesian3) return undefined
+      const cacheKey = this._modelPointKey(lng, lat)
+      const cached = this._sceneSurfaceCache.get(cacheKey)
+      if (typeof cached === 'number' && Number.isFinite(cached)) return cached
+
+      const { models, tilesets } = this._collectSceneSurfacePrimitives()
+      if (!models.length && !tilesets.length) return undefined
+      let terrain = terrainH
+      if (typeof terrain !== 'number' || !Number.isFinite(terrain)) {
+        terrain = this._sampleTerrainHeight(lng, lat)
+      }
+      const plausible = (h: any): h is number => {
+        if (typeof h !== 'number' || !Number.isFinite(h)) return false
+        if (typeof terrain === 'number' && Number.isFinite(terrain)) {
+          // 与地表差出 2km 一定是伪值（远平面 / 兜底填充）
+          return Math.abs(h - terrain) <= 2000
+        }
+        return h > -1000 && h < 10000
+      }
+
+      let found: number | undefined
+      if (models.length) {
+        const ellipsoid = scene.globe?.ellipsoid ?? Cesium.Ellipsoid?.WGS84
+        if (ellipsoid) {
+          let carto: any
+          try {
+            carto = Cesium.Cartographic.fromDegrees(lng, lat, 0)
+          } catch {
+            carto = undefined
+          }
+          // 射线起点放在所有已就绪模型包围球之上
+          const ready: any[] = []
+          let top = -Infinity
+          for (const model of models) {
+            if (!model || model._ready !== true || typeof model.pick !== 'function') continue
+            const bs = model.boundingSphere
+            if (!bs || !bs.center) continue
+            let centerH = 0
+            try {
+              centerH = Cesium.Cartographic.fromCartesian(bs.center, ellipsoid)?.height ?? 0
+            } catch {
+              centerH = 0
+            }
+            if (!Number.isFinite(centerH)) continue
+            top = Math.max(top, centerH + (Number.isFinite(bs.radius) ? bs.radius : 0) + 20)
+            ready.push(model)
+          }
+          if (carto && ready.length && Number.isFinite(top)) {
+            const scratch = this._surfaceRayScratch ?? (this._surfaceRayScratch = {
+              origin: new Cesium.Cartesian3(),
+              dir: new Cesium.Cartesian3(),
+              normal: new Cesium.Cartesian3(),
+              base: new Cesium.Cartesian3(),
+              scaled: new Cesium.Cartesian3(),
+              hit: new Cesium.Cartesian3()
+            })
+            const normal = ellipsoid.geodeticSurfaceNormalCartographic(carto, scratch.normal)
+            const base = ellipsoid.cartographicToCartesian(carto, scratch.base)
+            const scaled = Cesium.Cartesian3.multiplyByScalar(normal, top, scratch.scaled)
+            const origin = Cesium.Cartesian3.add(base, scaled, scratch.origin)
+            const dir = Cesium.Cartesian3.negate(normal, scratch.dir)
+            const ray = new Cesium.Ray(origin, dir)
+            const hit = this._pickSceneModelsByRay(ray, ready)
+            if (hit) {
+              try {
+                const h = Cesium.Cartographic.fromCartesian(hit, ellipsoid)?.height
+                if (plausible(h)) found = h
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+        }
+      }
+
+      // 3D Tileset 只能走 Cesium 场景采样（命中不到时的伪值由 plausible 剔除）
       if (
+        found === undefined &&
+        tilesets.length &&
         scene.sampleHeightSupported !== false &&
         typeof scene.sampleHeight === 'function'
       ) {
         try {
+          const carto = Cesium.Cartographic.fromDegrees(lng, lat)
           const h = scene.sampleHeight(carto)
-          if (typeof h === 'number' && Number.isFinite(h)) return h
+          if (plausible(h)) found = h
         } catch (err) {
           reportError(err, { scope: 'Road.modelSceneSample' })
         }
       }
-      const clamp3dRef = Cesium?.HeightReference?.CLAMP_TO_3D_TILE
-      if (clamp3dRef !== undefined && typeof scene.getHeight === 'function') {
-        try {
-          const h = scene.getHeight(carto, clamp3dRef)
-          if (typeof h === 'number' && Number.isFinite(h)) return h
-        } catch (err) {
-          reportError(err, { scope: 'Road.modelSceneGetHeight' })
-        }
-      }
-      return undefined
+
+      if (found === undefined) return undefined
+      // 缓存只存命中值，防无限增长
+      if (this._sceneSurfaceCache.size > 60000) this._sceneSurfaceCache.clear()
+      this._sceneSurfaceCache.set(cacheKey, found)
+      return found
     }
 
+    /** 清空场景 3D 表面采样缓存（地表 / 模型变化后调用） @private */
+    private _invalidateSceneSurfaceCache(): void {
+      this._sceneSurfaceCache.clear()
+      this._sceneSurfacePrimsCache = null
+    }
+
+    /**
+     * 屏幕坐标射线与场景 glTF 模型做 CPU 求交（贴模型 / 混合贴地拾取用）。
+     * 不走 GPU `scene.pick` + `scene.pickPosition`：那两条每动一次鼠标要重渲染 + 回读两遍，
+     * 拖控制点时明显卡；命中不到时还偶尔返回远平面伪坐标。
+     * @returns 命中点的经纬度与高程；未命中返回 null
+     */
+    pickModelSurfaceAt(position: { x: number; y: number }): RoadSurfacePick | null {
+      const Cesium: any = this._Cesium
+      const viewer = this._viewer
+      const scene: any = viewer?.scene
+      if (!Cesium || !scene || !position) return null
+      const { models } = this._collectSceneSurfacePrimitives()
+      if (!models.length) return null
+      let ray: any
+      try {
+        const win =
+          typeof Cesium.Cartesian2 === 'function'
+            ? new Cesium.Cartesian2(position.x, position.y)
+            : position
+        ray = viewer?.camera?.getPickRay?.(win)
+      } catch {
+        ray = undefined
+      }
+      if (!ray) return null
+      const hit = this._pickSceneModelsByRay(ray, models)
+      if (!hit) return null
+      try {
+        const carto = Cesium.Cartographic.fromCartesian(hit)
+        if (!carto) return null
+        const lng = Cesium.Math.toDegrees(carto.longitude)
+        const lat = Cesium.Math.toDegrees(carto.latitude)
+        if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null
+        const out: RoadSurfacePick = { lng, lat }
+        if (typeof carto.height === 'number' && Number.isFinite(carto.height)) {
+          out.height = carto.height
+        }
+        return out
+      } catch {
+        return null
+      }
+    }
+
+    /**
+     * 场景里是否有 CPU 模型拾取能覆盖的 glTF 模型。
+     * 调用方（示例页）拿到 true 时，`pickModelSurfaceAt` 返回 null 就可以直接判定没打中模型，
+     * 不必再走 `scene.pick` + `scene.pickPosition` 的 GPU 拾取（每动一次鼠标 +6~65ms）。
+     */
+    hasPickableModels(): boolean {
+      return this._collectSceneSurfacePrimitives().models.length > 0
+    }
+
+    
     /** 采样地面 / 地形高程（不涉及模型） @private */
     private _sampleTerrainHeight(lng: number, lat: number): number | undefined {
       if (this._heightProvider) {
@@ -4594,11 +5260,50 @@ export function createRoadModule(): RoadConstructor {
 
     /**
      * 同步采样表面高程。
-     * - `clamp === 'model'`：高精度缓存 → 外部模型 provider → Cesium 场景深度采样
-     *   (`scene.sampleHeight`) → `scene.getHeight(..., CLAMP_TO_3D_TILE)`；
+     * - `clamp === 'model'`：高精度缓存 → 外部模型 provider → 场景 3D 表面采样
+     *   （glTF 走 CPU 竖直射线 `Model.prototype.pick`，3D Tiles 回退 `scene.sampleHeight`）；
      * - 其余模式：外部地表 provider → globe.sampleHeight / getHeight。
      * 取不到返回 undefined（调用方回退控制点高程 / 上次烘焙值）。
      */
+    /** 拖拽期间把完整重渲染合并到每帧最多一次：手柄即时跟随光标，路面/岔路口仍按真实高程精确重算 */
+    private _scheduleDragRender(road: RoadState): void {
+      this._dragRenderRoadId = road.id
+      if (this._dragRenderTimer !== null) return
+      const run = (): void => {
+        this._dragRenderTimer = null
+        const target = this._dragRenderRoadId ? this._roads.get(this._dragRenderRoadId) : undefined
+        if (!target || !this._drag) return
+        // 手柄重建也合并到这一帧里（指针事件可能一帧来好几次，逐次重建手柄只会白白耗性能）
+        if (this._dragHandlesDirty) {
+          this._dragHandlesDirty = false
+          this._refreshHandles()
+        }
+        this._renderRoad(target)
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        this._dragRenderIsRaf = true
+        this._dragRenderTimer = requestAnimationFrame(run)
+      } else {
+        this._dragRenderIsRaf = false
+        this._dragRenderTimer = setTimeout(run, 16)
+      }
+    }
+
+    private _cancelDragRender(): void {
+      if (this._dragRenderTimer === null) return
+      try {
+        if (this._dragRenderIsRaf && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(this._dragRenderTimer)
+        } else {
+          clearTimeout(this._dragRenderTimer)
+        }
+      } catch {
+        /* ignore */
+      }
+      this._dragRenderTimer = null
+      this._dragRenderRoadId = null
+    }
+
     private _sampleHeight(
       carto: any,
       lng?: number,
@@ -4654,37 +5359,10 @@ export function createRoadModule(): RoadConstructor {
             reportError(err, { scope: 'Road.modelHeightProvider' })
           }
         }
-        const scene: any = this._viewer?.scene
-        if (scene) {
-          if (!resolvedCarto && deg && Cesium?.Cartographic?.fromDegrees) {
-            try {
-              resolvedCarto = Cesium.Cartographic.fromDegrees(deg.lng, deg.lat)
-            } catch (err) {
-              resolvedCarto = undefined
-            }
-          }
-          if (resolvedCarto) {
-            if (
-              scene.sampleHeightSupported !== false &&
-              typeof scene.sampleHeight === 'function'
-            ) {
-              try {
-                const h = scene.sampleHeight(resolvedCarto)
-                if (typeof h === 'number' && Number.isFinite(h)) return h
-              } catch (err) {
-                reportError(err, { scope: 'Road.modelSceneSample' })
-              }
-            }
-            const clamp3dRef = Cesium?.HeightReference?.CLAMP_TO_3D_TILE
-            if (clamp3dRef !== undefined && typeof scene.getHeight === 'function') {
-              try {
-                const h = scene.getHeight(resolvedCarto, clamp3dRef)
-                if (typeof h === 'number' && Number.isFinite(h)) return h
-              } catch (err) {
-                reportError(err, { scope: 'Road.modelSceneGetHeight' })
-              }
-            }
-          }
+        if (deg && this._viewer?.scene) {
+          // 场景 3D 表面：glTF 走 CPU 竖直射线（视角无关、稳定），3D Tiles 回退 sampleHeight（已做值域校验）
+          const sceneH = this._sampleSceneSurfaceHeight(deg.lng, deg.lat)
+          if (typeof sceneH === 'number' && Number.isFinite(sceneH)) return sceneH
         }
         // 模型表面取不到：允许外部地形 provider 兜底，否则由调用方回退控制点 / 上次烘焙值
       }
@@ -5256,6 +5934,7 @@ export function createRoadModule(): RoadConstructor {
       }
       this._handleMap.clear()
       this._drag = null
+      this._dragHandlesDirty = false
     }
 
     /** 懒建手柄拖动监听；与绘制态 handler 相互独立 */
@@ -5264,16 +5943,83 @@ export function createRoadModule(): RoadConstructor {
       const Cesium = this._Cesium
       const canvas = this._viewer.scene.canvas
       const handler = new Cesium.ScreenSpaceEventHandler(canvas)
-      handler.setInputAction((movement: any) => this._onHandleDown(movement), Cesium.ScreenSpaceEventType.LEFT_DOWN)
-      handler.setInputAction((movement: any) => this._onHandleMove(movement), Cesium.ScreenSpaceEventType.MOUSE_MOVE)
-      handler.setInputAction(() => this._onHandleUp(), Cesium.ScreenSpaceEventType.LEFT_UP)
+      handler.setInputAction((movement: any) => {
+        if (this._nativeDrag) return
+        this._onHandleDown(movement)
+      }, Cesium.ScreenSpaceEventType.LEFT_DOWN)
+      handler.setInputAction((movement: any) => {
+        if (this._nativeDrag) return
+        this._onHandleMove(movement)
+      }, Cesium.ScreenSpaceEventType.MOUSE_MOVE)
+      handler.setInputAction(() => {
+        if (this._nativeDrag) return
+        this._onHandleUp()
+      }, Cesium.ScreenSpaceEventType.LEFT_UP)
       this._handleHandler = handler
+      // 捕获阶段先于 Cesium 相机控制器拿到 pointerdown：命中控制点时立刻锁定相机，
+      // 否则相机可能在 Road 的 LEFT_DOWN 回调之前就已进入旋转/平移手势，拖动控制点会连带拖走场景。
+      this._onCanvasHandleDown = (ev: any) => {
+        if (ev?.button !== 0) return
+        // 前一个 pointerdown 已经开始拖拽时，后续兼容 mouse 事件也拦下，避免相机控制器拿到
+        if (this._drag) {
+          ev.stopImmediatePropagation?.()
+          return
+        }
+        try {
+          const metaOf = (pos: { x: number; y: number }) => this._pickHandle(pos)
+          const rect = canvas.getBoundingClientRect?.()
+          const cssPos = {
+            x: ev.clientX - (rect?.left ?? 0),
+            y: ev.clientY - (rect?.top ?? 0)
+          }
+          // 兼容 canvas 存在 CSS 缩放 / DPR 换算的情况：两种坐标系都尝试命中
+          const scaleX = canvas.clientWidth ? (canvas.width || canvas.clientWidth) / canvas.clientWidth : 1
+          const scaleY = canvas.clientHeight ? (canvas.height || canvas.clientHeight) / canvas.clientHeight : 1
+          let meta = metaOf(cssPos)
+          if (!meta && (scaleX !== 1 || scaleY !== 1)) {
+            meta = metaOf({ x: cssPos.x * scaleX, y: cssPos.y * scaleY })
+          }
+          if (meta && (meta.kind === 'point' || meta.kind === 'tangent')) {
+            // 在捕获阶段直接终结事件：Cesium 相机控制器与笔刷都收不到这次按下。
+            ev.stopImmediatePropagation?.()
+            ev.preventDefault?.()
+            this._nativeDrag = true
+            this._setCameraInputs(false)
+            this._onHandleDown({ position: cssPos })
+          }
+        } catch {
+          // 拾取失败不影响后续 ScreenSpaceEventHandler 正常流程
+        }
+      }
+      try {
+        canvas?.addEventListener?.('pointerdown', this._onCanvasHandleDown, true)
+        canvas?.addEventListener?.('mousedown', this._onCanvasHandleDown, true)
+      } catch {
+        this._onCanvasHandleDown = null
+      }
       // 鼠标在画布外松开时也要结束拖拽并恢复相机，避免卡在锁定态
-      this._onWindowUp = () => this._onHandleUp()
+      this._onWindowUp = () => {
+        this._nativeDrag = false
+        this._onHandleUp()
+      }
+      const win = canvas?.ownerDocument?.defaultView || (typeof window !== 'undefined' ? window : null)
+      this._onWindowMove = (ev: any) => {
+        if (!this._nativeDrag || !this._drag) return
+        const rect = canvas.getBoundingClientRect?.()
+        this._onHandleMove({
+          endPosition: {
+            x: ev.clientX - (rect?.left ?? 0),
+            y: ev.clientY - (rect?.top ?? 0)
+          }
+        })
+      }
       try {
         canvas?.ownerDocument?.addEventListener?.('mouseup', this._onWindowUp)
+        win?.addEventListener?.('pointerup', this._onWindowUp)
+        win?.addEventListener?.('pointermove', this._onWindowMove)
       } catch {
         this._onWindowUp = null
+        this._onWindowMove = null
       }
     }
 
@@ -5287,14 +6033,35 @@ export function createRoadModule(): RoadConstructor {
         this._handleHandler = null
       }
       const doc = this._viewer?.scene?.canvas?.ownerDocument
+      const win = doc?.defaultView || (typeof window !== 'undefined' ? window : null)
       if (this._onWindowUp && doc?.removeEventListener) {
         try {
           doc.removeEventListener('mouseup', this._onWindowUp)
+          win?.removeEventListener?.('pointerup', this._onWindowUp)
+        } catch (err) {
+          reportError(err, { scope: 'Road.destroyHandleHandler' })
+        }
+      }
+      if (this._onWindowMove && win?.removeEventListener) {
+        try {
+          win.removeEventListener('pointermove', this._onWindowMove)
         } catch (err) {
           reportError(err, { scope: 'Road.destroyHandleHandler' })
         }
       }
       this._onWindowUp = null
+      this._onWindowMove = null
+      this._nativeDrag = false
+      const canvas = this._viewer?.scene?.canvas
+      if (this._onCanvasHandleDown && canvas?.removeEventListener) {
+        try {
+          canvas.removeEventListener('pointerdown', this._onCanvasHandleDown, true)
+          canvas.removeEventListener('mousedown', this._onCanvasHandleDown, true)
+        } catch (err) {
+          reportError(err, { scope: 'Road.destroyHandleHandler' })
+        }
+      }
+      this._onCanvasHandleDown = null
       this._setCursor('')
     }
 
@@ -5361,22 +6128,29 @@ export function createRoadModule(): RoadConstructor {
         dragRoad?.surface.clamp
       )
       if (!point) return
+      // 融合后的道路同样允许拖动控制点：岔路口裁切几何每次渲染都由主干/支路最新
+      // 中心线与边线实时计算，拖动后主干重渲染会联动刷新挂接支路。
       const road = dragRoad
       if (!road) return
-      if (this._isRoadFusionLocked(road)) return
       const idx = this._drag.index
 
       if (this._drag.kind === 'point') {
         // 拾取结果只有坐标：只改位置，保留用户调好的切线与弧度，
         // 否则拖完控制球后样条会回退到默认走向，看起来像道路被还原。
         road.points = setPointPosition(road.points, idx, point)
-        this._renderRoad(road)
-        const positions = this._controlPositions(road)
-        const entity = this._roadLayer?.entities?.getById?.(this._pointHandleId(road.id, idx))
-        if (entity && positions[idx]) entity.position = positions[idx]
-        // 十字臂与切线杆跟随控制点移动，避免拖点时视觉滞后
-        this._refreshCrossOnly(road, idx)
-        if (this._activeIndex === idx) this._refreshTangentOnly(road, idx)
+        // 先即时更新手柄/十字臂让指针跟手，完整路面与岔路口重渲染合并到每帧一次（仍精确）
+        if (this._three) {
+          // three 后端：手柄（点 + 十字臂 + 切线杆）重建与路面重渲染一起合并到 rAF 里做一次；
+          // pointermove 频率高于帧率时逐次重建（且旧实现还重建两遍）是拖拽发涩的主要来源之一
+          this._dragHandlesDirty = true
+        } else {
+          const positions = this._controlPositions(road)
+          const entity = this._roadLayer?.entities?.getById?.(this._pointHandleId(road.id, idx))
+          if (entity && positions[idx]) entity.position = positions[idx]
+          this._refreshCrossOnly(road, idx)
+          if (this._activeIndex === idx) this._refreshTangentOnly(road, idx)
+        }
+        this._scheduleDragRender(road)
         return
       }
 
@@ -5392,15 +6166,26 @@ export function createRoadModule(): RoadConstructor {
           dLat = -dLat
         }
         p.tangent = clampTangentByGeometry(road.points, idx, { lng: dLng, lat: dLat })
-        this._renderRoad(road)
-        this._refreshTangentOnly(road, idx)
+        if (this._three) this._dragHandlesDirty = true
+        else this._refreshTangentOnly(road, idx)
+        this._scheduleDragRender(road)
       }
     }
 
     private _onHandleUp(): void {
       if (this._drag) {
         const road = this._roads.get(this._drag.roadId)
-        if (road) this._emit({ type: 'update', road: cloneRoadState(road) })
+        const handlesDirty = this._dragHandlesDirty
+        this._dragHandlesDirty = false
+        // 松手时取消尚未执行的合并帧，并按最新位置做一次精确重渲染（地形/模型/岔路口全部实算）
+        this._cancelDragRender()
+        if (road) {
+          this._renderRoad(road)
+          if (handlesDirty || this._three) this._refreshHandles()
+          this._emit({ type: 'update', road: cloneRoadState(road) })
+        }
+      } else {
+        this._dragHandlesDirty = false
       }
       this._drag = null
       this._setCameraInputs(true)
@@ -5518,6 +6303,7 @@ export function createRoadModule(): RoadConstructor {
     /** 释放监听与图层，幂等；外部传入的 viewer 不销毁 */
     destroy(): void {
       if (this._disposed) return
+      this._cancelDragRender()
       if (this._surfaceRefreshTimer) {
         clearTimeout(this._surfaceRefreshTimer)
         this._surfaceRefreshTimer = null
@@ -5529,6 +6315,7 @@ export function createRoadModule(): RoadConstructor {
       this._centerlineCache.clear()
       this._modelDetailedHeights.clear()
       this._modelDetailedPending.clear()
+      this._invalidateSceneSurfaceCache()
       this.exitMerge()
       this._destroyHandler()
       this._destroyHandleHandler()

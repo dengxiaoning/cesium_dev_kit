@@ -3634,3 +3634,293 @@ describe('Road 多次融合：已融合道路继续融合与取消恢复', () =>
     road.destroy()
   })
 })
+
+describe('道路融合岔路口：支路裁切与层级兜底', () => {
+  const LAT_PER_M = 1 / 111320
+  const line = (id: string, from: [number, number], to: [number, number], width = 12) => ({
+    id,
+    points: [
+      { lng: from[0], lat: from[1] },
+      { lng: to[0], lat: to[1] }
+    ],
+    surface: { width },
+    createdAt: '2026-01-01T00:00:00.000Z'
+  })
+
+  function makeThreeCesium() {
+    const base = makeCesium()
+    return {
+      ...base,
+      Cartesian3: {
+        fromDegrees: (lng: number, lat: number, height: number) => ({
+          x: lng * 111000,
+          y: lat * 111000,
+          z: height
+        })
+      },
+      Cartographic: {
+        fromCartesian: (c: any) => ({ longitude: 0, latitude: 0, height: c.z ?? 0 }),
+        fromDegrees: (lng: number, lat: number) => ({ longitude: lng, latitude: lat })
+      }
+    }
+  }
+
+  function setupThree(extra: any[] = []) {
+    const road: any = new Road(makeViewer(), makeThreeCesium())
+    road.setHeightProvider(() => 1000)
+    const scene = new THREE.Scene()
+    road.attachThreeRenderer({ three: THREE, scene })
+    road.applyState([
+      line('host', [104.0, 30.0], [104.02, 30.0], 12),
+      line('branch', [104.01, 29.995], [104.01, 29.99996], 10),
+      ...extra
+    ])
+    return { road, scene }
+  }
+
+  it('three 斜边融合：支路按主干路缘裁切，_bandEdges 保留未裁切原边线', () => {
+    const { road, scene } = setupThree()
+    const res = road.mergeRoad('branch', 'host')
+    expect(res.ok).toBe(true)
+    expect(res.kind).toBe('oblique')
+
+    const branch = road._roads.get('branch')
+    const hostBand = road._junctionHostBands.get('host')
+    expect(hostBand).toBeTruthy()
+    expect(hostBand.halfWidth).toBeCloseTo(6, 5)
+
+    const clipped = road._renderBands.get('branch')
+    expect(clipped).toBeTruthy()
+    expect(clipped.clipped).toBe(true)
+    expect(clipped.points.length).toBe(clipped.left.length)
+    expect(clipped.points.length).toBe(clipped.right.length)
+
+    // 车辆高程继续用未裁切 _bandEdges：长度等于中心线采样点数，大于裁切后点数
+    const edges = road._bandEdges.get('branch')
+    const centerline = road._centerlineLngLat(branch)
+    expect(edges.left.length).toBe(centerline.length)
+    expect(clipped.points.length).toBeLessThanOrEqual(edges.left.length)
+    // 未裁切的 _bandEdges 仍延伸到锚点中心（纬度≈30），裁切后接入端退到主干南侧路缘
+    const edgeEndLat = edges.left[edges.left.length - 1].lat
+    expect((30 - edgeEndLat) * 111320).toBeLessThan(0.2)
+    const lastClipped = clipped.points[clipped.points.length - 1]
+    expect(lastClipped.lat).toBeLessThan(edgeEndLat)
+    const firstDist = (30 - lastClipped.lat) * 111320
+    expect(firstDist).toBeGreaterThan(5.4)
+    expect(firstDist).toBeLessThan(6.6)
+    // 封口左右点高程取主干路缘高程
+    expect(clipped.left[clipped.left.length - 1].height).toBeCloseTo(1000, 0)
+    expect(clipped.right[clipped.right.length - 1].height).toBeCloseTo(1000, 0)
+
+    // 层级兜底：支路 renderOrder 低于主干
+    const hostMesh: any = scene.getObjectByName('__road-three-host')
+    const branchMesh: any = scene.getObjectByName('__road-three-branch')
+    expect(hostMesh.renderOrder).toBe(320)
+    expect(branchMesh.renderOrder).toBe(100)
+
+    // 普通道路不受影响：不产生 _renderBands，renderOrder 保持 300
+    road.applyState([line('normal', [104.0, 30.01], [104.02, 30.01], 8)])
+    const normalMesh: any = scene.getObjectByName('__road-three-normal')
+    expect(normalMesh.renderOrder).toBe(300)
+    expect(road._renderBands.has('normal')).toBe(false)
+    road.destroy()
+  })
+
+  it('主干 setWidth / 改材质后支路按新路缘重新裁切', () => {
+    const { road } = setupThree()
+    road.mergeRoad('branch', 'host')
+    road.setWidth('host', 20)
+    expect(road._junctionHostBands.get('host').halfWidth).toBeCloseTo(10, 5)
+    const clipped = road._renderBands.get('branch')
+    expect(clipped.clipped).toBe(true)
+    const lastClipped = clipped.points[clipped.points.length - 1]
+    const firstDist = (30 - lastClipped.lat) * 111320
+    expect(firstDist).toBeGreaterThan(9.3)
+    expect(firstDist).toBeLessThan(10.7)
+
+    road.setSurface('host', { clamp: 'terrain' })
+    expect(road._renderBands.get('branch').clipped).toBe(true)
+    road.destroy()
+  })
+
+  it('三个渲染后端之外的 Cesium 后端：融合道路走裁切后的 polygon，普通道路仍走 corridor', () => {
+    const road: any = new Road(makeViewer(), makeCeseseumFallback())
+    road.applyState([
+      line('host', [104.0, 30.0], [104.02, 30.0], 12),
+      line('branch', [104.01, 29.995], [104.01, 29.99996], 10),
+      line('normal', [104.0, 30.01], [104.02, 30.01], 8)
+    ])
+    const res = road.mergeRoad('branch', 'host')
+    expect(res.ok).toBe(true)
+    const hostEntity = road._entities.get('host')
+    const branchEntity = road._entities.get('branch')
+    const normalEntity = road._entities.get('normal')
+    expect(hostEntity.polygon).toBeTruthy()
+    expect(branchEntity.polygon).toBeTruthy()
+    expect(branchEntity.corridor).toBeUndefined()
+    expect(normalEntity.corridor).toBeTruthy()
+    // Cesium 后端同样完成裁切，且 _bandEdges 仍是未裁切原边线
+    const clipped = road._renderBands.get('branch')
+    expect(clipped.clipped).toBe(true)
+    const originalEdges = road._bandEdges.get('branch')
+    expect(originalEdges.left.length).toBe(road._centerlineLngLat(road._roads.get('branch')).length)
+    const edgeEndLat = originalEdges.left[originalEdges.left.length - 1].lat
+    const lastClipped = clipped.points[clipped.points.length - 1]
+    expect((30 - edgeEndLat) * 111320).toBeLessThan(0.2)
+    expect((30 - lastClipped.lat) * 111320).toBeGreaterThan(5.4)
+    road.destroy()
+  })
+
+  it('取消融合 / 删除主干 / 存档往返：清理裁切缓存并恢复支路完整路面', () => {
+    const { road } = setupThree()
+    const res = road.mergeRoad('branch', 'host')
+    expect(road._renderBands.get('branch').clipped).toBe(true)
+
+    // 取消融合
+    expect(road.unmergeRoad(res.fusionId!).ok).toBe(true)
+    expect(road._renderBands.has('branch')).toBe(false)
+    expect(road._junctionHostBands.has('host')).toBe(false)
+    expect(road._renderBands.has('host')).toBe(false)
+
+    // 再次融合后删除主干
+    const res2 = road.mergeRoad('branch', 'host')
+    expect(res2.ok).toBe(true)
+    expect(road._renderBands.get('branch').clipped).toBe(true)
+    road.remove('host')
+    expect(road._junctionHostBands.has('host')).toBe(false)
+    expect(road._renderBands.has('branch')).toBe(false)
+    expect(road._roads.get('branch').mergeRef).toBeUndefined()
+
+    // 存档往返：重新融合并 capture -> clear -> applyState 后仍正确裁切
+    road.applyState([
+      line('host', [104.0, 30.0], [104.02, 30.0], 12),
+      line('branch', [104.01, 29.995], [104.01, 29.99996], 10)
+    ])
+    expect(road.mergeRoad('branch', 'host').ok).toBe(true)
+    const saved = road.captureState()
+    road.clear()
+    const applied = road.applyState(saved)
+    expect(applied.restored).toBe(2)
+    expect(road._renderBands.get('branch')?.clipped).toBe(true)
+    road.destroy()
+  })
+})
+
+function makeCeseseumFallback() {
+  return makeCesium()
+}
+
+
+describe('道路在编辑地形上的贴合（覆盖区细分 + 边线真实取高）', () => {
+  function makeThreeCesium() {
+    const base = makeCesium()
+    return {
+      ...base,
+      Cartesian3: {
+        fromDegrees: (lng: number, lat: number, height: number) => ({
+          x: lng * 111000,
+          y: lat * 111000,
+          z: height
+        })
+      },
+      Cartographic: {
+        fromCartesian: (c: any) => ({ longitude: 0, latitude: 0, height: c.z ?? 0 }),
+        fromDegrees: (lng: number, lat: number) => ({ longitude: lng, latitude: lat })
+      }
+    }
+  }
+
+  it('coversRegion 区域内的道路：渲染带按 2 m 细分并逐点取高、边线按真实地表抬降', () => {
+    const road: any = new Road(makeViewer(), makeThreeCesium())
+    const Cesium: any = makeThreeCesium()
+    // 基线高程 1000，沿经度方向每 8m 之间叠加一个凸包（模拟笔刷刷出的坎）
+    const refLng = 104.0
+    const refLat = 30.0
+    const baseHeight = (lng: number, lat: number) => {
+      const x = (lng - refLng) * 111320 * Math.cos((refLat * Math.PI) / 180)
+      const y = (lat - refLat) * 111320
+      // 横向中心线上方、周期 8m 的凸包，峰值 1.2m；横向 ±6m 处再叠加高差
+      const ridge = 1.2 * Math.max(0, 1 - Math.abs(((x % 8) + 8) % 8 - 4) / 2)
+      const side = (0.8 * y) / 6
+      return 1000 + ridge + side
+    }
+    const provider: any = (lng: number, lat: number) => baseHeight(lng, lat)
+    provider.coversRegion = () => true
+    road.setHeightProvider(provider)
+    const scene = new THREE.Scene()
+    road.attachThreeRenderer({ three: THREE, scene })
+
+    const captured: any[] = []
+    const originalSetRoad = road._three.setRoad.bind(road._three)
+    road._three.setRoad = (id: string, surface: any) => {
+      captured.push({ id, surface })
+      return originalSetRoad(id, surface)
+    }
+
+    road.applyState([
+      {
+        id: 'edited',
+        points: [
+          { lng: refLng + 0.0000001 * 0.01, lat: refLat },
+          { lng: refLng + 0.0009, lat: refLat }
+        ],
+        surface: { width: 12, clamp: 'terrain' },
+        createdAt: '2026-01-01T00:00:00.000Z'
+      }
+    ])
+    const call = captured.find((c) => c.id === 'edited')
+    expect(call).toBeTruthy()
+    const surface = call.surface
+    const state = road._roads.get('edited')
+    const centerline = road._centerlineLngLat(state)
+    // 渲染顶点比 8m 基线更密（编辑区细分到约 2m）
+    expect(surface.points.length).toBeGreaterThan(centerline.length * 2)
+    // `_bandEdges` 保持未细分点数（车辆索引对齐）
+    expect(road._bandEdges.get('edited').left.length).toBe(centerline.length)
+
+    // 细分点高程等于真实地表（不是两站线性插值）
+    let matched = 0
+    for (let i = 1; i < surface.points.length - 1; i++) {
+      const p = surface.points[i]
+      expect(p.height).toBeCloseTo(baseHeight(p.lng, p.lat), 2)
+      matched++
+    }
+    expect(matched).toBeGreaterThan(10)
+
+    // 左右边线按真实地表取高：同一截面上坡侧（y>0）应比下坡侧高约 0.8m
+    const mid = Math.floor(surface.points.length / 2)
+    const lh = surface.left[mid].height
+    const rh = surface.right[mid].height
+    expect(Math.abs(lh - rh)).toBeGreaterThan(0.6)
+    road.destroy()
+  })
+
+  it('未声明 coversRegion 的普通高程 provider：不触发细分，保持原 8 m 渲染带', () => {
+    const road: any = new Road(makeViewer(), makeThreeCesium())
+    road.setHeightProvider(() => 1000)
+    const scene = new THREE.Scene()
+    road.attachThreeRenderer({ three: THREE, scene })
+    const captured: any[] = []
+    const originalSetRoad = road._three.setRoad.bind(road._three)
+    road._three.setRoad = (id: string, surface: any) => {
+      captured.push({ id, surface })
+      return originalSetRoad(id, surface)
+    }
+    road.applyState([
+      {
+        id: 'plain',
+        points: [
+          { lng: 104.0, lat: 30.0 },
+          { lng: 104.001, lat: 30.0 }
+        ],
+        surface: { width: 12 },
+        createdAt: '2026-01-01T00:00:00.000Z'
+      }
+    ])
+    const call = captured.find((c) => c.id === 'plain')
+    const state = road._roads.get('plain')
+    expect(call.surface.points.length).toBe(road._centerlineLngLat(state).length)
+    road.destroy()
+  })
+})
+

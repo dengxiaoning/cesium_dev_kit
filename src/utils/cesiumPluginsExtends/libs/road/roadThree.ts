@@ -128,6 +128,11 @@ export interface RoadThreeSurface {
   repeat?: { x?: number; y?: number }
   /** UV 方向修正 */
   uv?: TextureUvLike
+  /**
+   * 岔路口层级优先级：主干 `1`、普通道路缺省 `0`、支路 `-1`。
+   * 仅影响绘制顺序与极小深度偏置（重叠兜底），普通道路保持原有表现。
+   */
+  layerPriority?: number
 }
 
 interface VehicleRuntime {
@@ -208,6 +213,17 @@ export class RoadThreeLayer {
     activeIndex: number | null
     tangents: Array<{ in: RoadThreePoint; out: RoadThreePoint }>
     visible: boolean
+  } | null = null
+  /** 手柄共享资源（几何 / 材质只建一次，重建手柄时复用，避免每帧新建 + 销毁导致 GPU 缓冲反复上传） */
+  private handleAssets: {
+    sphere: any
+    spherePick: any
+    cylinder: any
+    cone: any
+    pointMat: any
+    crossMat: any
+    whiteMat: any
+    pickMat: any
   } | null = null
   /** 手柄尺寸系数（由 Road 按相机高度注入；不注入时用相机矩阵估算） */
   private handleScaleValue = 0
@@ -399,12 +415,16 @@ export class RoadThreeLayer {
     // 请求同一 program key，融合渲染器偶发拿到已释放的程序 —— 路面网格在场景里、
     // 材质参数也对，但一个像素都不出（用户看到的「缩放后路面带消失、改材质下拉又显示」）。
     // 规格没变就只原地替换几何属性、网格和材质原样留着；规格变了才换材质。
+    const layerPriority = typeof surface.layerPriority === 'number' ? surface.layerPriority : 0
+    const layerBiasMeters = layerPriority < 0 ? 0.05 : 0
+    const roadRenderOrder = layerPriority < 0 ? 100 : layerPriority > 0 ? 320 : 300
     const signature = JSON.stringify({
       color: surface.color ?? '#3f444c',
       opacity: surface.opacity ?? 0.95,
       image: surface.image || '',
       repeat: surface.repeat || null,
-      uv: surface.uv || null
+      uv: surface.uv || null,
+      layerPriority
     })
     const buildMaterial = () => {
       const materialOptions: Record<string, unknown> = {
@@ -454,21 +474,24 @@ export class RoadThreeLayer {
         // （模型）之后绘制，深度一赢就直接把车画没了。
         // 被盖掉的模型高度 ≈ bias·sin(俯角)：旧 4m / 30° 是 2m，新 0.3m / 30° 是 0.15m。
         uDepthBias: { value: 0.0005 },
-        uDepthBiasMin: { value: 0.3 }
+        uDepthBiasMin: { value: 0.3 },
+        // 岔路口层级兜底：支路额外压近 0.05m（普通道路 / 主干为 0，与原逻辑一致）
+        uLayerBias: { value: layerBiasMeters }
       }
       material.onBeforeCompile = (shader: any) => {
         shader.uniforms.uViewHW = roadUniforms.uViewHW
         shader.uniforms.uMinHalfPx = roadUniforms.uMinHalfPx
         shader.uniforms.uDepthBias = roadUniforms.uDepthBias
         shader.uniforms.uDepthBiasMin = roadUniforms.uDepthBiasMin
+        shader.uniforms.uLayerBias = roadUniforms.uLayerBias
         shader.vertexShader = shader.vertexShader
           .replace(
             '#include <common>',
-            '#include <common>\nattribute vec3 aCenter;\nuniform vec2 uViewHW;\nuniform float uMinHalfPx;\nuniform float uDepthBias;\nuniform float uDepthBiasMin;'
+            '#include <common>\nattribute vec3 aCenter;\nuniform vec2 uViewHW;\nuniform float uMinHalfPx;\nuniform float uDepthBias;\nuniform float uDepthBiasMin;\nuniform float uLayerBias;'
           )
           .replace(
             '#include <logdepthbuf_vertex>',
-            '#include <logdepthbuf_vertex>\n#ifdef USE_LOGDEPTHBUF\n\tvFragDepth = max( vFragDepth - max( uDepthBiasMin, uDepthBias * vFragDepth ), 1e-6 );\n#endif'
+            '#include <logdepthbuf_vertex>\n#ifdef USE_LOGDEPTHBUF\n\tvFragDepth = max( vFragDepth - max( uDepthBiasMin, uDepthBias * vFragDepth ) - uLayerBias, 1e-6 );\n#endif'
           )
           .replace(
             '#include <project_vertex>',
@@ -530,7 +553,7 @@ export class RoadThreeLayer {
         if (mesh.parent) mesh.parent.remove(mesh)
         this.root.add(mesh)
       }
-      mesh.renderOrder = 300
+      mesh.renderOrder = roadRenderOrder
       mesh.frustumCulled = false
       mesh.onBeforeRender = this._syncRoadUniforms
       return true
@@ -554,7 +577,7 @@ export class RoadThreeLayer {
     // 只读区域视图是 100 + zIndex、裙边同号。排在它们之前时，静态视图的
     // polygonOffset（-1）会在远景深度精度变粗后把 0.3m 抬升的路面吃掉 ——
     // 表现为「缩放后路面带整条消失、手柄还在」。这里排到最后（描边环 900 之前）。
-    mesh.renderOrder = 300
+    mesh.renderOrder = roadRenderOrder
     // 一条路只有一个网格，不做视锥剔除：包围球在视距切换 / 宽度变更重建时偶发失真，
     // 一旦被剔除就是整条路面带消失（手柄是另外的网格，所以点还在）。省这个剔除没收益。
     mesh.frustumCulled = false
@@ -696,16 +719,54 @@ export class RoadThreeLayer {
     visible: boolean
   ): void {
     if (this.disposed) return
-    clearGroup(this.root, this.handles)
+    detachGroupChildren(this.handles)
     this.handleRefs = { roadId, points, activeIndex, tangents, visible }
     if (!visible || !points.length) return
     this.buildHandles()
   }
 
-  /** 隐藏 / 清空手柄 */
+  /** 隐藏 / 清空手柄（只摘除网格，共享几何 / 材质留给下次复用） */
   clearHandles(): void {
     this.handleRefs = null
-    if (this.handles) clearGroup(this.root, this.handles)
+    detachGroupChildren(this.handles)
+  }
+
+  /** 手柄共享几何 / 材质：懒创建一次，后续重建手柄直接复用 */
+  private handleResources() {
+    if (this.handleAssets) return this.handleAssets
+    const THREE = this.THREE
+    this.handleAssets = {
+      sphere: new THREE.SphereGeometry(1, 16, 12),
+      spherePick: new THREE.SphereGeometry(1, 12, 10),
+      cylinder: new THREE.CylinderGeometry(1, 1, 1, 8),
+      cone: new THREE.ConeGeometry(1, 1, 12),
+      pointMat: new THREE.MeshBasicMaterial({
+        color: new THREE.Color('#ffd75e'),
+        depthTest: false,
+        transparent: true,
+        opacity: 1
+      }),
+      crossMat: new THREE.MeshBasicMaterial({
+        color: new THREE.Color('#ffe9a8'),
+        depthTest: false,
+        transparent: true,
+        opacity: 1
+      }),
+      whiteMat: new THREE.MeshBasicMaterial({
+        color: new THREE.Color('#ffffff'),
+        depthTest: false,
+        transparent: true,
+        opacity: 1
+      }),
+      // 拾取用的透明大球：视觉不可见，但让射线容易命中（解决小圆点难拖）
+      pickMat: new THREE.MeshBasicMaterial({
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        colorWrite: false
+      })
+    }
+    return this.handleAssets
   }
 
   /** 按 handleRefs 生成手柄网格（尺寸随相机距离实时缩放） */
@@ -715,33 +776,13 @@ export class RoadThreeLayer {
     const THREE = this.THREE
     const { roadId, points, activeIndex, tangents } = ref
 
-    // 几何统一按「半径 1」建，靠 scale 缩放，重建时可复用同一批材质
-    const sphere = new THREE.SphereGeometry(1, 16, 12)
-    const pointMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color('#ffd75e'),
-      depthTest: false,
-      transparent: true,
-      opacity: 1
-    })
-    const crossMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color('#ffe9a8'),
-      depthTest: false,
-      transparent: true,
-      opacity: 1
-    })
-    const whiteMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color('#ffffff'),
-      depthTest: false,
-      transparent: true,
-      opacity: 1
-    })
-    // 拾取用的透明大球：视觉不可见，但让射线容易命中（解决小圆点难拖）
-    const pickMat = new THREE.MeshBasicMaterial({
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      colorWrite: false
-    })
+    // 几何统一按「半径 1」建，靠 scale 缩放；几何与材质都复用实例上的共享资源
+    const res = this.handleResources()
+    const sphere = res.sphere
+    const pointMat = res.pointMat
+    const crossMat = res.crossMat
+    const whiteMat = res.whiteMat
+    const pickMat = res.pickMat
 
     points.forEach((p, index) => {
       // 落在路面高程面（+ROAD_SURFACE_LIFT），否则比路面低 30 cm
@@ -809,8 +850,10 @@ export class RoadThreeLayer {
     const unit = dir.clone().normalize()
     const meta: RoadThreeHandleHit = { roadId, index, kind: 'tangent', end }
 
+    const res = this.handleResources()
+
     // 杆
-    const rod = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 8), material)
+    const rod = new THREE.Mesh(res.cylinder, material)
     rod.position.copy(new THREE.Vector3().addVectors(center, tip).multiplyScalar(0.5))
     rod.scale.set(0.075 * s, len, 0.075 * s)
     rod.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), unit)
@@ -819,7 +862,7 @@ export class RoadThreeLayer {
     this.handles.add(rod)
 
     // 端部球
-    const knob = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), material)
+    const knob = new THREE.Mesh(res.sphere, material)
     knob.position.copy(tip)
     knob.scale.setScalar(0.42 * s)
     knob.renderOrder = HANDLE_DOT_ORDER
@@ -827,7 +870,7 @@ export class RoadThreeLayer {
     this.handles.add(knob)
 
     // 端部箭头锥（指外侧，表示可沿该方向拖动）
-    const head = new THREE.Mesh(new THREE.ConeGeometry(1, 1, 12), material)
+    const head = new THREE.Mesh(res.cone, material)
     head.position.copy(tip).add(unit.clone().multiplyScalar(len > 0.001 ? 0.55 * s : 0))
     head.scale.set(0.3 * s, 0.9 * s, 0.3 * s)
     head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), unit)
@@ -836,14 +879,14 @@ export class RoadThreeLayer {
     this.handles.add(head)
 
     // 拾取球（端部为主）
-    const pick = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 10), pickMaterial)
+    const pick = new THREE.Mesh(res.spherePick, pickMaterial)
     pick.position.copy(tip)
     pick.scale.setScalar(1.1 * s)
     pick.userData.__handle = meta
     this.handles.add(pick)
 
     // 拾取杆：白色杆很细（屏幕上常常不足 1px），单独加一根透明粗杆让它整段可抓
-    const pickRod = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 8), pickMaterial)
+    const pickRod = new THREE.Mesh(res.cylinder, pickMaterial)
     pickRod.position.copy(new THREE.Vector3().addVectors(center, tip).multiplyScalar(0.5))
     pickRod.scale.set(0.55 * s, len, 0.55 * s)
     pickRod.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), unit)
@@ -865,8 +908,9 @@ export class RoadThreeLayer {
     const THREE = this.THREE
     const unit = dir.clone().normalize()
     const barLen = Math.max(1e-3, length - headRadius * 1.6)
+    const res = this.handleResources()
 
-    const bar = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 8), material)
+    const bar = new THREE.Mesh(res.cylinder, material)
     bar.position.copy(center).add(unit.clone().multiplyScalar(barLen / 2))
     bar.scale.set(thickness, barLen, thickness)
     bar.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), unit)
@@ -874,7 +918,7 @@ export class RoadThreeLayer {
     bar.userData.__handle = meta
     this.handles.add(bar)
 
-    const head = new THREE.Mesh(new THREE.ConeGeometry(1, 1, 12), material)
+    const head = new THREE.Mesh(res.cone, material)
     head.position.copy(center).add(unit.clone().multiplyScalar(barLen + headRadius * 0.8))
     head.scale.set(headRadius, headRadius * 1.9, headRadius)
     head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), unit)
@@ -898,7 +942,7 @@ export class RoadThreeLayer {
       this.handleScaleValue = value
     }
     if (this.handleRefs?.visible && this.handleRefs.points.length) {
-      clearGroup(this.root, this.handles)
+      detachGroupChildren(this.handles)
       this.buildHandles()
     }
   }
@@ -941,7 +985,7 @@ export class RoadThreeLayer {
     const ref = this.handleRefs
     if (!ref) return
     ref.points = points
-    clearGroup(this.root, this.handles)
+    detachGroupChildren(this.handles)
     this.buildHandles()
   }
 
@@ -1472,6 +1516,7 @@ export class RoadThreeLayer {
     this.clearRoads()
     this.clearPreview()
     clearGroup(this.root, this.handles)
+    this.handleAssets = disposeHandleAssets(this.handleAssets)
     this.THREE.Object3D.prototype.remove.call(this.scene, this.root)
     this.root.clear?.()
   }
@@ -1524,6 +1569,20 @@ function clearGroup(root: any, group: any): void {
     group.remove(child)
     disposeObject(null, child)
   }
+}
+
+/** 只把子节点从组里摘掉，不销毁几何 / 材质（供复用共享资源的手柄使用） */
+function detachGroupChildren(group: any): void {
+  if (!group) return
+  for (const child of [...(group.children ?? [])]) group.remove(child)
+}
+
+/** 销毁手柄共享资源（仅在 RoadThree.destroy 时调用） */
+function disposeHandleAssets(assets: Record<string, any> | null): null {
+  if (assets) {
+    for (const key of Object.keys(assets)) assets[key]?.dispose?.()
+  }
+  return null
 }
 
 function disposeObject(THREE: any, object: any): void {

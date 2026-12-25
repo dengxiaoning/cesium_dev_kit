@@ -771,8 +771,9 @@ export default defineComponent({
             const maxLat = bounds.maxLat + pad
             for (const key of this.roadHeightCache.keys()) {
               const comma = key.indexOf(',')
-              const lng = Number(key.slice(0, comma))
-              const lat = Number(key.slice(comma + 1))
+              // key 约定：`Math.round(lng*1e6),Math.round(lat*1e6)`（整数拼串）
+              const lng = Number(key.slice(0, comma)) / 1e6
+              const lat = Number(key.slice(comma + 1)) / 1e6
               if (
                 lng >= minLng &&
                 lng <= maxLng &&
@@ -1061,15 +1062,17 @@ export default defineComponent({
     applyTerrainBindings() {
       if (!this.kit) return
       // 高程来源：编辑区格网（纯内存插值，便宜）→ 区外退回 Cesium 原生地形
+      const sampleOpts = { fallback: 'none' as const }
       const heightProvider: any = (lng: number, lat: number) => {
-        const key = `${lng.toFixed(6)},${lat.toFixed(6)}`
+        // 整数拼串 key（精度 1e-6° ≈ 0.1 m），比 toFixed(6) + 模板串便宜数倍
+        const key = Math.round(lng * 1e6) + ',' + Math.round(lat * 1e6)
         // 缓存优先：拖一次路宽滑块会连续触发几十次 _renderRoad，
         // 每条路 3000+ 采样点若每次都走 globe.getHeight（~1.3 ms/点）就是几十秒的同步阻塞
         const cached = this.roadHeightCache.get(key)
         if (typeof cached === 'number' && Number.isFinite(cached))
           return cached + SURFACE_LIFT
         if (this.roadHeightCache.size > 120000) this.roadHeightCache.clear()
-        const h = this.terrainEdit?.sampleHeight(lng, lat, { fallback: 'none' })
+        const h = this.terrainEdit?.sampleHeight(lng, lat, sampleOpts)
         if (typeof h === 'number' && Number.isFinite(h)) {
           this.roadHeightCache.set(key, h)
           return h + SURFACE_LIFT
@@ -1154,6 +1157,21 @@ export default defineComponent({
     pickModelSurfaceAt(position: { x: number; y: number }) {
       const viewer = this.viewer
       if (!viewer) return null
+      // 优先走道路模块的 CPU 射线求交（Model.prototype.pick，视角无关）：不依赖 GPU pick，拖控制点不卡
+      const cpuPick = this.kit?.road?.pickModelSurfaceAt?.(position)
+      if (cpuPick && Number.isFinite(cpuPick.lng) && Number.isFinite(cpuPick.lat)) {
+        return {
+          lng: cpuPick.lng,
+          lat: cpuPick.lat,
+          height:
+            typeof cpuPick.height === 'number' && Number.isFinite(cpuPick.height)
+              ? cpuPick.height
+              : undefined
+        }
+      }
+      // CPU 射线已确认「场景里的 glTF 模型就这些、光标射线没打中任何一个」→ 直接判未命中，
+      // 不让 GPU 的 scene.pick + pickPosition 再判一遍（每动一次鼠标 +6~65ms）
+      if (this.kit?.road?.hasPickableModels?.()) return null
       try {
         const win = new Cesium.Cartesian2(position.x, position.y)
         const picked: any = viewer.scene.pick(win)

@@ -34,6 +34,7 @@ import {
 import { buildImageryTexture, slopeDrapeOffset } from './terrain/terrainTexture'
 import { buildEditMask } from './terrain/terrainEditMask'
 import { rayMarchStep } from './terrain/terrainPick'
+import { createRenderedHeightSampler } from './terrain/renderedTerrainHeight'
 import { packHeights, unpackHeights } from './terrain/terrainData'
 import type { TerrainHeightsPayload } from './terrain/terrainData'
 import { applyTerrainTemplate } from './terrain/terrainTemplates'
@@ -2259,6 +2260,8 @@ export function createTerrainEditModule() {
     this._normalsTimer = null
     this._followCamera = null
     this._followCarto = null
+    // 「当前渲染地形」高度的快速采样器（按 globe 实例建一次，见 renderedTerrainHeight.ts）
+    this._renderedHeightSampler = null
     this._underground = false
     // 边界裙边：顶点索引对 + 每个边界顶点当前的裙边深度
     this._skirtEdges = null
@@ -3155,9 +3158,22 @@ export function createTerrainEditModule() {
       // `_levelZeroTiles` 还没建立时 getHeight 一定拿不到值
       const surface = (globe as any)._surface
       if (!surface || !(surface as any)._levelZeroTiles) return null
-      if (!this._followCarto) this._followCarto = new Cesium.Cartographic()
-      const carto = Cesium.Cartographic.fromDegrees(lng, lat, 0, this._followCarto)
-      const height = globe.getHeight(carto)
+      // 快速路径：走当前渲染瓦片的三角网 + 空间桶索引，与 globe.getHeight 同源同值
+      // （同一张网格、同一个平面插值），但把它的「全瓦片三角形线性扫描」换成 O(1) 级查询。
+      // 道路在未涂抹的编辑区里逐顶点取高、拾取沿射线行进每一步都要读它：原来 0.6~1.2ms/次
+      // 会让一次重渲染上千次调用卡到秒级（拖拽一帧几秒），这里降到 ~0.01ms/次。
+      // 查不到（瓦片还没渲染网格 / 点在矩形外 / 结构不符）返回 undefined，走下面的原生兜底。
+      let sampler = this._renderedHeightSampler
+      if (!sampler) {
+        sampler = createRenderedHeightSampler(Cesium, globe)
+        this._renderedHeightSampler = sampler
+      }
+      let height: number | undefined | null = sampler(lng, lat)
+      if (height === undefined) {
+        if (!this._followCarto) this._followCarto = new Cesium.Cartographic()
+        const carto = Cesium.Cartographic.fromDegrees(lng, lat, 0, this._followCarto)
+        height = globe.getHeight(carto)
+      }
       if (typeof height !== 'number' || !Number.isFinite(height)) return null
       if (height > HEIGHT_ABS_MAX || height < HEIGHT_ABS_MIN) return null
       return height
