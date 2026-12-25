@@ -139,6 +139,23 @@ treat it as 0):
 const h = kit.terrainEdit.sampleHeight(117.1005, 36.2502)
 ```
 
+The edit-area rim and `followVisible` sampling:
+
+- The clipping hole around the edited region is traced as a **half-cell iso-contour** (Marching Squares)
+  of the distance field instead of the old axis-aligned cell outline: the boundary can cross cells at any
+  position, corners are bevelled at 45°, and the whole ring stays inside the solid `alpha=1` platform (so it
+  never cuts into the fade band and shows through). The hole edge lands on untouched grid vertices at base
+  height, so cuts no longer show staircase square teeth along cell edges.
+- Boundary smoothness is still bounded by the grid resolution (`size: 2400, segments: 160` is about
+  15 m/cell). Raise `segments` if you need finer outlines / smaller steps (export size and rebuild time grow
+  accordingly).
+- With `setArea(..., { followVisible: true })`, `sampleHeight()` returns "the surface actually visible on
+  screen": inside the clipping hole the original terrain is gone, so only the edited mesh counts; outside the
+  hole (including the `alpha=1` platform rim and the fade band) the original terrain is still rendered — for
+  cuts, take whichever of rendered terrain and edited mesh is higher; for fills, take the edited mesh. Roads
+  and clamped models follow this semantics so they no longer sink into the original terrain at the edit-area
+  edge; pass `surface: 'mesh'` when you also need to match the rendered triangle mesh point for point.
+
 When dropping or clicking a model into place, don't use `scene.pickPosition()` or `globe.pick()`:
 the original terrain under the edit area is clipped away, so inside a pit they either miss or hit
 the rim. Use `pickSurface()`, which intersects the edit block first and only falls back to real

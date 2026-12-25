@@ -392,8 +392,17 @@ const samples = kit.road.getClampSamples(roadId)
 ```
 
 - Control points accept `{ lng, lat, clamp: 'model' | 'terrain' | 'auto' }` and keep it in snapshots;
+- The source is resolved per **whole cross-section**: if any of the left / centre / right columns hits a
+  model, the entire station (all three columns) sits on the model top; points explicitly tagged
+  `clamp: 'terrain'` or already resolved to terrain by detailed sampling are never re-classified as model;
+- Model ↔ ground transition segments are automatically densified to ~2 m even outside the edited-terrain
+  region; the model-side road never dips below the model surface and the descent happens outside the model
+  silhouette, so the model top can no longer bite a notch out of the road edge or swallow the road body;
+  model-sourced cross-sections stay flat (cross slope zeroed);
 - To connect a flat on-model section to a ground section, increase `blendMeters`; where the
-  height jump exceeds `maxBlendStep` the surface hard-switches instead of ramping;
+  height jump exceeds `maxBlendStep` the surface hard-switches instead of ramping. The hard switch happens
+  outside the model silhouette as a full-width continuous steep / vertical drop; if you need a gentle ramp,
+  also raise `blendMeters` / `maxBlendStep`, or model a sloped edge on the asset itself;
 - Before async detailed model sampling finishes the surface falls back to the ground, then
   re-bakes automatically once results arrive;
 - The `roadTerrain` demo exposes an `addFoundationModel()` test helper that drops
