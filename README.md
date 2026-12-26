@@ -98,6 +98,8 @@ npm run docs:serve       # 本地预览 http://localhost:5174
 |                                    三维热力 |                 图形挤压         |           烟花      |
 |![videoFusion](src/assets/image/preview/videoFusion.png)|![roaming](src/assets/image/preview/pathRoam.png) |![自定义图元](src/assets/image/preview/custPrimitive.png) |
 |                视频融合          |                            第一人称漫游             |                  自定义图元          |
+|![water](src/assets/image/preview/water.jpg)| | |
+|                水域编辑          | | |
 
 [更多示例（含源码）>>](https://dengxiaoning.github.io/cesium_dev_kit/examples/)
 
@@ -385,7 +387,7 @@ diff.changed[0].fields                     // ['label']
 五类节点：`camera`、`layer`（影像 / 数据源 / 3D Tiles）、`annotation`（点线面）、
 `analysis`（结果快照，只存不算）、`custom`（适配器贡献的内容）。
 
-已有模块通过适配器接入。视频融合、瓦片样式、地形编辑三个适配器 `createKit()` 已经自动挂上，
+已有模块通过适配器接入。地形编辑、水域编辑、道路、土方计算、视频融合、3D Tiles 六个适配器 `createKit()` 已经自动挂上，
 不用写代码就能进文档：
 
 ```ts
@@ -612,6 +614,48 @@ const restored = applyHeightPatch({ ...field, current: field.base }, patch)
 
 > 完整用法见 [地形编辑实战](./guides/terrain-editing.zh.md)。
 
+## 水域编辑：在地形上挖湖、画河
+
+`kit.waterEdit` 是独立的水域插件，不依赖地形编辑：落笔成湖、手绘成河，水面按地形高度逐像素裁出岸线，
+调水位只改 uniform（O(1)），不重建地形：
+
+```ts
+const { scene } = kit.threeJs.initThree({ center: [117.1, 36.25], fusion: 'single-context', depth: 'canvas-blit' })
+kit.threeJs.loop(() => scene?.update?.())
+
+// 落笔成湖（level 缺省 = 自动水位：落点地表 + 0.5 m），再抬高 2 m
+const lake = await kit.waterEdit.addWater({ at: [117.1, 36.25], type: 'lake', radius: 60 })
+kit.waterEdit.setWaterLevel(lake.id, lake.level + 2)
+
+// 画河：中心线 + 河宽（m），沿程水位自动贴地形
+const river = await kit.waterEdit.addWater({
+  type: 'river',
+  path: [[117.105, 36.25], [117.11, 36.252], [117.115, 36.255]],
+  width: 18
+})
+
+kit.waterEdit.sampleWaterAmount(117.11, 36.252)   // { level, depth } | null，淹没判定用
+```
+
+先挖坑再蓄水用组合门面 `kit.terrainWater`：地形区域与水域 scope 1:1 映射，`setTool('terrain' | 'water' | 'none')` 仲裁左键，地形改了水面实时重切：
+
+```ts
+await kit.terrainEdit.setArea([117.1, 36.25], { size: 2000, segments: 160 })
+kit.terrainWater.setTool('water')   // 左键交给水域工具
+await kit.waterEdit.addWater({ at: [117.1, 36.25], type: 'lake', radius: 60 })
+const envelope = kit.terrainWater.exportAll()   // 地形 + 水域一份快照存走
+```
+
+按需引入用子路径 `cesium_dev_kit/water-edit`（`WaterEdit` / `TerrainWater` 与全部纯函数）。
+
+![water](src/assets/image/preview/water.jpg)
+
+Demo：[水域绘制](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/water) ·
+[地形 + 水域](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/terrainWater) ·
+[河流](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/primitive/waterPath)
+
+> 完整用法见 [水域编辑：在地形上挖湖、画河并保证水位正确](./guides/water.zh.md)。
+
 ## 道路：贴地画路，再让模型沿着路跑
 
 `kit.road` 把「点几个点 → 拖切线杆调弧度 → 换材质贴图 → 分车道 → 绑模型行走」串成一条链路：
@@ -834,6 +878,7 @@ kit.twinScene.importScene(sceneJson)
 - [快速上手：10 分钟画出第一个三维场景](./guides/getting-started.zh.md)
 - [5 分钟搭一个能跑的数字孪生：create-twin-app](./guides/create-twin-app.zh.md)
 - [地形编辑实战：开挖基坑并导出 / 载入](./guides/terrain-editing.zh.md)
+- [水域编辑：在地形上挖湖、画河并保证水位正确](./guides/water.zh.md)
 - [道路：在地形上画出能跑车的路](./guides/road.zh.md)
 - [土方计算：把「能挖」变成「能算账」](./guides/earthwork.zh.md)
 - [性能体检实战：从「感觉卡」到「知道改哪」](./guides/performance-diagnosis.zh.md)

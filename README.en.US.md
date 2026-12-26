@@ -98,6 +98,8 @@ Pushing to `main` triggers `.github/workflows/docs.yml`, which builds both and d
 |                heatmap3d |                 extrude         |     fireworksEffect      |
 |![videoFusion](src/assets/image/preview/videoFusion.png)|![roaming](src/assets/image/preview/pathRoam.png)|![custPrimitive](src/assets/image/preview/custPrimitive.png) |
 |             videoFusion          |               roaming              |                  custPrimitive          |
+|![water](src/assets/image/preview/water.jpg)| | |
+|             water editing        | | |
 
 [More>>](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1)
 
@@ -403,9 +405,9 @@ Five node kinds: `camera`, `layer` (imagery / data source / 3D Tiles), `annotati
 (point / polyline / polygon), `analysis` (result snapshot, never recomputed) and `custom`
 (contributed by adapters).
 
-Existing modules plug in through adapters. Three of them — video fusion, tileset styling and
-terrain editing — are already registered by `createKit()`, so they reach the document with no
-extra code:
+Existing modules plug in through adapters. Six of them — terrain editing, water editing, roads,
+earthwork, video fusion and 3D Tiles — are already registered by `createKit()`, so they reach the
+document with no extra code:
 
 ```ts
 kit.video.attach({ id: 'cam-01', url: 'static/data/file/cs.mp4', pose: { lon: 104.09, lat: 30.65, height: 120, heading: 20, pitch: -28, fov: 60 } })
@@ -643,6 +645,48 @@ height field from 4 bytes/point to 2 bytes/point.
 
 > See the full walkthrough in [Terrain editing](./guides/terrain-editing.en.md).
 
+## Water editing: dig a lake, draw a river
+
+`kit.waterEdit` is a standalone water plugin that does not depend on terrain editing: drop a lake, draw a river,
+and shorelines are clipped per pixel against terrain height — changing a water level only updates a uniform (O(1)):
+
+```ts
+const { scene } = kit.threeJs.initThree({ center: [117.1, 36.25], fusion: 'single-context', depth: 'canvas-blit' })
+kit.threeJs.loop(() => scene?.update?.())
+
+// Drop a lake (omitted level = automatic: ground at the seed + 0.5 m), then raise it by 2 m
+const lake = await kit.waterEdit.addWater({ at: [117.1, 36.25], type: 'lake', radius: 60 })
+kit.waterEdit.setWaterLevel(lake.id, lake.level + 2)
+
+// Draw a river: centreline + width (m); per-node levels follow the terrain automatically
+const river = await kit.waterEdit.addWater({
+  type: 'river',
+  path: [[117.105, 36.25], [117.11, 36.252], [117.115, 36.255]],
+  width: 18
+})
+
+kit.waterEdit.sampleWaterAmount(117.11, 36.252)   // { level, depth } | null, for your own inundation logic
+```
+
+To dig a pit first and flood it later, use the composition facade `kit.terrainWater`: terrain regions map 1:1 to water scopes, `setTool('terrain' | 'water' | 'none')` arbitrates left-click, and surfaces re-clip live as terrain changes:
+
+```ts
+await kit.terrainEdit.setArea([117.1, 36.25], { size: 2000, segments: 160 })
+kit.terrainWater.setTool('water')   // hand left-click to the water tool
+await kit.waterEdit.addWater({ at: [117.1, 36.25], type: 'lake', radius: 60 })
+const envelope = kit.terrainWater.exportAll()   // one snapshot carries terrain + water
+```
+
+Import only what you need through the `cesium_dev_kit/water-edit` subpath (`WaterEdit` / `TerrainWater` plus all pure helpers).
+
+![water](src/assets/image/preview/water.jpg)
+
+Demos: [water editing](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/water) ·
+[terrain + water](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/terrainWater) ·
+[river](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/primitive/waterPath)
+
+> Full walkthrough: [Water editing: dig a lake, draw a river and keep the water level right](./guides/water.en.md).
+
 ## Roads: draw a road on the terrain, then let a model run it
 
 `kit.road` chains "drop a few points → drag tangent handles for curvature → swap material and
@@ -867,12 +911,13 @@ sample and it does not mutate a running scene — it produces documents, and you
 - [Getting started with cesium_dev_kit: your first 3D scene in 10 minutes](./guides/getting-started.en.md)
 - [A runnable digital twin in five minutes: create-twin-app](./guides/create-twin-app.en.md)
 - [Terrain editing in practice: dig a foundation pit and save/reload it](./guides/terrain-editing.en.md)
+- [Water editing: dig a lake, draw a river and keep the water level right](./guides/water.en.md)
 - [Roads: draw a driveable road on the terrain](./guides/road.en.md)
+- [Earthwork: from "it can dig" to "it can settle the bill"](./guides/earthwork.en.md)
 - [Performance diagnostics in practice: from "it feels laggy" to "here is what to change"](./guides/performance-diagnosis.en.md)
 - [Scene documents: turning "what you see" into "what you can save"](./guides/scene-document.en.md)
 - [The 3D Tiles keeper: from "it will not load" to "I know what is wrong"](./guides/3d-tiles.en.md)
 - [Video fusion: draping camera footage onto terrain and calibrating the pose](./guides/video.en.md)
-- [Earthwork: from "it can dig" to "it can settle the bill"](./guides/earthwork.en.md)
 - [Cesium + Three.js single-context fusion: make ground objects really sink into terrain](./guides/cesium-three-fusion.en.md)
 
 (Chinese versions: [`guides/*.zh.md`](./guides/))
