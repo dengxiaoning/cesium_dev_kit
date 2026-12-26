@@ -286,6 +286,16 @@
         "default": "./dist/earthwork.cjs"
       }
     },
+    "./road": {
+      "import": {
+        "types": "./dist/road.d.mts",
+        "default": "./dist/road.mjs"
+      },
+      "require": {
+        "types": "./dist/road.d.ts",
+        "default": "./dist/road.cjs"
+      }
+    },
     "./water-edit": {
       "import": {
         "types": "./dist/water-edit.d.mts",
@@ -368,6 +378,9 @@
       ],
       "earthwork": [
         "dist/earthwork.d.ts"
+      ],
+      "road": [
+        "dist/road.d.ts"
       ],
       "water-edit": [
         "dist/water-edit.d.ts"

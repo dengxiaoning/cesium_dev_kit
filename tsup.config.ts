@@ -39,7 +39,8 @@ export default defineConfig({
     tiles: 'src/utils/cesiumPluginsExtends/singleImport/Tiles.ts',
     video: 'src/utils/cesiumPluginsExtends/singleImport/Video.ts',
     earthwork: 'src/utils/cesiumPluginsExtends/singleImport/Earthwork.ts',
-    'water-edit': 'src/utils/cesiumPluginsExtends/singleImport/WaterEdit.ts'
+    'water-edit': 'src/utils/cesiumPluginsExtends/singleImport/WaterEdit.ts',
+    road: 'src/utils/cesiumPluginsExtends/singleImport/Road.ts'
   },
   format: ['esm', 'cjs'],
   dts: true,

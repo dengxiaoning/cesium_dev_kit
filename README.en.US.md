@@ -15,7 +15,7 @@
 
 ### Why choose it
 
-- **Import only what you need**: 24 subpaths (`/graphics`, `/analysis`, `/three`, `/terrain`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
+- **Import only what you need**: 25 subpaths (`/graphics`, `/analysis`, `/three`, `/road`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
 - **Rare capabilities**: terrain editing (excavation / raise / terraces / water / cut-fill) and Three.js single-context fusion (sharing Cesium's canvas and depth buffer) are uncommon in the Cesium ecosystem.
 - **Framework-agnostic**: a plain API that works in React / Vue / vanilla; `createKit()` has a clear lifecycle and an idempotent `dispose()`.
 - **Maintainable**: TypeScript types, stable error codes, 28 classes / ~500 methods, 80+ live examples, docs and demo match one-to-one.
@@ -183,7 +183,11 @@ Available subpaths: `/graphics`, `/material`, `/primitive`, `/draw`, `/analysis`
 `/plugin`, `/pass-effect`, `/control`, `/three`, `/vue`, `/react`, `/plot`,
 `/history`, `/annotation`, `/web-components`, `/custom-cesium-plugin`,
 `/default-static`, `/terrain`, `/perf`, `/twin-scene`, `/tiles`,
-`/video`, `/earthwork`, `/water-edit`.
+`/video`, `/earthwork`, `/road`, `/water-edit`.
+
+> Every class page starts with copy-pasteable "Import only what you need" and
+> "Import the whole kit" examples; see "Subpath ↔ class map" on the
+> [docs home page](https://dengxiaoning.github.io/cesium_dev_kit/en/).
 
 ### Default images and assets
 
@@ -714,6 +718,8 @@ kit.road.setModelOrientation('/static/data/model/truck.glb', { yaw: -90, pitch: 
 
 Saving / export: `captureState()` / `applyState()` restore the whole chain, `exportJson()` writes
 JSON, `exportGlb()` emits a local ENU mesh (origin in `asset.extras.origin`).
+
+Import only what you need via the `cesium_dev_kit/road` subpath (exports `Road`, `createRoadAdapter` and the road helpers).
 
 > Full walkthrough: [Roads: draw a driveable road on the terrain](./guides/road.en.md).
 

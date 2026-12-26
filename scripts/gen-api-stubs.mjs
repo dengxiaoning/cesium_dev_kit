@@ -31,6 +31,7 @@ import {
   i18nCoverage,
   reportPath
 } from './api-i18n-en.mjs'
+import { CLASS_USAGE } from './class-usage.mjs'
 
 // Node 18 没有 import.meta.dirname（20.11+ 才有），CI 的 18.x 矩阵会直接崩
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -584,6 +585,95 @@ function rewriteImportPaths(text, sub) {
   })
 }
 
+/**
+ * 生成类页顶部的「引入与调用」示例（单一事实源见 scripts/class-usage.mjs）。
+ *
+ * 输出为标准 markdown（粗体小标题 + 带 ts 高亮的代码块），TypeDoc 原样渲染，
+ * 用户或 AI 可以直接复制代码块运行。
+ */
+function usageDocLines(className) {
+  const usage = CLASS_USAGE[className]
+  if (!usage) {
+    throw new Error(
+      `[gen-api-stubs] scripts/class-usage.mjs 缺少 ${className} 的引入示例，请补充后再生成文档`
+    )
+  }
+  const lines = []
+  const push = (s = '') => lines.push(s === '' ? ' *' : ` * ${s}`)
+  const code = (src) => {
+    push('```ts')
+    src.split('\n').forEach((l) => lines.push(l ? ` * ${l}` : ' *'))
+    push('```')
+  }
+
+  if (IS_EN) {
+    if (usage.subpath) {
+      push(`**Import only what you need** (\`${usage.subpath}\` — bundles only this module):`)
+      push()
+      code(usage.single)
+    } else if (usage.noteEn) {
+      push(usage.noteEn)
+      if (usage.single) {
+        push()
+        push('**Import by name** (no standalone subpath yet):')
+        push()
+        code(usage.single)
+      }
+    }
+    if (usage.kit) {
+      if (lines.length) push()
+      push('**Import the whole kit** (`createKit`, all modules at once):')
+      push()
+      code(usage.kit)
+    }
+  } else {
+    if (usage.subpath) {
+      push(`**按需引入**（只打包 \`${usage.subpath}\` 这一个子路径）：`)
+      push()
+      code(usage.single)
+    } else if (usage.noteZh) {
+      push(usage.noteZh)
+      if (usage.single) {
+        push()
+        push('**按名引入**（暂无独立子路径，从主入口导入）：')
+        push()
+        code(usage.single)
+      }
+    }
+    if (usage.kit) {
+      if (lines.length) push()
+      push('**整体引入**（`createKit` 一次拿到全部模块）：')
+      push()
+      code(usage.kit)
+    }
+  }
+
+  // 去掉末尾空行，避免和后面的 @see / @category 标签之间堆出一串 ` *`
+  while (lines.length && lines[lines.length - 1] === ' *') lines.pop()
+  return lines
+}
+
+/** 把使用示例插到类注释里（放在 @see / @example / @category 等标签之前，保持标签归位） */
+function injectUsage(classDoc, className) {
+  const usageLines = usageDocLines(className)
+  if (!usageLines.length) return classDoc
+  if (!classDoc) return `/**\n${usageLines.join('\n')}\n */\n`
+  const tail = classDoc.match(/\n \*\/\n$/)
+  if (!tail) {
+    throw new Error(`[gen-api-stubs] ${className} 的类注释格式不符合预期，无法注入使用示例`)
+  }
+  const inner = classDoc.slice(0, classDoc.length - tail[0].length)
+  const lines = inner.split('\n')
+  const tagIdx = lines.findIndex((l) => /^\s*\*\s*@\w+/.test(l))
+  if (tagIdx >= 0) {
+    const before = lines.slice(0, tagIdx)
+    const after = lines.slice(tagIdx)
+    while (before.length && before[before.length - 1] === ' *') before.pop()
+    return `${[...before, ' *', ...usageLines, ' *', ...after].join('\n')}\n */\n`
+  }
+  return `${[...lines, ' *', ...usageLines].join('\n')}\n */\n`
+}
+
 function buildStub(file, sub = '') {
   setI18nContext(`${path.basename(file, '.ts')}${sub ? ` (${sub})` : ''}`)
   const text = fs.readFileSync(file, 'utf8')
@@ -666,6 +756,9 @@ function buildStub(file, sub = '') {
     emitted.push(`${merged}  ${sig}`)
   }
   if (!emitted.length) return null
+
+  // 每个产出文档页的类都注入「按需引入 + 整体引入」的可复制示例（scripts/class-usage.mjs）
+  classDoc = injectUsage(classDoc, className)
 
   if (skipped.length) {
     const note = IS_EN
@@ -898,8 +991,14 @@ function orderOf(name) {
 }
 
 function main() {
-  if (fs.existsSync(OUT_DIR)) fs.rmSync(OUT_DIR, { recursive: true, force: true })
-  fs.mkdirSync(OUT_DIR, { recursive: true })
+  // 清空旧产物但不删目录本身：Windows 上 rmSync 目录后立刻 mkdir 会偶发 EPERM（删除挂起）
+  if (fs.existsSync(OUT_DIR)) {
+    for (const entry of fs.readdirSync(OUT_DIR)) {
+      fs.rmSync(path.join(OUT_DIR, entry), { recursive: true, force: true })
+    }
+  } else {
+    fs.mkdirSync(OUT_DIR, { recursive: true })
+  }
 
   const summary = []
   const stubs = []
