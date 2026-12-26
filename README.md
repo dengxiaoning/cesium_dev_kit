@@ -15,10 +15,10 @@
 
 ### 为什么选它
 
-- **按需引入**：21 个子路径（`/graphics`、`/analysis`、`/three`、`/terrain`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
+- **按需引入**：24 个子路径（`/graphics`、`/analysis`、`/three`、`/terrain`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
 - **稀缺能力**：地形编辑（开挖 / 堆高 / 台阶 / 水面 / 土方统计）和 Three.js 单上下文深度融合（共享 Cesium 的 canvas 与深度缓冲），在 Cesium 生态里都不常见。
 - **无框架绑定**：原生 API，React / Vue / 原生页面都能用；`createKit()` 生命周期清晰，`dispose()` 幂等。
-- **可维护**：TypeScript 类型、稳定错误码、535 个 API、70+ 在线示例，文档与 Demo 一一对应。
+- **可维护**：TypeScript 类型、稳定错误码、28 个类 / 约 500 个方法、80+ 在线示例，文档与 Demo 一一对应。
 
 ### 30 秒上手
 
@@ -65,7 +65,7 @@ npm create twin-app@latest my-park
 完整说明见 [5 分钟搭一个能跑的数字孪生](./guides/create-twin-app.zh.md)。
 
 **文档入口**：[API 文档](https://dengxiaoning.github.io/cesium_dev_kit/) ·
-[示例大全（70+）](https://dengxiaoning.github.io/cesium_dev_kit/examples/) ·
+[示例大全（80+）](https://dengxiaoning.github.io/cesium_dev_kit/examples/) ·
 [在线 Demo](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1) ·
 [English](./README.en.US.md)
 
@@ -171,7 +171,8 @@ dispose()
 `cesium_dev_kit/graphics` 不会连带引入 `echarts` / `dat.gui`。可用子路径：
 `/graphics`、`/material`、`/primitive`、`/draw`、`/analysis`、`/plugin`、
 `/pass-effect`、`/control`、`/three`、`/vue`、`/react`、`/plot`、`/history`、
-`/annotation`、`/web-components`、`/custom-cesium-plugin`、`/default-static`、`/terrain`、`/perf`。
+`/annotation`、`/web-components`、`/custom-cesium-plugin`、`/default-static`、`/terrain`、`/perf`、
+`/twin-scene`、`/tiles`、`/video`、`/earthwork`、`/water-edit`。
 
 ### 默认图片与静态资源
 
@@ -893,7 +894,8 @@ npm run build        # 查看案例
 ## 项目不足与优化
 
 - 1、错误已统一为 `CesiumDevKitError`（稳定 code），非致命错误走 `setErrorHandler`；少数旧工具方法仍会静默吞掉异常
-- 2、单元测试覆盖纯算法层（12 个套件），浏览器 / DOM 级集成测试与 Cesium 版本矩阵仍缺失
+- 2、单元测试覆盖 45 个测试文件 / 796 个用例，集中在纯算法层与各模块 core；浏览器 / WebGL 级场景冒烟仍在建设，Cesium 兼容矩阵（1.105 / 1.122 / latest）已由 `compat.yml` 每周跑类型检查与单测
+- 3、文档事实（子路径数 / 类表 / 指南 / 示例数）由 `npm run docs:facts` 在 CI 校验，`docs:check` 校验中英文文档一致
 
 ## 如何贡献
 

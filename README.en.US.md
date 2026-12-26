@@ -15,10 +15,10 @@
 
 ### Why choose it
 
-- **Import only what you need**: 21 subpaths (`/graphics`, `/analysis`, `/three`, `/terrain`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
+- **Import only what you need**: 24 subpaths (`/graphics`, `/analysis`, `/three`, `/terrain`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
 - **Rare capabilities**: terrain editing (excavation / raise / terraces / water / cut-fill) and Three.js single-context fusion (sharing Cesium's canvas and depth buffer) are uncommon in the Cesium ecosystem.
 - **Framework-agnostic**: a plain API that works in React / Vue / vanilla; `createKit()` has a clear lifecycle and an idempotent `dispose()`.
-- **Maintainable**: TypeScript types, stable error codes, 535 APIs, 70+ live examples, docs and demo match one-to-one.
+- **Maintainable**: TypeScript types, stable error codes, 28 classes / ~500 methods, 80+ live examples, docs and demo match one-to-one.
 
 ### 30-second quick start
 
@@ -65,7 +65,7 @@ Templates: `vue-ts` (Vue 3 + TS, default) and `vanilla-ts` (no framework). Sourc
 Full walkthrough: [A runnable digital twin in five minutes](./guides/create-twin-app.en.md).
 
 **Docs**: [API docs](https://dengxiaoning.github.io/cesium_dev_kit/) ·
-[Examples (70+)](https://dengxiaoning.github.io/cesium_dev_kit/examples/) ·
+[Examples (80+)](https://dengxiaoning.github.io/cesium_dev_kit/examples/) ·
 [Live demo](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1) ·
 [中文](./README.md)
 
@@ -180,7 +180,8 @@ Each subpath only bundles its own dependency graph. For example
 Available subpaths: `/graphics`, `/material`, `/primitive`, `/draw`, `/analysis`,
 `/plugin`, `/pass-effect`, `/control`, `/three`, `/vue`, `/react`, `/plot`,
 `/history`, `/annotation`, `/web-components`, `/custom-cesium-plugin`,
-`/default-static`, `/terrain`, `/perf`, `/twin-scene`, `/tiles`.
+`/default-static`, `/terrain`, `/perf`, `/twin-scene`, `/tiles`,
+`/video`, `/earthwork`, `/water-edit`.
 
 ### Default images and assets
 
@@ -927,7 +928,8 @@ This project includes but is not limited to the reference and reference of the a
 ## Project deficiency and optimization
 
 - 1、Errors are normalized as `CesiumDevKitError` with stable codes, and non-fatal ones go through `setErrorHandler` (see above); a few legacy helpers still swallow errors silently
-- 2、Unit tests cover the pure algorithm layers (12 suites). Browser/DOM-level integration tests and a Cesium version matrix are still missing
+- 2、Unit tests cover 45 test files / 796 cases, mostly the pure algorithm layers and module cores. Browser / WebGL-level scene smoke tests are still being built; the Cesium compatibility matrix (1.105 / 1.122 / latest) runs typecheck and unit tests weekly via `compat.yml`
+- 3、Documentation facts (subpath count / class table / guides / example count) are checked by `npm run docs:facts` in CI, and `docs:check` checks bilingual parity
 
 ## How to contribute
 

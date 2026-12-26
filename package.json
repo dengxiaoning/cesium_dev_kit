@@ -1,7 +1,7 @@
 {
   "name": "cesium_dev_kit",
   "version": "1.16.5",
-  "description": "A Cesium development kit: plotting, measurement, analysis, custom materials/primitives, sensors, heatmap, effects and more.",
+  "description": "A Cesium development kit: plotting, measurement, analysis, custom materials/primitives, sensors, heatmap, effects, terrain editing, earthwork, roads, water editing, 3D Tiles, video fusion, performance diagnostics, scene documents and more.",
   "keywords": [
     "cesium",
     "cesiumjs",
@@ -19,6 +19,12 @@
     "viewshed",
     "terrain",
     "terrain-editing",
+    "earthwork",
+    "road",
+    "water",
+    "water-editing",
+    "video-fusion",
+    "scene-document",
     "material",
     "primitive",
     "sensor",
@@ -413,7 +419,7 @@
     "kit:range:force": "node scripts/kit-range.mjs --write --force",
     "docs:check": "node scripts/check-docs-i18n.mjs",
     "docs:facts": "node scripts/check-docs-facts.mjs",
-    "docs:verify": "npm run docs:all && npm run docs:check"
+    "docs:verify": "npm run docs:all && npm run docs:check && npm run docs:facts"
   },
   "peerDependencies": {
     "cesium": ">=1.105.0",

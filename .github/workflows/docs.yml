@@ -92,9 +92,8 @@ jobs:
         run: npm run docs:extras
 
       # 文档事实检查（子路径数 / 类表 / 指南 / 示例数 / 产物版本）。
-      # 漂移清零前先 --report 只报告不阻断；清零后改成严格模式并去掉 --report。
-      - name: Check docs facts (report)
-        run: npm run docs:facts -- --report
+      - name: Check docs facts
+        run: npm run docs:facts
 
       # 中英文一致性检查：缺类页 / 成员数不一致仍会阻断；覆盖率过低或英文站残留中文只提示不阻断，
       # 避免新增中文注释还没补词表时就让文档站发布失败。
