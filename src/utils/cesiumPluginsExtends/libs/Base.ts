@@ -1023,13 +1023,15 @@ class Base {
         /** 关闭地形裙边（部分 Cesium 版本私有字段） */
         isCreateSkirt?: boolean
       }
-      scene.sun.show = false
-      scene.moon.show = false
+      // 新版 Cesium 把这几个 Scene 成员的类型改成了可选（运行时仍默认存在）；
+      // 判空后再关闭，既兼容旧版（非可选）也兼容新版（可选）的类型声明。
+      if (scene.sun) scene.sun.show = false
+      if (scene.moon) scene.moon.show = false
       scene.fxaa = true
       scene.globe.depthTestAgainstTerrain = true
       scene.undergroundMode = false
       terrainProvider.isCreateSkirt = false
-      scene.skyAtmosphere.show = false
+      if (scene.skyAtmosphere) scene.skyAtmosphere.show = false
       scene.globe.showGroundAtmosphere = false
       scene.globe.enableLighting = true
       scene.fog.enabled = false
