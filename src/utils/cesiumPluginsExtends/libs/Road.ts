@@ -111,7 +111,13 @@ import type {
 import { RoadThreeLayer, ROAD_SURFACE_LIFT } from './road/roadThree'
 import type { RoadThreePoint } from './road/roadThree'
 import { clipBranchBandToHost } from './road/junctionClip'
-import { pickModelCached } from './road/modelSurfacePick'
+import { pickModelCached, getModelWorldBounds } from './road/modelSurfacePick'
+import {
+  repairVerticalGapHeights,
+  isVerticalGapBottom,
+  worldAabbsIntersect,
+  MODEL_TERRAIN_MIN_PENETRATION
+} from './road/verticalFaceGuard'
 import {
   guardBandTrianglesOverTerrain,
   smoothBandEdgeOffsets
@@ -657,6 +663,10 @@ export function createRoadModule(): RoadConstructor {
      * scene.primitives（~0.09ms/次）纯属浪费；这里缓存 ~200ms，模型动态增删最多晚这么点被看到。
      */
     private _sceneSurfacePrimsCache: { models: any[]; tilesets: any[]; at: number; count: number } | null = null
+    /** 场景模型 / 地表缓存版本：模型列表或地表采样缓存失效时自增，用于作废「模型是否独立」判定 */
+    private _surfaceVersion = 0
+    /** 模型是否「独立」（不与其它模型/地形相交）的缓存，version 不一致即重算 */
+    private _modelStandaloneCache = new WeakMap<object, { version: number; standalone: boolean }>()
     // 地表变更后的重烘合并：地形一笔笔改时，别每次事件都全体重建
     private _surfaceRefreshTimer: any = null
     private _surfaceRefreshAll = false
@@ -834,6 +844,10 @@ export function createRoadModule(): RoadConstructor {
       this._removePreview()
       this._draftPoints = []
       this._floating = null
+      // 绘制期间若曾接管过相机输入 / 手柄拖拽态，结束绘制时一并释放，避免右键 / 左键拖动地图失效
+      this._nativeDrag = false
+      this._drag = null
+      this._setCameraInputs(true)
     }
 
     private _destroyHandler(): void {
@@ -4147,6 +4161,8 @@ export function createRoadModule(): RoadConstructor {
           )
           if (rh !== undefined) right[i].height = rh
         }
+        // 混合贴地边线可能落在相交物体（模型 / 编辑地形）的立面缝隙里，统一跳过缝底低点
+        this._repairBandGapHeights(state, clampMode, points, left, right)
         return { points, left, right }
       }
 
@@ -4174,6 +4190,7 @@ export function createRoadModule(): RoadConstructor {
         )
         if (rh !== undefined) right[i].height = rh
       }
+      this._repairBandGapHeights(state, clampMode, points, left, right)
       return { points, left, right }
     }
 
@@ -4317,6 +4334,14 @@ export function createRoadModule(): RoadConstructor {
           typeof sampled === 'number' && Number.isFinite(sampled) ? sampled + offset : fallback
         return { lng: p.lng, lat: p.lat, height }
       })
+      // 2 m 细分点会正好落进相交物体（模型 / 编辑地形）的立面缝隙：先修掉缝底低点，
+      // 边线再以修复后的中心线高度为基准；否则缝宽一两米时整条路会在缝里折成 90°。
+      if (points.length >= 3) {
+        const fixedPoints = this._repairGapHeights(dense, points.map((p) => p.height), clamp, state.id, offset)
+        for (let i = 0; i < points.length; i++) {
+          if (Number.isFinite(fixedPoints[i])) points[i].height = fixedPoints[i]
+        }
+      }
       // 横坡限幅保持「路带横断面基本平顺」：编辑区里坡面横坡若完全放开，路带会
       // 随格网斜边 / 笔刷垄脊大幅侧倾，从斜视角看就是被拉宽、变厚。
       // 仍按经验横坡限幅（±3m），超出部分由下方守卫以整站三列一起、沿纵向
@@ -4364,6 +4389,15 @@ export function createRoadModule(): RoadConstructor {
       }
       const left = leftGeo.map((_, idx) => edgeHeight(leftGeo, baseBand.left, idx))
       const right = rightGeo.map((_, idx) => edgeHeight(rightGeo, baseBand.right, idx))
+      // 边线落在立面缝隙里时同样按两侧坡顶桥接，避免路缘单独折下去
+      if (leftGeo.length >= 3) {
+        const fixedLeft = this._repairGapHeights(leftGeo, left.map((p) => p.height), clamp, state.id, offset)
+        const fixedRight = this._repairGapHeights(rightGeo, right.map((p) => p.height), clamp, state.id, offset)
+        for (let i = 0; i < left.length; i++) {
+          if (Number.isFinite(fixedLeft[i])) left[i].height = fixedLeft[i]
+          if (Number.isFinite(fixedRight[i])) right[i].height = fixedRight[i]
+        }
+      }
       // 抹平左右边线相对中心线的横坡逐站抖动（格网斜边 / 笔刷垄脊会让路带反复扭转，
       // 斜视角下看起来「一段大一段小」）；平滑后若边线略低于地形，再由下方守卫
       // 以整站三列一起、沿纵向平滑的方式补齐。
@@ -4715,6 +4749,87 @@ export function createRoadModule(): RoadConstructor {
     }
 
     /**
+     * 修复沿线高程数组里的立面缝隙低点（缝底低点 → 两侧坡顶桥接）。
+     * `offset` 为这些高程里已经叠加的额外抬升（修完仍保持同样的 offset 口径）。
+     * @private
+     */
+    private _repairGapHeights(
+      points: Array<{ lng: number; lat: number }>,
+      heights: Array<number | undefined | null>,
+      clamp: RoadClampMode,
+      roadId?: string,
+      offset = 0
+    ): number[] {
+      if (clamp === 'absolute' || !Array.isArray(points) || points.length < 3) {
+        return (heights ?? []).map((h) =>
+          typeof h === 'number' && Number.isFinite(h) ? h : NaN
+        )
+      }
+      const sample = (lng: number, lat: number): number | undefined => {
+        const h = this._sampleHeightAt(lng, lat, clamp, roadId)
+        return typeof h === 'number' && Number.isFinite(h) ? h + offset : undefined
+      }
+      // 混合贴地且存在逐点指定来源（clamp:'model' / 'terrain'）时，通用探针采样不遵守点的来源覆盖，
+      // 会把紧邻模型的合法贴地低段误判成缝底整段抬高；此时只靠沿线剖面判定。
+      let allowProbe = true
+      if (clamp === 'mixed' && roadId) {
+        const road = this._roads.get(roadId)
+        if (road?.points?.some((p: any) => p && p.clamp && p.clamp !== 'auto')) allowProbe = false
+      }
+      return repairVerticalGapHeights(points, heights, sample, { probe: allowProbe })
+    }
+
+    /** 修复道路带（中心线 + 左右边线）落在立面缝隙里的低点 @private */
+    private _repairBandGapHeights(
+      state: RoadState,
+      clamp: RoadClampMode,
+      points: RoadThreePoint[],
+      left: RoadThreePoint[],
+      right: RoadThreePoint[]
+    ): void {
+      if (clamp === 'absolute' || points.length < 3) return
+      const offset = state.surface.heightOffset ?? 0
+      const lists: Array<{ geo: RoadThreePoint[]; list: RoadThreePoint[] }> = [
+        { geo: points, list: points },
+        { geo: left, list: left },
+        { geo: right, list: right }
+      ]
+      for (const { geo, list } of lists) {
+        if (list.length < 3) continue
+        const heights = list.map((p) => p.height)
+        const fixed = this._repairGapHeights(geo, heights, clamp, state.id, offset)
+        for (let i = 0; i < list.length; i++) {
+          if (Number.isFinite(fixed[i]) && fixed[i] !== heights[i]) {
+            list[i].height = fixed[i]
+            if (clamp === 'mixed' && list === points) {
+              // 诊断接口 getClampSamples 读的是 _mixedSampleInfo，同步修复后的真实高程
+              const cur = this._mixedSampleInfo.get(state.id)?.get(this._modelPointKey(geo[i].lng, geo[i].lat))
+              this._writeMixedSampleInfo(state, geo[i], {
+                height: fixed[i],
+                source: cur?.source === 'model' ? 'model' : 'terrain'
+              })
+            }
+          }
+        }
+      }
+    }
+
+    /** 落点是否正好落在两侧都更高的立面缝隙底部（相交物体缝底不取点） @private */
+    private _isGapFloorPick(point: RoadLngLat, clamp?: RoadClampMode): boolean {
+      const mode = clamp ?? 'terrain'
+      if (mode === 'absolute') return false
+      let h = typeof point.height === 'number' && Number.isFinite(point.height) ? point.height : undefined
+      if (h === undefined) {
+        const s = this._sampleHeightAt(point.lng, point.lat, mode)
+        if (typeof s === 'number' && Number.isFinite(s)) h = s
+      }
+      if (h === undefined) return false
+      return isVerticalGapBottom(point.lng, point.lat, h, (lng, lat) =>
+        this._sampleHeightAt(lng, lat, mode)
+      )
+    }
+
+    /**
      * 由中心线高程 + 横向坡度派生左右边线（不再逐点采样地形）。
      *
      * 边线平面位置仍走 `laneOffsetPoints`（与旧实现一致）；高程 = 中心线高程 +
@@ -4931,10 +5046,15 @@ export function createRoadModule(): RoadConstructor {
       }
       // 前段整段没采到时用首个有效值回填，避免道路起点被拽到远处
       const firstKnown = heights.find((h) => typeof h === 'number' && Number.isFinite(h))
-      const resolved: number[] = points.map((_p, i) => {
+      let resolved: number[] = points.map((_p, i) => {
         const h = heights[i]
         return typeof h === 'number' && Number.isFinite(h) ? h : (firstKnown ?? 0)
       })
+      // 物体相交处的立面缝隙：缝底低点会把路面拉出 90° 折弯，按两侧坡顶桥接（独立模型的
+      // 单侧立面不会触发，保留沿立面变陡的旧行为）
+      if (clamp !== 'absolute' && resolved.length >= 3) {
+        resolved = this._repairGapHeights(points, resolved, clamp, state.id, 0)
+      }
       // 孤立尖刺：相邻两点高程相近、中间一点偏出几十米，多半是某个点采到了
       // 别的 LOD 层级（粗细瓦片混用）或掉回兜底值。这种点会把路面拉成一堵竖墙，
       // 侧着看就是一条几乎看不见的细线——所以用三点中值把它收回来。
@@ -5016,10 +5136,16 @@ export function createRoadModule(): RoadConstructor {
         config.blendMeters,
         config.maxBlendStep
       )
+      // 混合贴地同样要跳过「相交物体缝隙底部」的低点：缝底可能命中地形 / 模型立面，
+      // 直接取高会让路面在模型边 / 编辑区接缝处折成 V 形。桥接到两侧坡顶后再叠加 offset。
+      const repairedBlended =
+        points.length >= 3
+          ? this._repairGapHeights(points, blended.heights, 'mixed', state.id, 0)
+          : blended.heights
       const finalHeights: number[] = new Array(points.length)
       let lastFinal: number | undefined = fallbackHeight
       for (let i = 0; i < points.length; i++) {
-        const raw = blended.heights[i]
+        const raw = repairedBlended[i]
         let h: number
         if (typeof raw === 'number' && Number.isFinite(raw)) {
           h = raw + offset
@@ -5136,6 +5262,7 @@ export function createRoadModule(): RoadConstructor {
       ) {
         return cached
       }
+      const prevModels = this._sceneSurfacePrimsCache?.models
       const { models, tilesets } = this._walkSceneSurfacePrimitives()
       this._sceneSurfacePrimsCache = {
         models,
@@ -5143,6 +5270,11 @@ export function createRoadModule(): RoadConstructor {
         at: now,
         count: root?.length ?? 0
       }
+      // 只有模型列表真的增删 / 换对象时才让「模型是否独立」缓存失效；
+      // 只是 200ms TTL 到期重建不能清缓存，否则每 200ms 要重采一遍模型与地形相交
+      const modelListChanged =
+        !prevModels || prevModels.length !== models.length || models.some((m, i) => m !== prevModels[i])
+      if (modelListChanged) this._surfaceVersion += 1
       return this._sceneSurfacePrimsCache
     }
 
@@ -5202,6 +5334,82 @@ export function createRoadModule(): RoadConstructor {
       return { models, tilesets }
     }
 
+    /** 模型是否与场景里其它模型相交（世界包围盒三轴重叠达到阈值） @private */
+    private _modelIntersectsOtherModels(model: any, models: any[]): boolean {
+      const Cesium: any = this._Cesium
+      const scene: any = this._viewer?.scene
+      const frameState: any = scene?.frameState
+      if (!Cesium || !frameState) return false
+      const own = getModelWorldBounds(Cesium, model, frameState)
+      if (!own) return false
+      for (const other of models) {
+        if (!other || other === model || other._ready !== true) continue
+        const bounds = getModelWorldBounds(Cesium, other, frameState)
+        if (bounds && worldAabbsIntersect(own, bounds)) return true
+      }
+      return false
+    }
+
+    /** 模型是否被地形切穿（模型占地范围内有地表高程落在模型高度区间内部） @private */
+    private _modelPenetratesTerrain(model: any): boolean {
+      const Cesium: any = this._Cesium
+      const scene: any = this._viewer?.scene
+      const frameState: any = scene?.frameState
+      if (!Cesium || !frameState) return false
+      const bounds = getModelWorldBounds(Cesium, model, frameState)
+      if (!bounds) return false
+      if (
+        !(bounds.maxHeight - bounds.minHeight > MODEL_TERRAIN_MIN_PENETRATION) ||
+        !Number.isFinite(bounds.minLng) ||
+        !Number.isFinite(bounds.minLat) ||
+        !(bounds.maxLng > bounds.minLng) ||
+        !(bounds.maxLat > bounds.minLat)
+      ) {
+        return false
+      }
+      // 5×5 足迹网格采地表：某一格高程高过模型底部阈值、又低于模型顶部，说明地形切进了模型体内
+      const steps = 4
+      for (let iy = 0; iy <= steps; iy++) {
+        const lat = bounds.minLat + ((bounds.maxLat - bounds.minLat) * iy) / steps
+        for (let ix = 0; ix <= steps; ix++) {
+          const lng = bounds.minLng + ((bounds.maxLng - bounds.minLng) * ix) / steps
+          const h = this._sampleTerrainHeight(lng, lat)
+          if (typeof h !== 'number' || !Number.isFinite(h)) continue
+          if (
+            h > bounds.minHeight + MODEL_TERRAIN_MIN_PENETRATION &&
+            h < bounds.maxHeight - 0.05
+          ) {
+            return true
+          }
+        }
+      }
+      return false
+    }
+
+    /**
+     * 模型是否「独立」：没有与其它模型相交，也没有被地形切穿。
+     *
+     * 只有独立模型才允许采到 / 拾到它自己的立面（例如单独放置的测试台侧壁）；
+     * 与其它物体相交的模型，立面多半是两者之间的缝隙内壁，应当跳过立面点，
+     * 改取后方可见的顶面 / 地面，避免道路在缝里折成 90°。
+     * @private
+     */
+    private _isModelStandalone(model: any, models: any[]): boolean {
+      if (!model) return true
+      const version = this._surfaceVersion
+      const cached = this._modelStandaloneCache.get(model)
+      if (cached && cached.version === version) return cached.standalone
+      let standalone = true
+      try {
+        standalone =
+          !this._modelIntersectsOtherModels(model, models) && !this._modelPenetratesTerrain(model)
+      } catch {
+        standalone = true
+      }
+      this._modelStandaloneCache.set(model, { version, standalone })
+      return standalone
+    }
+
     /**
      * 世界坐标射线与若干 glTF Model 做 CPU 三角形求交（`Model.prototype.pick`），
      * 返回离射线起点最近的命中点（Cartesian3 拷贝）；未命中返回 undefined。
@@ -5244,7 +5452,11 @@ export function createRoadModule(): RoadConstructor {
           // 原生 model.pick 每次调用都把顶点 / 索引从 GPU 缓冲回读一遍（~1ms/次），
           // 一次重渲染几十个站点竖直采样就是几十毫秒；返回 null 表示"走不了快速路径"，
           // 再回退原生实现。
-          const fastHit = pickModelCached(Cesium, model, ray, frameState, 1.0, scratch.hit)
+          // 与其它物体相交的模型跳过近垂直立面命中（缝隙内壁），独立模型保留立面点。
+          const rejectVerticalFace = !this._isModelStandalone(model, models)
+          const fastHit = pickModelCached(Cesium, model, ray, frameState, 1.0, scratch.hit, {
+            rejectVerticalFace
+          })
           hit = fastHit === null ? model.pick(ray, frameState, 1.0, 0.0, scratch.hit) : fastHit
         } catch {
           hit = undefined
@@ -5432,6 +5644,7 @@ export function createRoadModule(): RoadConstructor {
     private _invalidateSceneSurfaceCache(): void {
       this._sceneSurfaceCache.clear()
       this._sceneSurfacePrimsCache = null
+      this._surfaceVersion += 1
     }
 
     /**
@@ -6243,6 +6456,8 @@ export function createRoadModule(): RoadConstructor {
       this._handleMap.clear()
       this._drag = null
       this._dragHandlesDirty = false
+      // three 后端的手柄不走 _handleMap；不清掉会留在场景里继续被 _pickHandle 命中
+      this._three?.clearHandles?.()
     }
 
     /** 懒建手柄拖动监听；与绘制态 handler 相互独立 */
@@ -6535,7 +6750,8 @@ export function createRoadModule(): RoadConstructor {
             if (typeof hit.height === 'number' && Number.isFinite(hit.height)) {
               out.height = hit.height
             }
-            return out
+            // 相交物体缝隙底部不取点（避免控制点落进立面缝底，成路后折成 90°）
+            return this._isGapFloorPick(out, clamp) ? null : out
           }
         } catch (err) {
           reportError(err, { scope: 'Road.surfacePicker' })
@@ -6554,7 +6770,7 @@ export function createRoadModule(): RoadConstructor {
         try {
           const picked = viewer.scene.pickPosition(position)
           const hit = fromCartesian(picked)
-          if (hit) return hit
+          if (hit) return this._isGapFloorPick(hit, clamp) ? null : hit
         } catch (err) {
           reportError(err, { scope: 'Road.pickModelPosition' })
         }
@@ -6604,7 +6820,8 @@ export function createRoadModule(): RoadConstructor {
       const lng = Cesium.Math.toDegrees(carto.longitude)
       const lat = Cesium.Math.toDegrees(carto.latitude)
       if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null
-      return { lng, lat, height: carto.height }
+      const out: RoadLngLat = { lng, lat, height: carto.height }
+      return this._isGapFloorPick(out, clamp) ? null : out
     }
 
     private _assertAlive(): void {

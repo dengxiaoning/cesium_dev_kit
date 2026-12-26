@@ -8727,6 +8727,15 @@ export function createTerrainEditModule() {
       // Cesium 这几个属性既可能是单个枚举值，也可能是数组（默认 rotateEventTypes 就是 `0`）。
       // 统一存成数组：单值 `0` 是 falsy，用 `if (prev.rotateEventTypes)` 判断会漏掉恢复。
       const toEvents = (v: any) => (v == null ? undefined : Array.isArray(v) ? v.slice() : [v])
+      // rotateEventTypes / tiltEventTypes 接收的是 CameraEventType（LEFT_DRAG=0、RIGHT_DRAG=1、
+      // MIDDLE_DRAG=2…），不是 ScreenSpaceEventType（RIGHT_DOWN=5、MIDDLE_DOWN=10）。
+      // 传 ScreenSpaceEventType 时 Cesium 的 CameraEventAggregator 里没有对应档位，
+      // 右键拖动会既不能旋转也不能倾斜（表现为右键像被锁住），这里统一用 CameraEventType。
+      const cameraEvent = (Cesium as any).CameraEventType
+      const rightDrag =
+        cameraEvent && typeof cameraEvent.RIGHT_DRAG === 'number' ? cameraEvent.RIGHT_DRAG : 1
+      const middleDrag =
+        cameraEvent && typeof cameraEvent.MIDDLE_DRAG === 'number' ? cameraEvent.MIDDLE_DRAG : 2
       if (next) {
         // 左键要留给笔刷，把旋转改到右键、倾斜改到中键，滚轮缩放不动。
         // （直接 enableRotate=false 会让用户没法转视角，体验反而更差）
@@ -8741,8 +8750,8 @@ export function createTerrainEditModule() {
         }
         controller.enableRotate = true
         controller.enableTilt = true
-        controller.rotateEventTypes = [Cesium.ScreenSpaceEventType.RIGHT_DOWN]
-        controller.tiltEventTypes = [Cesium.ScreenSpaceEventType.MIDDLE_DOWN]
+        controller.rotateEventTypes = [rightDrag]
+        controller.tiltEventTypes = [middleDrag]
         this._ensureBrushHandler()
       } else {
         // 收笔：先停掉持续施加，再把没结束的这一笔落定
@@ -8762,18 +8771,19 @@ export function createTerrainEditModule() {
           this._prevController = undefined
         }
         // 兜底：关闭笔刷后左键必须能拖动 / 旋转地图。
-        // 万一进入笔刷前左键就被从旋转事件里摘掉了（被外部配置过），这里也要把左键还给相机。
+        // 只在前面的配置里没有任何有效的相机拖拽档位（例如进笔刷前被外部清空了）时才补左键；
+        // 原本就用右键转视角（threeHabit）的配置要原样保留，不能强行把左键也加进旋转。
         controller.enableRotate = true
         controller.enableTilt = true
-        const leftDown = Cesium.ScreenSpaceEventType.LEFT_DOWN
+        const hasValidDrag = (list: any) =>
+          Array.isArray(list) &&
+          list.some((item: any) => {
+            const t = item && typeof item === 'object' && 'eventType' in item ? item.eventType : item
+            return typeof t === 'number' && t >= 0 && t <= 4
+          })
         const rotateTypes = toEvents(controller.rotateEventTypes)
-        const hasLeftDown = Array.isArray(rotateTypes)
-          ? rotateTypes.some((t: any) => t === leftDown || (t && t.eventType === leftDown))
-          : rotateTypes === leftDown
-        if (!hasLeftDown) {
-          controller.rotateEventTypes = Array.isArray(rotateTypes) && rotateTypes.length
-            ? [leftDown, ...rotateTypes]
-            : [leftDown]
+        if (!hasValidDrag(rotateTypes)) {
+          controller.rotateEventTypes = [0]
         }
       }
       return this

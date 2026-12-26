@@ -667,6 +667,25 @@ export default defineComponent({
       // findMaxLevelFromNode 里 node !== stopNode 恒成立，一路走到 undefined 上取
       // rectangles 抛错，地形瓦片全废、整页黑屏。
       this.viewer = markRaw(kit.viewer)
+      // 统一视角操作：左键 / 右键拖动都可转视角（地形笔刷开启时左键让给涂抹，只保留右键转视角），
+      // 中键倾斜、滚轮缩放。默认 Cesium 右键是缩放，切到道路模式（关掉笔刷）后若恢复默认，
+      // 用户会以为右键被锁住；若只配右键旋转又会把左键锁死，所以两键都保留。
+      const cameraController: any =
+        this.viewer?.scene?.screenSpaceCameraController
+      if (cameraController) {
+        const CE: any = (Cesium as any).CameraEventType || {
+          LEFT_DRAG: 0,
+          RIGHT_DRAG: 1,
+          MIDDLE_DRAG: 2,
+          WHEEL: 3,
+          PINCH: 4
+        }
+        cameraController.enableRotate = true
+        cameraController.enableTilt = true
+        cameraController.rotateEventTypes = [CE.LEFT_DRAG, CE.RIGHT_DRAG]
+        cameraController.tiltEventTypes = [CE.MIDDLE_DRAG]
+        cameraController.zoomEventTypes = [CE.WHEEL, CE.PINCH]
+      }
       this.terrainEdit = markRaw(kit.terrainEdit)
       // 地表一变（涂抹 / 模板 / 撤销 / 增删区域）就作废道路高程缓存：
       // 有 bounds 就只丢受影响的那一片，没 bounds（清空 / 导入）整表清空。
@@ -1705,7 +1724,7 @@ export default defineComponent({
       } else {
         this.terrainEdit?.enableBrush(false)
         this.painting = false
-        this.tip = '道路模式：点「绘制道路」后左键落点，右键结束'
+        this.tip = '道路模式：左键 / 右键拖动均可转视角；点「绘制道路」后左键落点，右键结束'
         // 选中道路后把面板读数对齐到这条路的实际配置，避免「面板说 16m、路还是 12m」
         const road = this.selected
         if (road) this.syncPanelFromRoad(road)
@@ -1720,7 +1739,7 @@ export default defineComponent({
         this.terrainEdit.enableBrush(this.painting)
         this.tip = this.painting
           ? '笔刷已开启：左键涂抹，右键转视角'
-          : '笔刷已关闭：左键恢复转视角，可继续调参数或画路'
+          : '笔刷已关闭：左键 / 右键拖动均可转视角，可继续调参数或画路'
       } catch (err) {
         this.error = '切换笔刷失败：' + this.errText(err)
       }

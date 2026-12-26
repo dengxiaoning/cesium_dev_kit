@@ -777,14 +777,22 @@ export default {
         this.terrainEdit.enableBrush(false)
       }
       const controller = this.viewer.scene.screenSpaceCameraController
+      // rotateEventTypes / tiltEventTypes 用的是 CameraEventType（RIGHT_DRAG=1 / MIDDLE_DRAG=2），
+      // 不能用 ScreenSpaceEventType（RIGHT_DOWN=5 / MIDDLE_DOWN=10，相机聚合器不认）。
+      const cameraEvent = Cesium.CameraEventType
+      const rightDrag =
+        cameraEvent && typeof cameraEvent.RIGHT_DRAG === 'number' ? cameraEvent.RIGHT_DRAG : 1
+      const middleDrag =
+        cameraEvent && typeof cameraEvent.MIDDLE_DRAG === 'number' ? cameraEvent.MIDDLE_DRAG : 2
       if (!this.prevBoxController) {
+        const clone = (v) => (v == null ? v : Array.isArray(v) ? v.slice() : [v])
         this.prevBoxController = {
-          rotate: controller.rotateEventTypes,
-          tilt: controller.tiltEventTypes
+          rotate: clone(controller.rotateEventTypes),
+          tilt: clone(controller.tiltEventTypes)
         }
       }
-      controller.rotateEventTypes = [Cesium.ScreenSpaceEventType.RIGHT_DOWN]
-      controller.tiltEventTypes = [Cesium.ScreenSpaceEventType.MIDDLE_DOWN]
+      controller.rotateEventTypes = [rightDrag]
+      controller.tiltEventTypes = [middleDrag]
       this.bindBoxHandler()
       this.boxDragMode = true
       this.tip = '拖拽中：在地形上按住左键拖动，盒子跟着走；右键旋转视角、滚轮缩放'

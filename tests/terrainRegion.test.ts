@@ -271,3 +271,79 @@ describe('TerrainEdit 多区域数据层', () => {
     expect(inst.getActiveRegion()).toBeNull()
   })
 })
+
+describe('TerrainEdit 笔刷相机按键配置', () => {
+  it('开 / 关笔刷用 CameraEventType 配右键旋转、中键倾斜，并原样恢复', () => {
+    const Ctor = createTerrainEditModule() as any
+    const controller: any = {
+      enableRotate: true,
+      enableTilt: true,
+      rotateEventTypes: [1],
+      tiltEventTypes: [2],
+      zoomEventTypes: [3]
+    }
+    const viewer: any = {
+      scene: { canvas: {}, screenSpaceCameraController: controller }
+    }
+    const CesiumMock: any = {
+      // 与 Cesium 1.122 一致：CameraEventType 0~4，而 ScreenSpaceEventType.RIGHT_DOWN=5 / MIDDLE_DOWN=10
+      CameraEventType: { LEFT_DRAG: 0, RIGHT_DRAG: 1, MIDDLE_DRAG: 2, WHEEL: 3, PINCH: 4 },
+      ScreenSpaceEventType: { LEFT_DOWN: 0, RIGHT_DOWN: 5, MIDDLE_DOWN: 10 },
+      ScreenSpaceEventHandler: class {
+        setInputAction() {}
+        destroy() {}
+      }
+    }
+    const inst: any = new Ctor(viewer, CesiumMock, null, null, {})
+    inst._grid = {}
+    inst._ensureBrushHandler = () => inst
+    inst._destroyBrushHandler = () => inst
+    inst._finishStroke = () => inst
+    inst._removeBrushCursor = () => inst
+
+    inst.enableBrush(true)
+    expect(controller.rotateEventTypes).toEqual([1])
+    expect(controller.tiltEventTypes).toEqual([2])
+    expect(controller.enableRotate).toBe(true)
+    expect(controller.enableTilt).toBe(true)
+
+    inst.enableBrush(false)
+    // 还原为开笔刷前（右键旋转 / 中键倾斜）的配置，不再被写坏成 ScreenSpaceEventType 的 5 / 10
+    expect(controller.rotateEventTypes).toEqual([1])
+    expect(controller.tiltEventTypes).toEqual([2])
+  })
+
+  it('开笔刷前的默认左键旋转配置能原样还原，且不会混入无效枚举', () => {
+    const Ctor = createTerrainEditModule() as any
+    const controller: any = {
+      enableRotate: true,
+      enableTilt: true,
+      rotateEventTypes: 0,
+      tiltEventTypes: [2],
+      zoomEventTypes: [1, 3]
+    }
+    const viewer: any = {
+      scene: { canvas: {}, screenSpaceCameraController: controller }
+    }
+    const CesiumMock: any = {
+      CameraEventType: { LEFT_DRAG: 0, RIGHT_DRAG: 1, MIDDLE_DRAG: 2, WHEEL: 3, PINCH: 4 },
+      ScreenSpaceEventType: { LEFT_DOWN: 0, RIGHT_DOWN: 5, MIDDLE_DOWN: 10 },
+      ScreenSpaceEventHandler: class {
+        setInputAction() {}
+        destroy() {}
+      }
+    }
+    const inst: any = new Ctor(viewer, CesiumMock, null, null, {})
+    inst._grid = {}
+    inst._ensureBrushHandler = () => inst
+    inst._destroyBrushHandler = () => inst
+    inst._finishStroke = () => inst
+    inst._removeBrushCursor = () => inst
+
+    inst.enableBrush(true)
+    expect(controller.rotateEventTypes).toEqual([1])
+    inst.enableBrush(false)
+    expect(controller.rotateEventTypes).toEqual([0])
+    expect(controller.tiltEventTypes).toEqual([2])
+  })
+})

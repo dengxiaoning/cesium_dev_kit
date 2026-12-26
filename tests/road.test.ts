@@ -1284,6 +1284,15 @@ describe('Road M2 沿程绑定', () => {
   it('拖动手柄回写控制点并触发 update 事件', () => {
     const Cesium = makeCesium()
     const viewer = makeViewer()
+    const controller: any = {
+      enableInputs: true,
+      enableRotate: true,
+      enableTranslate: true,
+      enableZoom: true,
+      enableTilt: true,
+      enableLook: true
+    }
+    ;(viewer.scene as any).screenSpaceCameraController = controller
     const road: any = new Road(viewer, Cesium)
     road.applyState([VALID_ROAD])
     const [state] = road.getAllRoads()
@@ -1298,8 +1307,19 @@ describe('Road M2 沿程绑定', () => {
     const { LEFT_DOWN, MOUSE_MOVE, LEFT_UP } = Cesium.ScreenSpaceEventType
 
     handler.actions[LEFT_DOWN]({ position: { x: 104.06, y: 30.67 } })
+    // 按住控制点拖动时：底图相机输入全部锁住，只能拖动道路，不会带着地图一起转
+    expect(controller.enableInputs).toBe(false)
+    expect(controller.enableRotate).toBe(false)
+    expect(controller.enableTranslate).toBe(false)
+    expect(controller.enableZoom).toBe(false)
     handler.actions[MOUSE_MOVE]({ endPosition: { x: 104.2, y: 30.8 } })
     handler.actions[LEFT_UP]()
+    // 松开控制点后相机输入按原配置恢复（包括外部自定义的右键旋转等事件配置不受影响）
+    expect(controller.enableInputs).toBe(true)
+    expect(controller.enableRotate).toBe(true)
+    expect(controller.enableTranslate).toBe(true)
+    expect(controller.enableZoom).toBe(true)
+    expect(road._cameraLock).toBeNull()
 
     const again = road.getRoad(state.id)
     expect(again.points[0].lng).toBeCloseTo(104.2, 5)
@@ -4034,6 +4054,101 @@ describe('道路在编辑地形上的贴合（覆盖区细分 + 边线真实取�
     const call = captured.find((c) => c.id === 'plain')
     const state = road._roads.get('plain')
     expect(call.surface.points.length).toBe(road._centerlineLngLat(state).length)
+    road.destroy()
+  })
+})
+
+describe('道路采样跳过相交物体立面缝隙（90° 折弯修复）', () => {
+  const lat0 = 30
+  const crackLng = 104.004
+  const M_PER_DEG = 111319.49079327358
+  const M_PER_DEG_LNG = M_PER_DEG * Math.cos((lat0 * Math.PI) / 180)
+  /** 两块 20 m 台地中间留 0.9 m 宽窄缝（缝底 4 m）的地形 provider */
+  const crackProvider = (lng: number, lat: number) => {
+    const x = Math.abs((lng - crackLng) * M_PER_DEG_LNG)
+    const y = Math.abs((lat - lat0) * M_PER_DEG)
+    return x < 0.45 && y < 30 ? 4 : 20
+  }
+  const gapPoints = [
+    { lng: crackLng - 0.00004, lat: lat0 },
+    { lng: crackLng - 0.000015, lat: lat0 },
+    { lng: crackLng, lat: lat0 },
+    { lng: crackLng + 0.000015, lat: lat0 },
+    { lng: crackLng + 0.00004, lat: lat0 }
+  ]
+  const makeState = (clamp: 'terrain' | 'mixed') =>
+    ({ id: `gap-${clamp}`, points: gapPoints, surface: { width: 8, clamp, heightOffset: 0 } }) as any
+
+  it('terrain 贴地：中心线落在缝隙底的采样点按两侧台地桥接，不折成 V 形', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.setHeightProvider(crackProvider)
+    const positions = road._positionsFromLngLat(gapPoints, makeState('terrain'))
+    expect(positions).toHaveLength(gapPoints.length)
+    expect(positions.every((p: any) => Math.abs(p.height - 20) < 1e-6)).toBe(true)
+    road.destroy()
+  })
+
+  it('mixed 贴地：地面来源落在缝隙底时同样桥接，不再把路面拽到缝底', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.setHeightProvider(crackProvider)
+    const positions = road._positionsFromLngLat(gapPoints, makeState('mixed'))
+    expect(positions).toHaveLength(gapPoints.length)
+    expect(positions.every((p: any) => Math.abs(p.height - 20) < 1e-6)).toBe(true)
+    road.destroy()
+  })
+
+  it('普通单侧陡坎 / 平面不触发桥接，仍按原立面取高', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    const stepProvider = (lng: number) => ((lng - crackLng) * M_PER_DEG_LNG < 0 ? 20 : 4)
+    road.setHeightProvider(stepProvider)
+    const positions = road._positionsFromLngLat(gapPoints, makeState('terrain'))
+    const last = positions[positions.length - 1]
+    expect(last.height).toBeCloseTo(4, 5)
+    road.destroy()
+  })
+
+  it('渲染带（编辑区 2 m 细分 + 左右边线）：缝底低点全部桥接，路带不在接缝处下陷', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    const seamLng = 104.004
+    const halfWidth = 1.5
+    const provider: any = (lng: number, lat: number) => {
+      const x = Math.abs((lng - seamLng) * M_PER_DEG_LNG)
+      const y = Math.abs((lat - lat0) * M_PER_DEG)
+      return x < halfWidth && y < 60 ? 14 : 20
+    }
+    provider.coversRegion = () => true
+    road.setHeightProvider(provider)
+    const points = [
+      { lng: seamLng - 15 / M_PER_DEG_LNG, lat: lat0 },
+      { lng: seamLng + 15 / M_PER_DEG_LNG, lat: lat0 }
+    ]
+    const state = { id: 'band-gap', points, surface: { width: 8, clamp: 'terrain', heightOffset: 0 } } as any
+    const centerline = road._centerlineLngLat(state)
+    const band = road._buildRenderBand(state, centerline, 8)
+    for (const arr of [band.render.points, band.render.left, band.render.right]) {
+      const minH = Math.min(...arr.map((p: any) => p.height))
+      expect(minH).toBeGreaterThan(19.5)
+    }
+    road.destroy()
+  })
+
+  it('落点拾取：缝底点返回 null，台地顶面 / 单侧陡坎仍可正常取点', () => {
+    const road: any = new Road(makeViewer(), makeCesium())
+    road.setHeightProvider(crackProvider)
+    const bottom = { lng: crackLng, lat: lat0, height: 4 }
+    const top = { lng: crackLng - 0.00004, lat: lat0, height: 20 }
+    let current = bottom
+    road.setSurfacePicker(() => current)
+    expect(road._pickLngLat({ x: 1, y: 1 }, 'terrain')).toBeNull()
+    current = top
+    const hit = road._pickLngLat({ x: 1, y: 1 }, 'terrain')
+    expect(hit).not.toBeNull()
+    expect(hit.lng).toBeCloseTo(top.lng, 6)
+
+    // 单侧陡坎：低侧落点仍允许拾取（独立地形 / 独立模型的立面允许取点）
+    road.setHeightProvider((lng: number) => ((lng - crackLng) * M_PER_DEG_LNG < 0 ? 20 : 4))
+    current = { lng: crackLng + 0.00004, lat: lat0, height: 4 }
+    expect(road._pickLngLat({ x: 1, y: 1 }, 'terrain')).not.toBeNull()
     road.destroy()
   })
 })

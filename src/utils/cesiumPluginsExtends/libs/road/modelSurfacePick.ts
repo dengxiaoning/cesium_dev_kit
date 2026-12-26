@@ -13,6 +13,9 @@
  * 由调用方回退原生 `model.pick`，不改变任何已有语义。
  */
 
+import { isVerticalFaceNormal } from './verticalFaceGuard'
+import type { ModelWorldBounds } from './verticalFaceGuard'
+
 /** 单个模型的缓存：世界坐标三角形 + 生成它时的变换签名 */
 interface ModelTriCache {
   /** 变换签名（computedModelMatrix + 各节点 computedTransform），变了就重建 */
@@ -21,6 +24,8 @@ interface ModelTriCache {
   tris: Float32Array
   triangleCount: number
   backFaceCulling: boolean
+  /** 懒计算的世界包围信息（相交检测用），随签名重建一起失效 */
+  bounds?: ModelWorldBounds | null
 }
 
 const cache = new WeakMap<object, ModelTriCache>()
@@ -212,6 +217,9 @@ function getWorldTriangles(Cesium: any, model: any, frameState: any): ModelTriCa
 /**
  * 用缓存的世界坐标三角形做射线求交（语义同 `Model.prototype.pick`：取最近命中、背面剔除生效）。
  *
+ * `options.rejectVerticalFace` 为 true 时跳过近垂直立面的三角形命中（缝隙底部 / 侧壁）：
+ * 调用方只在「模型与其它物体相交」时传 true；独立模型保留立面命中不变。
+ *
  * @param result 命中点写入对象（Cartesian3）
  * @returns 命中返回 `result`；确定未命中返回 `undefined`；无法走快速路径返回 `null`（调用方回退 `model.pick`）
  */
@@ -221,7 +229,8 @@ export function pickModelCached(
   ray: any,
   frameState: any,
   verticalExaggeration: number,
-  result: any
+  result: any,
+  options?: { rejectVerticalFace?: boolean }
 ): any | null | undefined {
   if (verticalExaggeration !== 1.0) return null
   const data = getWorldTriangles(Cesium, model, frameState)
@@ -234,6 +243,10 @@ export function pickModelCached(
   const v2 = new Cesium.Cartesian3()
   let minT = Number.POSITIVE_INFINITY
   const cull = data.backFaceCulling
+  const rejectVertical = options?.rejectVerticalFace === true
+  const ellipsoid = rejectVertical ? (Cesium.Ellipsoid?.WGS84 ?? null) : null
+  const probeHit = rejectVertical ? new Cesium.Cartesian3() : null
+  const probeUp = rejectVertical ? new Cesium.Cartesian3() : null
   for (let i = 0, o = 0; i < data.triangleCount; i++, o += 9) {
     v0.x = tris[o]
     v0.y = tris[o + 1]
@@ -245,8 +258,127 @@ export function pickModelCached(
     v2.y = tris[o + 7]
     v2.z = tris[o + 8]
     const t = tests.rayTriangleParametric(ray, v0, v1, v2, cull)
-    if (t !== undefined && t >= 0.0 && t < minT) minT = t
+    if (t === undefined || t < 0.0 || t >= minT) continue
+    if (rejectVertical && ellipsoid && probeHit && probeUp) {
+      // 命中候选才做法线 / up 判定：一条射线实际命中的三角形极少
+      const e1x = v1.x - v0.x
+      const e1y = v1.y - v0.y
+      const e1z = v1.z - v0.z
+      const e2x = v2.x - v0.x
+      const e2y = v2.y - v0.y
+      const e2z = v2.z - v0.z
+      const nx = e1y * e2z - e1z * e2y
+      const ny = e1z * e2x - e1x * e2z
+      const nz = e1x * e2y - e1y * e2x
+      Cesium.Ray.getPoint(ray, t, probeHit)
+      try {
+        ellipsoid.geodeticSurfaceNormal(probeHit, probeUp)
+        if (isVerticalFaceNormal(nx, ny, nz, probeUp.x, probeUp.y, probeUp.z)) continue
+      } catch {
+        // 法线取不到时不误杀，按普通命中接受
+      }
+    }
+    minT = t
   }
   if (!Number.isFinite(minT)) return undefined
   return Cesium.Ray.getPoint(ray, minT, result)
+}
+
+/**
+ * 取模型的世界包围信息（AABB + 经纬高范围），用于「模型是否与其它物体相交」判定。
+ * 模型未就绪 / 结构不支持快速路径时返回 null。结果随三角形缓存一起缓存。
+ * @private
+ */
+export function getModelWorldBounds(
+  Cesium: any,
+  model: any,
+  frameState: any
+): ModelWorldBounds | null {
+  const data = getWorldTriangles(Cesium, model, frameState)
+  if (!data) return null
+  if (data.bounds !== undefined) return data.bounds
+  const tris = data.tris
+  const total = tris.length
+  if (!(total >= 9)) {
+    data.bounds = null
+    return null
+  }
+  let minX = Infinity
+  let minY = Infinity
+  let minZ = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  let maxZ = -Infinity
+  for (let i = 0; i < total; i += 3) {
+    const x = tris[i]
+    const y = tris[i + 1]
+    const z = tris[i + 2]
+    if (x < minX) minX = x
+    if (y < minY) minY = y
+    if (z < minZ) minZ = z
+    if (x > maxX) maxX = x
+    if (y > maxY) maxY = y
+    if (z > maxZ) maxZ = z
+  }
+  const bounds: ModelWorldBounds = {
+    minX,
+    minY,
+    minZ,
+    maxX,
+    maxY,
+    maxZ,
+    minLng: 0,
+    maxLng: 0,
+    minLat: 0,
+    maxLat: 0,
+    minHeight: 0,
+    maxHeight: 0
+  }
+  // 经纬高范围按顶点抽样换算（上限 ~2048 个顶点），大模型不必逐顶点做笛卡尔→大地坐标
+  const vertexCount = Math.floor(total / 3)
+  const stride = Math.max(1, Math.floor(vertexCount / 2048))
+  const cartoFn = Cesium?.Cartographic?.fromCartesian
+  const toDeg = Cesium?.Math?.toDegrees
+  if (typeof cartoFn === 'function' && typeof toDeg === 'function') {
+    const ellipsoid = Cesium.Ellipsoid?.WGS84
+    const p = new Cesium.Cartesian3()
+    const carto = new Cesium.Cartographic()
+    let minLng = Infinity
+    let maxLng = -Infinity
+    let minLat = Infinity
+    let maxLat = -Infinity
+    let minH = Infinity
+    let maxH = -Infinity
+    for (let v = 0; v < vertexCount; v += stride) {
+      const o = v * 3
+      p.x = tris[o]
+      p.y = tris[o + 1]
+      p.z = tris[o + 2]
+      try {
+        const c = cartoFn(p, ellipsoid, carto)
+        if (!c || !Number.isFinite(c.longitude) || !Number.isFinite(c.latitude)) continue
+        const lng = toDeg(c.longitude)
+        const lat = toDeg(c.latitude)
+        const h = c.height
+        if (lng < minLng) minLng = lng
+        if (lng > maxLng) maxLng = lng
+        if (lat < minLat) minLat = lat
+        if (lat > maxLat) maxLat = lat
+        if (h < minH) minH = h
+        if (h > maxH) maxH = h
+      } catch {
+        // 跳过异常顶点
+      }
+    }
+    if (Number.isFinite(minLng) && Number.isFinite(minLat)) {
+      bounds.minLng = minLng
+      bounds.maxLng = maxLng
+      bounds.minLat = minLat
+      bounds.maxLat = maxLat
+      bounds.minHeight = minH
+      bounds.maxHeight = maxH
+    }
+  }
+  data.bounds = bounds
+  return bounds
 }

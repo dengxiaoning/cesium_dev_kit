@@ -405,6 +405,18 @@ const samples = kit.road.getClampSamples(roadId)
   also raise `blendMeters` / `maxBlendStep`, or model a sloped edge on the asset itself;
 - Before async detailed model sampling finishes the surface falls back to the ground, then
   re-bakes automatically once results arrive;
+- **Vertical gaps between intersecting objects**: where edited terrain meets a model, or two models
+  intersect, a narrow seam can leave a near-vertical face at the bottom instead of a top surface.
+  Road sampling / point picking detects a gap bottom whose opposite sides are both clearly higher and
+  steep: besides multi-direction probes (0.6 m ~ 5 m radii), it also detects V-shaped depressions along
+  the road height profile (higher on both sides within 10 m, total span up to 18 m, so about 1 m of dip
+  at 8 m station spacing is caught) and extends along narrow seams to cover the whole bottom run. The
+  low sample is bridged by linear interpolation between the two upper rims (for the centreline and
+  both edge columns), so the ribbon no longer folds 90° into the seam. A pick landing
+  on such a gap bottom is rejected as a failed pick. Near-vertical face hits are kept only for a
+  **standalone model** (not intersecting other models or terrain); face hits on intersecting models
+  are skipped during ray picking. A plain one-sided cliff / standalone model side wall still
+  follows the face as before;
 - The `roadTerrain` demo exposes an `addFoundationModel()` test helper that drops
   `public/static/data/model/foundation.glb` at the center of the initial edit area so you can
   try model / mixed clamping right away.
