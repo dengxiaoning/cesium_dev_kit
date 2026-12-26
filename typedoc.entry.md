@@ -78,7 +78,7 @@ dispose()
 可用子路径：`/graphics`、`/material`、`/primitive`、`/draw`、`/analysis`、`/plugin`、
 `/pass-effect`、`/control`、`/three`、`/vue`、`/react`、`/plot`、`/history`、`/annotation`、
 `/web-components`、`/custom-cesium-plugin`、`/default-static`、`/terrain`、`/perf`、`/twin-scene`、
-`/tiles`、`/video`、`/earthwork`、`/road`、`/water-edit`。
+`/tiles`、`/video`、`/earthwork`、`/road`、`/water-edit`、`/terrain-edit`。
 
 ### 子路径与类对照
 
@@ -107,11 +107,12 @@ dispose()
 | `cesium_dev_kit/earthwork` | `Earthwork`、`createEarthworkAdapter` + 土方纯函数 | 土方计算 |
 | `cesium_dev_kit/road` | `Road`、`createRoadAdapter` + 道路纯函数 | 道路绘制、路口融合、车辆行驶 |
 | `cesium_dev_kit/water-edit` | `WaterEdit`、`TerrainWater` + 创建函数与水域纯函数 | 水域编辑与地形 + 水域组合门面 |
+| `cesium_dev_kit/terrain-edit` | `TerrainEdit` + 地形编辑相关类型 | 地形编辑（实例自带 `threeJs`，先 `initThree({ center })` 再绘制） |
 | `cesium_dev_kit/vue` | `useCesiumKit`、`provideCesiumKit`、`CESIUM_KIT_KEY` | Vue 适配 |
 | `cesium_dev_kit/react` | `useCesiumKit`、`CesiumKitProvider`、`CesiumKitContext` | React 适配 |
 
 > 子路径与类不是一一对应：一个子路径可导出多个类（如 `/plot`、`/water-edit`），一个类也可能出现在多个位置（如 `TerrainWater` 同时从主入口与 `/water-edit` 导出）。
-> 没有独立子路径的类：`TerrainEdit`、`Math2d`、`Math3d` 通过整体引入的 `kit.terrainEdit` / `kit.math2d` / `kit.math3d` 访问；`Base` 通过 `kit.base` 访问；`BasePlot`、`DomUtil`、`TooltipUtil` 是库内类，不单独导出。
+> 没有独立子路径的类：`Math2d`、`Math3d` 通过整体引入的 `kit.math2d` / `kit.math3d`（或主入口按名引入）访问；`Base` 通过 `kit.base` 访问；`BasePlot`、`DomUtil`、`TooltipUtil` 是库内类，不单独导出。
 > **每个类页顶部都给出了可复制的「按需引入 + 整体引入」示例**，照着抄即可调用。
 
 ## API 索引（一个类一页）
@@ -177,6 +178,8 @@ console.log(kit.terrainEdit.getStats())
 
 > 地表纹理直接取自当前影像图层（`buildImageryTexture`），所以挖开的地表仍然是它原本的
 > 卫星影像，而不是一块纯色网格；等高线按固定等高距用 marching squares 生成。
+>
+> 按需引入：`import { TerrainEdit } from 'cesium_dev_kit/terrain-edit'`，返回值自带配套的 `threeJs`（先 `initThree({ center })` 再绘制），不需要 `createKit`。
 
 ### 保存与二次编辑
 

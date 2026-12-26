@@ -15,7 +15,7 @@
 
 ### 为什么选它
 
-- **按需引入**：25 个子路径（`/graphics`、`/analysis`、`/three`、`/road`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
+- **按需引入**：26 个子路径（`/graphics`、`/analysis`、`/three`、`/road`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
 - **稀缺能力**：地形编辑（开挖 / 堆高 / 台阶 / 水面 / 土方统计）和 Three.js 单上下文深度融合（共享 Cesium 的 canvas 与深度缓冲），在 Cesium 生态里都不常见。
 - **无框架绑定**：原生 API，React / Vue / 原生页面都能用；`createKit()` 生命周期清晰，`dispose()` 幂等。
 - **可维护**：TypeScript 类型、稳定错误码、28 个类 / 约 500 个方法、80+ 在线示例，文档与 Demo 一一对应。
@@ -174,7 +174,7 @@ dispose()
 `/graphics`、`/material`、`/primitive`、`/draw`、`/analysis`、`/plugin`、
 `/pass-effect`、`/control`、`/three`、`/vue`、`/react`、`/plot`、`/history`、
 `/annotation`、`/web-components`、`/custom-cesium-plugin`、`/default-static`、`/terrain`、`/perf`、
-`/twin-scene`、`/tiles`、`/video`、`/earthwork`、`/road`、`/water-edit`。
+`/twin-scene`、`/tiles`、`/video`、`/earthwork`、`/road`、`/water-edit`、`/terrain-edit`。
 
 > 每个类页顶部都有可复制的「按需引入 + 整体引入」示例；子路径与类的完整对照见
 > [文档站首页](https://dengxiaoning.github.io/cesium_dev_kit/)「子路径与类对照」。
@@ -584,6 +584,23 @@ import * as THREE from 'three'
 const { scene } = kit.threeJs.initThree({ center: [117.1, 36.25] })
 await kit.terrainEdit.setArea([117.1, 36.25], { size: 2000, segments: 160 })
 kit.terrainEdit.setBrush({ mode: 'lower', radius: 110, maxDelta: 3 }).enableBrush(true)
+```
+
+按需引入用子路径 `cesium_dev_kit/terrain-edit`，返回值自带配套的 `threeJs`（先 `initThree` 再绘制）：
+
+```ts
+import * as THREE from 'three'
+import { TerrainEdit } from 'cesium_dev_kit/terrain-edit'
+
+const { terrainEdit, threeJs, viewer, dispose } = TerrainEdit({
+  Cesium,
+  three: THREE,
+  containerId: 'cesiumContainer'
+})
+const { scene } = threeJs.initThree({ center: [117.1, 36.25] })
+threeJs.loop(() => scene?.update?.())
+await terrainEdit.setArea([117.1, 36.25], { size: 2000, segments: 160 })
+dispose()
 ```
 
 也可以一键套用工程造型模板（基坑 / 土堆 / 平台 / 坡道），再拿笔刷微调：

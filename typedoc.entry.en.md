@@ -81,7 +81,7 @@ dispose()
 Available subpaths: `/graphics`, `/material`, `/primitive`, `/draw`, `/analysis`, `/plugin`,
 `/pass-effect`, `/control`, `/three`, `/vue`, `/react`, `/plot`, `/history`, `/annotation`,
 `/web-components`, `/custom-cesium-plugin`, `/default-static`, `/terrain`, `/perf`, `/twin-scene`,
-`/tiles`, `/video`, `/earthwork`, `/road`, `/water-edit`.
+`/tiles`, `/video`, `/earthwork`, `/road`, `/water-edit`, `/terrain-edit`.
 
 ### Subpath ↔ class map
 
@@ -110,11 +110,12 @@ Available subpaths: `/graphics`, `/material`, `/primitive`, `/draw`, `/analysis`
 | `cesium_dev_kit/earthwork` | `Earthwork`, `createEarthworkAdapter` + earthwork helpers | earthwork calculation |
 | `cesium_dev_kit/road` | `Road`, `createRoadAdapter` + road helpers | road drawing, junction fusion, vehicle driving |
 | `cesium_dev_kit/water-edit` | `WaterEdit`, `TerrainWater` + factory helpers and water core helpers | water editing and the terrain + water facade |
+| `cesium_dev_kit/terrain-edit` | `TerrainEdit` + terrain editing types | terrain editing (the result carries its own `threeJs`; call `initThree({ center })` before drawing) |
 | `cesium_dev_kit/vue` | `useCesiumKit`, `provideCesiumKit`, `CESIUM_KIT_KEY` | Vue adapter |
 | `cesium_dev_kit/react` | `useCesiumKit`, `CesiumKitProvider`, `CesiumKitContext` | React adapter |
 
 > Subpaths and classes are not one-to-one: one subpath may export several classes (`/plot`, `/water-edit`), and one class may be reachable from more than one place (`TerrainWater` is exported from both the root and `/water-edit`).
-> Classes without a dedicated subpath: `TerrainEdit`, `Math2d` and `Math3d` are reached through `kit.terrainEdit` / `kit.math2d` / `kit.math3d` from `createKit`; `Base` through `kit.base`; `BasePlot`, `DomUtil` and `TooltipUtil` are internal classes and are not exported on their own.
+> Classes without a dedicated subpath: `Math2d` and `Math3d` are reached through `kit.math2d` / `kit.math3d` from `createKit` (or imported by name from the root); `Base` through `kit.base`; `BasePlot`, `DomUtil` and `TooltipUtil` are internal classes and are not exported on their own.
 > **Every class page starts with copy-pasteable "Import only what you need" and "Import the whole kit" examples.**
 
 ## API index (one page per class)
@@ -170,6 +171,9 @@ await kit.terrainEdit.setPolygon([[117.095, 36.245], [117.105, 36.245], [117.105
 kit.terrainEdit.apply({ mode: 'sink', depth: 60, stepHeight: 6, waterLevel: 0.3 })
 console.log(kit.terrainEdit.getStats())
 ```
+
+> On-demand import: `import { TerrainEdit } from 'cesium_dev_kit/terrain-edit'`. The return value
+> carries a paired `threeJs` (call `initThree({ center })` before drawing), no `createKit` needed.
 
 ### Saving and re-editing
 
