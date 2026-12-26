@@ -15,7 +15,7 @@
 
 ### 为什么选它
 
-- **按需引入**：24 个子路径（`/graphics`、`/analysis`、`/three`、`/terrain`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
+- **按需引入**：25 个子路径（`/graphics`、`/analysis`、`/three`、`/road`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
 - **稀缺能力**：地形编辑（开挖 / 堆高 / 台阶 / 水面 / 土方统计）和 Three.js 单上下文深度融合（共享 Cesium 的 canvas 与深度缓冲），在 Cesium 生态里都不常见。
 - **无框架绑定**：原生 API，React / Vue / 原生页面都能用；`createKit()` 生命周期清晰，`dispose()` 幂等。
 - **可维护**：TypeScript 类型、稳定错误码、28 个类 / 约 500 个方法、80+ 在线示例，文档与 Demo 一一对应。
@@ -174,7 +174,10 @@ dispose()
 `/graphics`、`/material`、`/primitive`、`/draw`、`/analysis`、`/plugin`、
 `/pass-effect`、`/control`、`/three`、`/vue`、`/react`、`/plot`、`/history`、
 `/annotation`、`/web-components`、`/custom-cesium-plugin`、`/default-static`、`/terrain`、`/perf`、
-`/twin-scene`、`/tiles`、`/video`、`/earthwork`、`/water-edit`。
+`/twin-scene`、`/tiles`、`/video`、`/earthwork`、`/road`、`/water-edit`。
+
+> 每个类页顶部都有可复制的「按需引入 + 整体引入」示例；子路径与类的完整对照见
+> [文档站首页](https://dengxiaoning.github.io/cesium_dev_kit/)「子路径与类对照」。
 
 ### 默认图片与静态资源
 
@@ -682,6 +685,8 @@ kit.road.setModelOrientation('/static/data/model/truck.glb', { yaw: -90, pitch: 
 
 存档 / 导出：`captureState()` / `applyState()` 还原整条链路，`exportJson()` 出 JSON，
 `exportGlb()` 出局部 ENU 网格（原点在 `asset.extras.origin`）。
+
+按需引入用子路径 `cesium_dev_kit/road`（导出 `Road`、`createRoadAdapter` 与道路纯函数）。
 
 > 完整用法见 [道路：在地形上画出能跑车的路](./guides/road.zh.md)。
 

@@ -64,16 +64,55 @@ kit.dispose()
 也可以按需单独实例化（每个实例持有自己的 Cesium 闭包，同一页面多个 viewer 互不干扰）：
 
 ```ts
+import * as Cesium from 'cesium'
 import { Graphics } from 'cesium_dev_kit/graphics'
 
-const graphics = new Graphics({ Cesium, viewer })
-graphics.createLineGraphics({ positions: [[104.09, 30.65], [104.11, 30.68]], width: 3 })
+const { viewer, graphics, dispose } = Graphics({
+  Cesium,
+  containerId: 'cesiumContainer'
+})
+graphics.getPointGraphics({ color: Cesium.Color.GREEN, pixelSize: 6 })
+dispose()
 ```
 
 可用子路径：`/graphics`、`/material`、`/primitive`、`/draw`、`/analysis`、`/plugin`、
 `/pass-effect`、`/control`、`/three`、`/vue`、`/react`、`/plot`、`/history`、`/annotation`、
 `/web-components`、`/custom-cesium-plugin`、`/default-static`、`/terrain`、`/perf`、`/twin-scene`、
-`/tiles`、`/video`、`/earthwork`、`/water-edit`。
+`/tiles`、`/video`、`/earthwork`、`/road`、`/water-edit`。
+
+### 子路径与类对照
+
+| 子路径 | 主要导出 | 说明 |
+| --- | --- | --- |
+| `cesium_dev_kit/graphics` | `Graphics` | 实体图形 |
+| `cesium_dev_kit/material` | `Material` | 自定义材质 |
+| `cesium_dev_kit/primitive` | `Primitive` | 自定义图元、三维热力图 |
+| `cesium_dev_kit/draw` | `Draw` | 交互绘制（另带 `attackArrowObj` / `straightArrowObj` / `pincerArrowObj`） |
+| `cesium_dev_kit/analysis` | `Analysis` | 空间分析 + 剖面 / 通视纯函数 |
+| `cesium_dev_kit/plugin` | `Plugin` | 场景插件（路径漫游、雷达扫描、坐标纠偏等） |
+| `cesium_dev_kit/pass-effect` | `PassEffect` | 后处理特效 |
+| `cesium_dev_kit/control` | `Control` | 图层开关、后处理面板、鼠标事件 |
+| `cesium_dev_kit/three` | `ThreeJs` | Three.js 场景叠加 |
+| `cesium_dev_kit/custom-cesium-plugin` | `CustomCesiumPlugin` | 自定义插件（传感器等） |
+| `cesium_dev_kit/plot` | `AttackArrow`、`PincerArrow`、`StraightArrow`、`PlotStore`、`PlotLayer` | 标绘箭头与序列化 / 撤销重做 |
+| `cesium_dev_kit/history` | `CommandHistory` | 通用撤销 / 重做栈 |
+| `cesium_dev_kit/annotation` | `AnnotationStore`、`AnnotationLayer` | 标注数据模型与 Cesium 绑定层 |
+| `cesium_dev_kit/web-components` | `DrawToolbarElement`、`defineDrawToolbar`、`bindDrawToolbar` | 框架无关的绘制工具条 |
+| `cesium_dev_kit/default-static` | `defaultStatic`、`createDefaultStatic`、`DEFAULT_STATIC_BASE` | 默认静态资源配置 |
+| `cesium_dev_kit/terrain` | 高度场交换函数（`heightFieldToGeoTIFF` 等）、`applyTerrainTemplate`、水域纯函数 | 纯计算（不含 `TerrainEdit` 类） |
+| `cesium_dev_kit/perf` | `Perf` + 性能纯函数 | 性能体检与处方 |
+| `cesium_dev_kit/twin-scene` | `TwinScene`、`createTerrainAdapter` 等 | 场景文档 |
+| `cesium_dev_kit/tiles` | `Tiles`、`createTilesAdapter` | 3D Tiles |
+| `cesium_dev_kit/video` | `Video`、`createVideoAdapter` | 视频融合 |
+| `cesium_dev_kit/earthwork` | `Earthwork`、`createEarthworkAdapter` + 土方纯函数 | 土方计算 |
+| `cesium_dev_kit/road` | `Road`、`createRoadAdapter` + 道路纯函数 | 道路绘制、路口融合、车辆行驶 |
+| `cesium_dev_kit/water-edit` | `WaterEdit`、`TerrainWater` + 创建函数与水域纯函数 | 水域编辑与地形 + 水域组合门面 |
+| `cesium_dev_kit/vue` | `useCesiumKit`、`provideCesiumKit`、`CESIUM_KIT_KEY` | Vue 适配 |
+| `cesium_dev_kit/react` | `useCesiumKit`、`CesiumKitProvider`、`CesiumKitContext` | React 适配 |
+
+> 子路径与类不是一一对应：一个子路径可导出多个类（如 `/plot`、`/water-edit`），一个类也可能出现在多个位置（如 `TerrainWater` 同时从主入口与 `/water-edit` 导出）。
+> 没有独立子路径的类：`TerrainEdit`、`Math2d`、`Math3d` 通过整体引入的 `kit.terrainEdit` / `kit.math2d` / `kit.math3d` 访问；`Base` 通过 `kit.base` 访问；`BasePlot`、`DomUtil`、`TooltipUtil` 是库内类，不单独导出。
+> **每个类页顶部都给出了可复制的「按需引入 + 整体引入」示例**，照着抄即可调用。
 
 ## API 索引（一个类一页）
 

@@ -67,16 +67,55 @@ kit.dispose()
 You can also instantiate modules individually (each instance holds its own Cesium closure):
 
 ```ts
+import * as Cesium from 'cesium'
 import { Graphics } from 'cesium_dev_kit/graphics'
 
-const graphics = new Graphics({ Cesium, viewer })
-graphics.createLineGraphics({ positions: [[104.09, 30.65], [104.11, 30.68]], width: 3 })
+const { viewer, graphics, dispose } = Graphics({
+  Cesium,
+  containerId: 'cesiumContainer'
+})
+graphics.getPointGraphics({ color: Cesium.Color.GREEN, pixelSize: 6 })
+dispose()
 ```
 
 Available subpaths: `/graphics`, `/material`, `/primitive`, `/draw`, `/analysis`, `/plugin`,
 `/pass-effect`, `/control`, `/three`, `/vue`, `/react`, `/plot`, `/history`, `/annotation`,
 `/web-components`, `/custom-cesium-plugin`, `/default-static`, `/terrain`, `/perf`, `/twin-scene`,
-`/tiles`, `/video`, `/earthwork`, `/water-edit`.
+`/tiles`, `/video`, `/earthwork`, `/road`, `/water-edit`.
+
+### Subpath ↔ class map
+
+| Subpath | Main exports | Notes |
+| --- | --- | --- |
+| `cesium_dev_kit/graphics` | `Graphics` | entity graphics |
+| `cesium_dev_kit/material` | `Material` | custom materials |
+| `cesium_dev_kit/primitive` | `Primitive` | custom primitives, 3D heatmap |
+| `cesium_dev_kit/draw` | `Draw` | interactive drawing (also exposes `attackArrowObj` / `straightArrowObj` / `pincerArrowObj`) |
+| `cesium_dev_kit/analysis` | `Analysis` | spatial analysis + profile / sightline helpers |
+| `cesium_dev_kit/plugin` | `Plugin` | scene plugins (path roaming, radar scan, coordinate correction, ...) |
+| `cesium_dev_kit/pass-effect` | `PassEffect` | post-processing effects |
+| `cesium_dev_kit/control` | `Control` | layer toggles, post-processing panel, mouse events |
+| `cesium_dev_kit/three` | `ThreeJs` | Three.js scene overlay |
+| `cesium_dev_kit/custom-cesium-plugin` | `CustomCesiumPlugin` | custom plugins (sensors, ...) |
+| `cesium_dev_kit/plot` | `AttackArrow`, `PincerArrow`, `StraightArrow`, `PlotStore`, `PlotLayer` | plot arrows, serialization and undo/redo |
+| `cesium_dev_kit/history` | `CommandHistory` | generic undo / redo stack |
+| `cesium_dev_kit/annotation` | `AnnotationStore`, `AnnotationLayer` | annotation data model and Cesium binding layer |
+| `cesium_dev_kit/web-components` | `DrawToolbarElement`, `defineDrawToolbar`, `bindDrawToolbar` | framework-agnostic draw toolbar |
+| `cesium_dev_kit/default-static` | `defaultStatic`, `createDefaultStatic`, `DEFAULT_STATIC_BASE` | default static asset config |
+| `cesium_dev_kit/terrain` | height-field helpers (`heightFieldToGeoTIFF`, ...), `applyTerrainTemplate`, water core helpers | pure computation (no `TerrainEdit` class) |
+| `cesium_dev_kit/perf` | `Perf` + perf helpers | performance check-up and prescriptions |
+| `cesium_dev_kit/twin-scene` | `TwinScene`, `createTerrainAdapter`, ... | scene documents |
+| `cesium_dev_kit/tiles` | `Tiles`, `createTilesAdapter` | 3D Tiles |
+| `cesium_dev_kit/video` | `Video`, `createVideoAdapter` | video fusion |
+| `cesium_dev_kit/earthwork` | `Earthwork`, `createEarthworkAdapter` + earthwork helpers | earthwork calculation |
+| `cesium_dev_kit/road` | `Road`, `createRoadAdapter` + road helpers | road drawing, junction fusion, vehicle driving |
+| `cesium_dev_kit/water-edit` | `WaterEdit`, `TerrainWater` + factory helpers and water core helpers | water editing and the terrain + water facade |
+| `cesium_dev_kit/vue` | `useCesiumKit`, `provideCesiumKit`, `CESIUM_KIT_KEY` | Vue adapter |
+| `cesium_dev_kit/react` | `useCesiumKit`, `CesiumKitProvider`, `CesiumKitContext` | React adapter |
+
+> Subpaths and classes are not one-to-one: one subpath may export several classes (`/plot`, `/water-edit`), and one class may be reachable from more than one place (`TerrainWater` is exported from both the root and `/water-edit`).
+> Classes without a dedicated subpath: `TerrainEdit`, `Math2d` and `Math3d` are reached through `kit.terrainEdit` / `kit.math2d` / `kit.math3d` from `createKit`; `Base` through `kit.base`; `BasePlot`, `DomUtil` and `TooltipUtil` are internal classes and are not exported on their own.
+> **Every class page starts with copy-pasteable "Import only what you need" and "Import the whole kit" examples.**
 
 ## API index (one page per class)
 
