@@ -59,6 +59,13 @@ jobs:
       - name: Build API docs
         run: npm run docs
 
+      # 文档事实检查（scripts/check-docs-facts.mjs）：README / typedoc 入口里的
+      # 子路径数、类表、指南、示例数是否仍与仓库一致。
+      # 漂移清零前先 --report 只报告不阻断；清零后改成严格模式并去掉 --report。
+      - name: Check docs facts (report)
+        if: matrix.node-version == '22.x'
+        run: npm run docs:facts -- --report
+
       # MCP server 是独立发布的包，有自己的依赖和 lockfile，根目录的 npm ci 不会装它。
       # 它对外是「AI 能看到什么」的接口，schema 写错不会编译报错，只能靠这两个测试兜。
       # 必须放在 Build API docs 之后：用刚生成的 docs/api-index.json 作为内置快照，

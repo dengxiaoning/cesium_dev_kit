@@ -412,6 +412,7 @@
     "kit:range:check": "node scripts/kit-range.mjs",
     "kit:range:force": "node scripts/kit-range.mjs --write --force",
     "docs:check": "node scripts/check-docs-i18n.mjs",
+    "docs:facts": "node scripts/check-docs-facts.mjs",
     "docs:verify": "npm run docs:all && npm run docs:check"
   },
   "peerDependencies": {
