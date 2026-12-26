@@ -688,6 +688,12 @@ export function createRoadModule(): RoadConstructor {
       { key: string; points: RoadThreePoint[]; crossSlope: number[] }
     >()
     /**
+     * 每条道路最近一次实际渲染的中心线（最终路面高程：含密集带缝隙修复 / 贴模型取高）。
+     * 控制点 / 切线手柄按它取高，避免手柄用裸地形采样高度而路面已按修复后的高程渲染，
+     * 出现控制点脱离路面、「飘」在立面 / 坡脚上的错位。
+     */
+    private _renderedCenterlines = new Map<string, RoadThreePoint[]>()
+    /**
      * 每条道路最近一次建带用的左右边线（已按 maxTilt / maxRise 限幅）。
      *
      * 路面带几何是这两条边线之间的线性插值；沿程车辆的高度必须和它同源，
@@ -4554,6 +4560,7 @@ export function createRoadModule(): RoadConstructor {
         this._bandEdges.set(state.id, { left: band.base.left, right: band.base.right })
         // 岔路口：主干写走廊缓存 / 支路按主干路缘裁切；普通道路原样返回
         const staged = this._stageJunctionBand(state, band.render, width)
+        this._renderedCenterlines.set(state.id, staged.points)
         // 未被支路裁切的原始带：把中心线作为中列一起传下去，路面按左-中-右三列三角化。
         // 宽路只连左右边线时横断面是一根弦，地形在路中拱起（陡台阶 / 山脊 / 网格三角面）
         // 就会从弦下面顶出来，表现为「路面被地形吃掉一段」。支路裁切后点数/点位已变，
@@ -4872,6 +4879,7 @@ export function createRoadModule(): RoadConstructor {
         const band = this._buildRenderBand(state, centerline, width)
         this._bandEdges.set(state.id, { left: band.base.left, right: band.base.right })
         const staged = this._stageJunctionBand(state, band.render, width)
+        this._renderedCenterlines.set(state.id, staged.points)
         const ring = [...staged.left, ...staged.right.slice().reverse()]
         positions = ring.map((p) =>
           Cesium.Cartesian3.fromDegrees(p.lng, p.lat, typeof p.height === 'number' ? p.height : 0)
@@ -4884,11 +4892,13 @@ export function createRoadModule(): RoadConstructor {
         const band = this._computeRoadBand(state, centerline, width)
         const { left, right } = band
         this._bandEdges.set(state.id, { left, right })
+        this._renderedCenterlines.set(state.id, band.points)
         const ring = [...left, ...right.slice().reverse()]
         positions = ring.map((p) =>
           Cesium.Cartesian3.fromDegrees(p.lng, p.lat, typeof p.height === 'number' ? p.height : 0)
         )
       } else {
+        this._renderedCenterlines.set(state.id, this._sampleCenterlineCached(state, centerline).points)
         const left = laneOffsetPoints(centerline, half)
         const right = laneOffsetPoints(centerline, -half)
         const ring = [...left, ...right.slice().reverse()]
@@ -4919,7 +4929,82 @@ export function createRoadModule(): RoadConstructor {
 
     /** 原始控制点 → Cartesian3[]（手柄定位用，不参与样条加密） */
     private _controlPositions(state: RoadState): any[] {
-      return this._positionsFromLngLat(state.points, state)
+      return this._positionsAlignedOnRoad(state, state.points)
+    }
+
+    /**
+     * 把点位高程对齐到实际渲染中心线上最近站点：手柄（控制点 / 切线端 / 箭头翼）
+     * 必须落在路面最终使用的那个高程面上，否则路面在台阶 / 缝隙处被修复抬高后，
+     * 手柄还按裸地形采样高度摆，看起来就飘在立面或坡脚上。
+     */
+    private _alignToRenderedCenterline(
+      state: RoadState,
+      points: RoadThreePoint[],
+      maxDistanceMeters = 10
+    ): RoadThreePoint[] {
+      if (!points.length) return points
+      let center = this._renderedCenterlines.get(state.id)
+      if (!center || center.length < 2) {
+        try {
+          const line = this._centerlineLngLat(state)
+          center = line.length >= 2 ? this._sampleCenterlineCached(state, line).points : undefined
+        } catch {
+          center = undefined
+        }
+      }
+      if (!center || center.length < 2) return points
+      const cosLat = Math.max(
+        0.01,
+        Math.cos((((points[0]?.lat ?? center[0]?.lat ?? 0) * Math.PI) / 180))
+      )
+      const maxSq = Number.isFinite(maxDistanceMeters)
+        ? (maxDistanceMeters / 111319.49079327358) ** 2
+        : Infinity
+      return points.map((p) => {
+        let best = center![0]
+        let bestDist = Infinity
+        for (let i = 0; i < center!.length; i++) {
+          const s = center![i]
+          if (!s || !Number.isFinite(s.lng) || !Number.isFinite(s.lat)) continue
+          const dx = (s.lng - p.lng) * cosLat
+          const dy = s.lat - p.lat
+          const d = dx * dx + dy * dy
+          if (d < bestDist) {
+            bestDist = d
+            best = s
+          }
+        }
+        if (bestDist > maxSq) return { ...p }
+        const h = best && typeof best.height === 'number' && Number.isFinite(best.height)
+          ? best.height
+          : p.height
+        return { lng: p.lng, lat: p.lat, height: h, tangent: p.tangent, curve: p.curve }
+      })
+    }
+
+    /** 按裸采样取高，再把点对齐到渲染中心线高程面 */
+    private _threePointsOnRoad(
+      points: RoadLngLat[],
+      state: RoadState,
+      maxDistanceMeters = 10
+    ): RoadThreePoint[] {
+      return this._alignToRenderedCenterline(
+        state,
+        this._threePoints(points, state),
+        maxDistanceMeters
+      )
+    }
+
+    /** 对齐到路面高程面的 Cartesian3 序列（Cesium 后端的控制点 / 切线端 / 箭头翼用） */
+    private _positionsAlignedOnRoad(
+      state: RoadState,
+      points: RoadLngLat[],
+      maxDistanceMeters = 10
+    ): any[] {
+      const Cesium = this._Cesium!
+      return this._threePointsOnRoad(points, state, maxDistanceMeters).map((p) =>
+        Cesium.Cartesian3.fromDegrees(p.lng, p.lat, typeof p.height === 'number' ? p.height : 0)
+      )
     }
 
     /** 任意经纬度序列 → Cartesian3[]，按贴地策略补高程 */
@@ -6205,7 +6290,7 @@ export function createRoadModule(): RoadConstructor {
         if (this._activeIndex !== null && (this._activeIndex < 0 || this._activeIndex >= threeState.points.length)) {
           this._activeIndex = null
         }
-        const pts = this._threePoints(threeState.points, threeState)
+        const pts = this._threePointsOnRoad(threeState.points, threeState)
         const tangents: Array<{ in: RoadThreePoint; out: RoadThreePoint }> = []
         if (this._activeIndex !== null) {
           const p = threeState.points[this._activeIndex]
@@ -6213,7 +6298,7 @@ export function createRoadModule(): RoadConstructor {
           if (p && offset) {
             const inP: RoadLngLat = { lng: p.lng - offset.lng, lat: p.lat - offset.lat }
             const outP: RoadLngLat = { lng: p.lng + offset.lng, lat: p.lat + offset.lat }
-            const [ti, to] = this._threePoints([inP, outP], threeState)
+            const [ti, to] = this._threePointsOnRoad([inP, outP], threeState, Infinity)
             tangents[this._activeIndex] = { in: ti, out: to }
           }
         }
@@ -6310,7 +6395,7 @@ export function createRoadModule(): RoadConstructor {
       const Cesium = this._Cesium
       const inP: RoadLngLat = { lng: p.lng - offset.lng, lat: p.lat - offset.lat }
       const outP: RoadLngLat = { lng: p.lng + offset.lng, lat: p.lat + offset.lat }
-      const positions = this._positionsFromLngLat([inP, p, outP], road)
+      const positions = this._positionsAlignedOnRoad(road, [inP, p, outP], Infinity)
       const inPos = positions[0]
       const outPos = positions[2]
       if (!inPos || !outPos) return
@@ -6369,7 +6454,7 @@ export function createRoadModule(): RoadConstructor {
       const back = wing
       const w1 = offsetMeters(tip, -ux * back + nx * wing * 0.5, -uy * back + ny * wing * 0.5)
       const w2 = offsetMeters(tip, -ux * back - nx * wing * 0.5, -uy * back - ny * wing * 0.5)
-      const [p1, p2] = this._positionsFromLngLat([w1, w2], road)
+      const [p1, p2] = this._positionsAlignedOnRoad(road, [w1, w2], Infinity)
       if (!p1 || !p2) return
       const wings = [
         { key: 'a', positions: [tipPos, p1] },

@@ -83,6 +83,10 @@ a white bar with a cross end and a direction arrow.
   default smooth), same as `kit.road.setPointCurve(id, index, 0.4)`;
 - To add a bend: `kit.road.beginInsertPoint(id)`, then click the ground to insert a point
   in the nearest segment;
+- Control-point dots, cross arms, tangent tips and direction arrows are all aligned to the **final
+  height of the rendered centreline**: when the road surface is raised by gap repair on terrain
+  steps or vertical faces, the handles stay on the road elevation instead of floating on the face
+  or slope foot using a raw terrain sample;
 - Done shaping: `kit.road.setHandlesVisible(false)` hides the handles, selection is kept.
 
 ```ts
@@ -252,6 +256,10 @@ await kit.terrainEdit.setArea({ lng, lat }, { size: 2400, segments: 160 })
 - surface heights are **re-sampled per point**: the centerline is densified to 8 m and every point
   (plus both edge lines) queries the ground, so steep and cross-sloped terrain gets a draped ribbon
   instead of a straight ramp between two control points;
+- control points and tangent handles share the road's height source: handles read the nearest
+  station of the final rendered centerline (after dense-band gap repair) instead of a standalone
+  raw terrain sample, so they stay on the road when the surface is bridged upward at steps or
+  vertical seams;
 - when the terrain changes again, the surface rebuilds **automatically**: `createKit()` wires
   `terrainEdit.on('surfacechange')` to `road.refreshSurface()`, so deform / area rebuild / undo /
   import all re-bake once (coalesced within 120 ms) and only touch roads intersecting the

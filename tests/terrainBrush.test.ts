@@ -769,8 +769,8 @@ describe('下沉笔刷（Level 式水平削平）', () => {
     expect(coarse.maxDrop).toBeGreaterThan(0.09)
   })
 
-  it('整平不再受台阶落差限深：整个笔刷范围一次压到中心最低平面', () => {
-    // 中心低、四周高 0.2/m 的碗形地形，半径 30：中心 1000，边缘高约 5m；台阶落差故意设 0.5
+  it('整平自动把碗形洼地压成一个水平面：削高填低，不再受台阶落差限深', () => {
+    // 中心低、四周高 0.2/m 的碗形地形，半径 30：中心 1000，边缘高约 9m；台阶落差故意设 0.5
     const grid = makeGrid((x, y) => 1000 + (Math.abs(x) + Math.abs(y)) * 0.2, 600)
     const before = new Float32Array(grid.current)
     const radius = 30
@@ -796,14 +796,16 @@ describe('下沉笔刷（Level 式水平削平）', () => {
       if (d > radius * 0.6) maxEdgeDrop = Math.max(maxEdgeDrop, before[i] - grid.current[i])
       spread = Math.max(spread, Math.abs(grid.current[i] - target))
     }
-    // 整个范围被压到同一个平面，而不是只降一个台阶落差（0.5m）
-    expect(target).toBeCloseTo(1000, 2)
-    expect(maxEdgeDrop).toBeGreaterThan(step * 4)
-    expect(maxUp).toBe(0)
+    // 整个范围被压到同一个水平面（目标面取范围内中位地面高程，而不是中心最低点）：
+    // 中心洼地被填起来，四周高处被削下去，不是只降一个台阶落差（0.5m）
+    expect(target).toBeGreaterThan(1003)
+    expect(target).toBeLessThan(1007)
+    expect(maxEdgeDrop).toBeGreaterThan(step)
+    expect(maxUp).toBeGreaterThan(1)
     expect(spread).toBeLessThan(0.02)
   })
 
-  it('整平自动取中心路径最低点：圆边扫到的低台阶不会把整片多压下一节', () => {
+  it('整平自动取落笔处主地面高程：圆边扫到的低台阶不会把整片多压下一节，低处会被填到目标面', () => {
     // 中心平台 1000，右侧 10m 外是低一层的台阶 940；笔刷半径 30 会碰到低台阶
     const grid = makeGrid((x) => (x > 10 ? 940 : 1000), 600)
     const inst = makeBrushInstance(grid)
@@ -811,13 +813,13 @@ describe('下沉笔刷（Level 式水平削平）', () => {
     inst.beginStroke()
     inst.strokeAt(center.lng, center.lat)
     inst.endStroke()
-    // 目标面取中心路径高度 1000，而不是笔刷边缘碰到的 940，不能多压一节下去
+    // 目标面取落笔附近占多数的平台主地面高程 1000，而不是笔刷边缘碰到的 940，不能多压一节下去
     expect(inst._gridHeightAt(grid, center.lng, center.lat)).toBeCloseTo(1000, 2)
-    // 低台阶在目标面以下：只削不填，保持原样
-    expect(inst._gridHeightAt(grid, center.lng + 20 / mLng, center.lat)).toBeCloseTo(940, 2)
+    // 低台阶在目标面以下：削高填低，一起填到目标水平面
+    expect(inst._gridHeightAt(grid, center.lng + 20 / mLng, center.lat)).toBeCloseTo(1000, 2)
   })
 
-  it('整平拖动不会越刷越深：只把高侧削到中心局部平面，重复刷同一路径保持不变', () => {
+  it('整平拖动压成水平面：削高填低，重复刷同一路径保持不变', () => {
     // 沿 y 方向是斜坡（横坡），笔刷沿 x 拖动：中心路径高度恒为 1000
     const grid = makeGrid((_x, y) => 1000 + y * 0.2, 600)
     const radius = 30
@@ -835,9 +837,9 @@ describe('下沉笔刷（Level 式水平削平）', () => {
       inst._gridHeightAt(grid, center.lng + 10 / mLng, center.lat + 10 / 111320)
     const lowProbe = () =>
       inst._gridHeightAt(grid, center.lng + 10 / mLng, center.lat - 10 / 111320)
-    // 上坡侧 1002 被削到中心局部平面 1000；下坡侧 998 保持原样（只削不填）
+    // 上坡侧 1002 削到目标平面 1000；下坡侧 998 填到目标平面 1000（不再只削不填）
     expect(highProbe()).toBeCloseTo(1000, 1)
-    expect(lowProbe()).toBeCloseTo(998, 1)
+    expect(lowProbe()).toBeCloseTo(1000, 1)
     const afterFirst = new Float32Array(grid.current)
     // 同一路径连续重复整平 3 次：不能再继续加深
     drag()
@@ -850,8 +852,9 @@ describe('下沉笔刷（Level 式水平削平）', () => {
     expect(maxDiff).toBeLessThan(1e-4)
   })
 
-  it('整平沿路径各点取局部中心高度：高处的起点不会被终点的低地表拖下去', () => {
-    // 先在高处 x=20 落笔，再往低处 x=-20 拖：各点目标应分别是当地中心高度，而不是统一压到最低值
+  it('整平沿整条路径压成同一水平面：目标取落笔处工作面标高，不被终点低地单独拖深', () => {
+    // 先在高处 x=20 落笔，再往低处 x=-20 拖：整条路径扫掠范围压成同一个水平面，
+    // 目标取落笔点附近的主地面标高（约 1003~1004），不再按各点局部高度保留 8m 坡差
     const grid = makeGrid((x) => 1000 + x * 0.2, 600)
     const radius = 10
     const base = new Float32Array(grid.current)
@@ -867,11 +870,60 @@ describe('下沉笔刷（Level 式水平削平）', () => {
       strokeBase: base
     })
     expect(impact).not.toBeNull()
-    const hi = sampleGridHeight(grid, pts[0].lng, pts[0].lat, { height: grid.current })
-    const lo = sampleGridHeight(grid, pts[2].lng, pts[2].lat, { height: grid.current })
-    expect(hi).toBeCloseTo(1004, 1)
-    expect(lo).toBeCloseTo(996, 1)
-    expect(hi - lo).toBeCloseTo(8, 1)
+    const target = impact!.target
+    const hi = sampleGridHeight(grid, pts[0].lng, pts[0].lat, { height: grid.current })!
+    const lo = sampleGridHeight(grid, pts[2].lng, pts[2].lat, { height: grid.current })!
+    expect(target).toBeGreaterThan(1001)
+    expect(target).toBeLessThan(1006)
+    expect(hi).toBeCloseTo(target, 2)
+    expect(lo).toBeCloseTo(target, 2)
+    expect(Math.abs(hi - lo)).toBeLessThan(0.02)
+  })
+
+  it('整平下沉后的台面：落笔在台面上，拖出高墙外也不会把整块台面抬回原地形', () => {
+    // 半径 35m 的下沉台面（比原地形低 12m），整平半径 32m 从台面中心一路拖到台面外高地上。
+    // 旧实现取整条扫掠范围中位高程，高墙外面积占多数时会把整块台面抬到原地形高度；
+    // 现在目标取落笔附近的主地面（台面标高），只削高侧，不把台面整体垫高。
+    const depth = 12
+    const benchR = 35
+    const grid = makeGrid(
+      (x, y) => (Math.hypot(x, y) <= benchR ? 1000 - depth : 1000),
+      600
+    )
+    const beforeCenter = sampleGridHeight(grid, center.lng, center.lat, {
+      height: grid.current
+    })!
+    const inst = makeBrushInstance(grid)
+    inst.setBrush({
+      mode: 'level',
+      radius: 32,
+      maxDelta: 0.65,
+      roughness: 0,
+      cutVerticalFaces: true,
+      strength: 1
+    })
+    inst.beginStroke()
+    for (let x = 0; x <= 90; x += 5) {
+      inst.strokeAt(center.lng + x / mLng, center.lat, { deferLevel: true })
+    }
+    inst.endStroke()
+    const afterCenter = sampleGridHeight(grid, center.lng, center.lat, {
+      height: grid.current
+    })!
+    // 台面中心保持在下沉后的标高（允许误差 0.5m），没有被抬回到 1000
+    expect(afterCenter).toBeCloseTo(1000 - depth, 1)
+    expect(afterCenter - beforeCenter).toBeLessThan(0.5)
+    // 台面内部压成同一水平面
+    let spread = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const row = (i / grid.stride) | 0
+      const col = i - row * grid.stride
+      const x = (grid.bounds.minLng + col * grid.dLng - center.lng) * mLng
+      const y = (grid.bounds.minLat + row * grid.dLat - center.lat) * 111320
+      if (Math.hypot(x, y) > 20) continue
+      spread = Math.max(spread, Math.abs(grid.current[i] - afterCenter))
+    }
+    expect(spread).toBeLessThan(0.05)
   })
 
   it('整平关闭削切竖立面：保留原地形陡壁，只削平普通地面', () => {
@@ -1230,7 +1282,7 @@ describe('下沉笔刷（Level 式水平削平）', () => {
     expect(wallAfter).toBeGreaterThan(1002)
   })
 
-  it('整平自动目标面沿路径拟合：多次拖动穿过低洼也不会把两侧平台削成沟', () => {
+  it('整平自动压成水平面：多次拖动穿过低洼把坑填平，两侧平台不被削成沟', () => {
     // 平地 1000，x=0 处一条 5m 深、σ=6m 的低洼（沿 y 方向）
     const grid = makeGrid((x) => 1000 - 5 * Math.exp(-(x * x) / (2 * 6 * 6)), 600)
     const inst = makeBrushInstance(grid)
@@ -1252,8 +1304,74 @@ describe('下沉笔刷（Level 式水平削平）', () => {
     // 平台（远离低洼）保持 1000 附近，不被路径采样到的低洼拖低
     expect(at(-20, 12)).toBeGreaterThan(999.5)
     expect(at(20, 12)).toBeGreaterThan(999.5)
-    // 低洼本身只削不填，保持原高度
-    expect(at(0, 12)).toBeCloseTo(995, 1)
+    // 低洼同样削高填低压平到目标水平面（不再保留成坑）
+    expect(at(0, 12)).toBeCloseTo(1000, 1)
+  })
+
+  it('坑洼 + 台阶地形反复整平：整片压成同一水平面，反复拖动不新增凹坑', () => {
+    // 1000 平台上叠加起伏、5m 深坑与 4m 高包，模拟录屏里的坑洼 / 台阶混合地面
+    const heightAt = (x: number, y: number) => {
+      let h = 1000 + 1.2 * Math.sin(x / 9) * Math.cos(y / 10)
+      for (const [cx, cy, r, d] of [
+        [-24, 6, 12, -5],
+        [10, -14, 11, -5],
+        [28, 14, 10, -4.5]
+      ]) {
+        const dist = Math.hypot(x - cx, y - cy)
+        if (dist < r) h += d * Math.cos((dist / r) * Math.PI * 0.5)
+      }
+      for (const [cx, cy, r, d] of [
+        [-8, -18, 10, 4],
+        [16, 18, 9, 4.5]
+      ]) {
+        const dist = Math.hypot(x - cx, y - cy)
+        if (dist < r) h += d * Math.cos((dist / r) * Math.PI * 0.5)
+      }
+      return h
+    }
+    const grid = makeGrid(heightAt, 600)
+    const inst = makeBrushInstance(grid)
+    const radius = 40
+    inst.setBrush({ mode: 'level', radius, maxDelta: 0.65, roughness: 0, cutVerticalFaces: true, strength: 1 })
+    const drag = () => {
+      inst.beginStroke()
+      // 来回拖动一整笔（轨迹重叠），再检查整片是否同一个水平面
+      for (let x = -30; x <= 30; x += 5) {
+        inst.strokeAt(center.lng + x / mLng, center.lat + 4 / 111320, { deferLevel: true })
+      }
+      for (let x = 30; x >= -30; x -= 5) {
+        inst.strokeAt(center.lng + x / mLng, center.lat + 4 / 111320, { deferLevel: true })
+      }
+      inst.endStroke()
+    }
+    const measure = () => {
+      let min = Infinity
+      let max = -Infinity
+      for (let i = 0; i < grid.vertexCount; i++) {
+        const row = (i / grid.stride) | 0
+        const col = i - row * grid.stride
+        const x = (grid.bounds.minLng + col * grid.dLng - center.lng) * mLng
+        const y = (grid.bounds.minLat + row * grid.dLat - center.lat) * 111320
+        // 整条轨迹都在 y=4 的横轴上，检查半径内缩 2m 的核心区域
+        if (Math.abs(x) > 30 || Math.abs(y - 4) > radius - 2) continue
+        min = Math.min(min, grid.current[i])
+        max = Math.max(max, grid.current[i])
+      }
+      return { min, max, spread: max - min }
+    }
+    drag()
+    const first = measure()
+    // 第一笔就把坑填平、凸包削掉：整片高差接近 0，且没有新增低于目标面的凹坑
+    expect(first.spread).toBeLessThan(0.05)
+    expect(first.min).toBeGreaterThan(998)
+    expect(first.max).toBeLessThan(1003)
+    // 反复拖动：目标面不漂移、不越压越深或越压越多坑
+    drag()
+    drag()
+    const last = measure()
+    expect(last.spread).toBeLessThan(0.05)
+    expect(Math.abs(last.min - first.min)).toBeLessThan(0.05)
+    expect(Math.abs(last.max - first.max)).toBeLessThan(0.05)
   })
 
   it('整平在起伏地面反复拖动：平台收敛稳定，不会越压越不平', () => {

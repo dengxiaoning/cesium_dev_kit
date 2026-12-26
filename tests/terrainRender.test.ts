@@ -684,3 +684,176 @@ describe('只读视图贴图调度（多区域快速添加时避免长时间灰�
     inst._texturePending = false
   })
 })
+
+describe('影像贴图开关关闭后不会又被在途贴图贴回来', () => {
+  it('关闭时递增 token、清空贴图并取消在途请求 / 升档 / 重建网格与只读视图', () => {
+    const inst = makeTerrain()
+    let rebuilds = 0
+    let synced = 0
+    const disposedViews: string[] = []
+    inst._rebuild = () => {
+      rebuilds++
+      return inst
+    }
+    inst._requestTexture = () => {
+      throw new Error('关闭后不应再请求影像')
+    }
+    inst._syncStaticViews = () => {
+      synced++
+      return inst
+    }
+    inst._disposeStaticView = (id: string) => {
+      disposedViews.push(id)
+      inst._views.delete(id)
+      return inst
+    }
+    inst._disposeSurfaceTextures = () => inst
+    const grid = makeGrid(POLY_A)
+    inst._regions.upsert({ id: 'region-1', polygon: POLY_A, grid })
+    inst._regionId = 'region-1'
+    inst._useTexture = true
+    inst._textureToken = 5
+    inst._texture = { canvas: { width: 8, height: 8 }, level: 17 }
+    inst._textureBounds = { minLng: 1, minLat: 1, maxLng: 2, maxLat: 2 }
+    inst._texturePending = true
+    inst._pendingToken = 5
+    inst._upgradeReq = { token: 5 }
+    inst._views.set('region-2', makeView('region-2', grid, []))
+    inst._bakeQueue.push('region-2')
+    inst._staticUpgradeQueue.push('region-2')
+
+    inst.setTextureEnabled(false)
+
+    expect(inst._useTexture).toBe(false)
+    expect(inst._textureToken).toBe(6) // 旧请求 token=5 全部失效
+    expect(inst._texture).toBeNull()
+    expect(inst._textureBounds).toBeNull()
+    expect(inst._texturePending).toBe(false)
+    expect(inst._pendingToken).toBe(0)
+    expect(inst._upgradeReq).toBeNull()
+    expect(rebuilds).toBe(1)
+    expect(synced).toBe(1)
+    expect(disposedViews).toEqual(['region-2'])
+    expect(inst._bakeQueue).toEqual([])
+    expect(inst._staticUpgradeQueue).toEqual([])
+    expect(inst._regions.get('region-1').view.texture).toBe(false)
+  })
+
+  it('关闭后迟到的活动区贴图结果不会写回 _texture 或挂到材质上', () => {
+    const inst = makeTerrain()
+    inst._useTexture = false
+    inst._texture = null
+    const map: any = null
+    inst._surface = { material: { map } }
+    inst._applySurfaceTexture(
+      { canvas: { width: 16, height: 16 }, level: 18, uv: () => [0, 0] },
+      { minLng: 1, minLat: 1, maxLng: 2, maxLat: 2 }
+    )
+    expect(inst._texture).toBeNull()
+    expect(inst._surface.material.map).toBeNull()
+  })
+
+  it('关闭后迟到的只读视图贴图结果同样不会套到只读网格上', () => {
+    const inst = makeTerrain()
+    inst._useTexture = false
+    const grid = makeGrid(POLY_A)
+    const view: any = {
+      id: 'region-2',
+      mesh: { material: { map: null }, geometry: { getAttribute: () => null } },
+      material: { map: null },
+      grid,
+      textureSize: 0
+    }
+    inst._applyStaticViewTexture(view, {
+      canvas: { width: 16, height: 16 },
+      width: 16,
+      height: 16,
+      uv: () => [0, 0]
+    })
+    expect(view.mesh.material.map).toBeNull()
+    expect(inst._viewBakes.has('region-2')).toBe(false)
+  })
+
+  it('重新勾选影像贴图会重新请求并接受新结果，不是永久停在顶点着色', () => {
+    const inst = makeTerrain()
+    let requests = 0
+    let rebuilds = 0
+    let synced = 0
+    inst._requestTexture = () => {
+      requests++
+      return Promise.resolve(inst)
+    }
+    inst._rebuild = () => {
+      rebuilds++
+      return inst
+    }
+    inst._syncStaticViews = () => {
+      synced++
+      return inst
+    }
+    inst._useTexture = true
+    inst.setTextureEnabled(false)
+    expect(requests).toBe(0)
+    expect(inst._useTexture).toBe(false)
+    // 关闭期间迟到的旧结果被丢弃
+    inst._applySurfaceTexture(
+      { canvas: { width: 16, height: 16 }, level: 18, uv: () => [0, 0] },
+      { minLng: 1, minLat: 1, maxLng: 2, maxLat: 2 }
+    )
+    expect(inst._texture).toBeNull()
+    // 重新勾上：重新请求贴图，且新结果能正常落地
+    inst.setTextureEnabled(true)
+    expect(inst._useTexture).toBe(true)
+    expect(requests).toBe(1)
+    expect(rebuilds).toBe(2)
+    expect(synced).toBe(2)
+    const fresh = { canvas: { width: 16, height: 16 }, level: 18, uv: () => [0, 0] }
+    inst._surface = null
+    inst._applySurfaceTexture(fresh, { minLng: 1, minLat: 1, maxLng: 2, maxLat: 2 })
+    expect(inst._texture).toBe(fresh)
+  })
+
+  it('关闭影像贴图后新增编辑区域，再打开时新活动区和旧只读视图都能重新取图', () => {
+    const inst = makeTerrain()
+    const gridA = makeGrid(POLY_A)
+    const gridB = makeGrid(POLY_FAR)
+    inst._regions.upsert({ id: 'region-1', polygon: POLY_A, grid: gridA })
+    inst._regionId = 'region-1'
+    inst._useTexture = true
+    inst._views.set('region-2', makeView('region-2', gridB, []))
+    const disposedViews: string[] = []
+    inst._disposeStaticView = (id: string) => {
+      disposedViews.push(id)
+      inst._views.delete(id)
+      return inst
+    }
+    inst._rebuild = () => inst
+    const syncStates: boolean[] = []
+    inst._syncStaticViews = () => {
+      syncStates.push(inst._useTexture)
+      return inst
+    }
+    let requests = 0
+    inst._requestTexture = () => {
+      requests++
+      return Promise.resolve(inst)
+    }
+    // 1) 关闭贴图
+    inst.setTextureEnabled(false)
+    expect(disposedViews).toEqual(['region-2'])
+    expect(requests).toBe(0)
+    // 2) 关闭状态下新增区域（活动指针切到新区域，旧区由静态视图接管）
+    inst._resetWorkingState()
+    inst._regionId = 'region-3'
+    inst._grid = makeGrid(POLY_A)
+    inst._useTexture = false
+    // 3) 重新勾选贴图：新活动区重新请求；只读视图在 `_useTexture=true` 状态下重建并重新排队
+    inst._views.set('region-1', makeView('region-1', gridA, []))
+    inst.setTextureEnabled(true)
+    expect(requests).toBe(1)
+    expect(syncStates[syncStates.length - 1]).toBe(true)
+    expect(inst._useTexture).toBe(true)
+    expect(inst._regions.get('region-1').view.texture).toBe(true)
+    expect(inst._texturePending).toBe(false)
+  })
+})

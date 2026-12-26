@@ -2873,7 +2873,9 @@ export interface TerrainLevelStrokeOptions {
   strength?: number
   /**
    * 显式目标标高（米）。给了就压到该绝对标高（可上可下）；
-   * 不给则自动取笔刷中心沿路径各点的原地面高度（线性插值）作为局部目标面，只下压不抬升。
+   * 不给则自动取落笔点附近原地面的主地面高程作为**同一个水平目标面**，
+   * 高于目标面的削下去、低于目标面的填起来（削高填低），把坑洼地压成一块平整地面；
+   * 落笔点附近定目标可避免拖动后段扫到的高墙 / 高阶地把下沉出来的低台面抬回去。
    */
   targetHeight?: number | null
   /**
@@ -2890,12 +2892,13 @@ export interface TerrainLevelStrokeOptions {
  * 整平拖拽：把「起点 → 中间点 → 终点」整条路径覆盖到的笔刷范围（胶囊/圆盘）
  * 一次性压到同一个水平面，不再受台阶落差逐级限深、也不再逐点叠圆章。
  *
- * - 自动目标：取笔刷中心沿路径各点的原地面高度，并在路径段内线性插值；
- *   笔刷范围里高于该局部平面的地形压下去，低于平面的保持原样（只削不填）；
+ * - 自动目标：在落笔点附近（局部圆盘）取原地面（`strokeBase`）的主地面高程作为同一个
+ *   水平目标面（先剔除陡壁 / 坑壁样本，多个平台相近时优先较低平台；无主峰的连续坡面 /
+ *   碗形退回中位高程），削高填低 —— 坑洼 / 台阶 / 凸包一起压成一块水平平整地面；
+ *   目标锚在落笔处的工作面而非整条轨迹，拖出高墙外也不会把下沉后的台面整体抬回原地形；
  * - 手动目标：整片压到指定目标标高；
- * - 每次鼠标移动都基于本笔开始时的 `strokeBase` 从原地面重算，路径某处经过更低地形
- *   只影响该处附近的局部平面，不会把前面已经刷过的区域一起重新压到新的低点；
- *   同一位置反复整平目标不变，不会越刷越深。
+ * - 每次计算都基于本笔开始时的 `strokeBase` 从原地面重算，同一区域反复整平幂等，
+ *   不会越压越深、越压越坑。
  */
 export function applyLevelStrokePath(
   grid: TerrainGrid,
@@ -2979,91 +2982,7 @@ export function applyLevelStrokePath(
     return best
   }
 
-  // 路径累计里程：目标面沿路径拟合 / 插值用
-  const pathDist: number[] = new Array(px.length)
-  pathDist[0] = 0
-  for (let i = 1; i < px.length; i++) {
-    pathDist[i] = pathDist[i - 1] + Math.hypot(px[i] - px[i - 1], py[i] - py[i - 1])
-  }
-
-  // 自动目标面：沿整条路径对本笔起始地面高度做最小二乘线性拟合（里程 → 高度），
-  // 只保留整体走势（坡地顺坡、平地带水平），抹掉路径经过的坑洼 / 残脊等局部起伏。
-  // 旧实现逐点采当前地面高度再分段插值：路径每经过一处低洼，目标面就被拉低一截，
-  // 笔刷范围被削出一道顺轨迹的沟，反复拖动叠加就「越压越不平、越压越低」。
-  // 手动目标高程直接用常量面。
-  let fitA = 0
-  let fitB = 0
-  let fitValid = manual != null
-  const pointTargets: number[] = new Array(px.length)
-  if (manual != null) {
-    fitA = manual
-    for (let i = 0; i < px.length; i++) pointTargets[i] = manual
-  } else {
-    const heights: number[] = new Array(px.length)
-    let count = 0
-    for (let i = 0; i < px.length; i++) {
-      const h = sampleGridHeight(grid, pts[i].lng, pts[i].lat, { height: baseArr })
-      const hv = h == null ? NaN : h
-      heights[i] = hv
-      if (Number.isFinite(hv)) count++
-    }
-    if (count > 0) {
-      // 拟合趋势线后迭代剔除路径上的局部低洼 / 凸起（残差异常点），再重新拟合：
-      // 路径穿过一个坑时，不会因为采样点掉进坑里就把整条目标面压低、把两边平台削成沟；
-      // 坡地各点本来就贴着同一条直线，残差≈0，不会被剔除。
-      const active: number[] = []
-      for (let i = 0; i < px.length; i++) if (Number.isFinite(heights[i])) active.push(i)
-      const fitLine = (indices: number[]) => {
-        let st = 0
-        let sh = 0
-        for (const i of indices) {
-          st += pathDist[i]
-          sh += heights[i]
-        }
-        const mt = st / indices.length
-        const mh = sh / indices.length
-        let num = 0
-        let den = 0
-        for (const i of indices) {
-          const dt = pathDist[i] - mt
-          num += dt * (heights[i] - mh)
-          den += dt * dt
-        }
-        const b = den > 1e-9 ? num / den : 0
-        return { a: mh - b * mt, b }
-      }
-      let fit = fitLine(active)
-      if (active.length >= 3) {
-        let hMin = Infinity
-        let hMax = -Infinity
-        for (const i of active) {
-          if (heights[i] < hMin) hMin = heights[i]
-          if (heights[i] > hMax) hMax = heights[i]
-        }
-        // 阈值逐轮减半：先剔掉深坑 / 高包，再收紧把残余的小洼地也剥掉，拟合线收敛到
-        // 路径上的「主地面」；坡地各点都贴着直线，残差为 0，不会触发剔除。
-        let thr = Math.max(1, (hMax - hMin) * 0.1)
-        for (let round = 0; round < 10 && thr >= 0.05; round++) {
-          const kept = active.filter(
-            (i) => Math.abs(heights[i] - (fit.a + fit.b * pathDist[i])) <= thr
-          )
-          if (kept.length === active.length || kept.length < 2) break
-          active.length = 0
-          for (const i of kept) active.push(i)
-          fit = fitLine(active)
-          thr *= 0.5
-        }
-      }
-      fitA = fit.a
-      fitB = fit.b
-      fitValid = true
-      for (let i = 0; i < px.length; i++) pointTargets[i] = fitA + fitB * pathDist[i]
-    } else {
-      for (let i = 0; i < px.length; i++) pointTargets[i] = NaN
-    }
-  }
-
-// 第一遍：找出整个扫掠范围内的顶点
+  // 第一遍：找出整个扫掠范围内的顶点
 for (let row = row0; row <= row1; row++) {
   const lat = b.minLat + row * grid.dLat
   const vy = (lat - originLat) * mLat
@@ -3078,37 +2997,7 @@ for (let row = row0; row <= row1; row++) {
 }
 if (!insideIdx.length) return null
 
-// 第二遍：范围内每个顶点按到路径的最近投影里程取拟合目标面高度。
-// 目标面沿整条路径是平滑直线（或常量），不随路径附近的坑洼起伏；
-// 低洼处只削不填的规则保持不变，坑本身保留，但不会再把周围平台削出沟。
-const nearestPathT = (vx: number, vy: number): number => {
-  if (px.length === 1) return 0
-  let best = Infinity
-  let bestT = 0
-  for (let i = 0; i < px.length - 1; i++) {
-    const ax = px[i]
-    const ay = py[i]
-    const bx = px[i + 1]
-    const by = py[i + 1]
-    const dx = bx - ax
-    const dy = by - ay
-    const len2 = dx * dx + dy * dy
-    let t = len2 > 1e-10 ? ((vx - ax) * dx + (vy - ay) * dy) / len2 : 0
-    if (t < 0) t = 0
-    else if (t > 1) t = 1
-    const qx = ax + dx * t - vx
-    const qy = ay + dy * t - vy
-    const dsq = qx * qx + qy * qy
-    if (dsq < best) {
-      best = dsq
-      bestT = pathDist[i] + t * (pathDist[i + 1] - pathDist[i])
-      if (best <= 1e-12) break
-    }
-  }
-  return bestT
-}
-
-  // 默认削切竖立面；关闭时保住原地面上的整面陡壁 / 梯田坎 / 坑壁，
+// 默认削切竖立面；关闭时保住原地面上的整面陡壁 / 梯田坎 / 坑壁，
   // 且整平不许越过立面去刷「立面背后」的地形。
   // 「原地形」取 grid.base：整平 / 下沉自己刷出来的残壁、半圆收边不算原地形立面，
   // 否则前一笔的笔迹边缘会被下一笔当成屏障把平台切成碎块（越压越不平、刷不动）。
@@ -3349,59 +3238,196 @@ const nearestPathT = (vx: number, vy: number): number => {
     }
   }
 
+  // 逐格判定是否能被本笔整平：关闭削切竖立面时跳过立面保护带、立面隔断之外
+  // 的连通域以及连线穿过壁面的格子；其余格子都是本笔的整平对象。
+  const eligible: number[] = []
+  for (let k = 0; k < insideIdx.length; k++) {
+    const index = insideIdx[k]
+    if (!Number.isFinite(baseArr[index])) continue
+    if (verticalMask) {
+      const row = (index / grid.stride) | 0
+      const col = index - row * grid.stride
+      const vr = row - vRow0
+      const vc = col - vCol0
+      if (
+        vr >= 0 &&
+        vr < vRows &&
+        vc >= 0 &&
+        vc < vCols &&
+        (verticalMask[vr * vCols + vc] ||
+          !reachableMask ||
+          !reachableMask[vr * vCols + vc] ||
+          (crossesBarrier && crossesBarrier(anchorRow, anchorCol, row, col)))
+      ) {
+        continue
+      }
+    }
+    eligible.push(index)
+  }
+
+  // 自动目标：取**落笔点附近**原地面的主地面高程作为一个统一的水平目标面，
+  // 而不是整条路径扫掠范围内的中位高程：
+  // - 落笔点附近取局部范围后再选主高程，避免长拖动后段扫到的高墙 / 高阶地把目标
+  //   整体抬高，从而把下沉出来的低台面又垫高（「整平后台面高出了不少」）；
+  // - 先剔除陡壁 / 坑壁（单格坡度 > 45°）的高度样本，墙面中段不参与定目标面；
+  // - 取样本里占主导的平台高程（直方图主峰，多个平台相近时优先较低的那个），
+  //   坑洼地形的主地面仍是多数、能把坑填平，同时不会被零散高墙拉高；
+  //   连续坡面 / 碗形没有明显主峰时退回中位数，保证仍能压成一块水平面。
+  const choosePlaneTarget = (): number | null => {
+    const finiteVals = (indices: number[]): number[] => {
+      const out: number[] = []
+      for (let k = 0; k < indices.length; k++) {
+        const v = baseArr[indices[k]]
+        if (Number.isFinite(v)) out.push(v)
+      }
+      return out
+    }
+    const medianOf = (values: number[]): number => {
+      values.sort((a, b) => a - b)
+      const mid = values.length >> 1
+      return values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) * 0.5
+    }
+    // 单格坡度过陡的顶点视为陡壁 / 坑壁，不参与目标面投票；平滑坡地照常参与
+    const cellX = Math.max(1e-6, Math.abs(grid.dLng) * mLng)
+    const cellY = Math.max(1e-6, grid.dLat * mLat)
+    const wallSlope = 1 // 45°
+    const isSteep = (index: number): boolean => {
+      const row = (index / grid.stride) | 0
+      const col = index - row * grid.stride
+      const h = baseArr[index]
+      for (const [dr, dc, dist] of [
+        [1, 0, cellY],
+        [-1, 0, cellY],
+        [0, 1, cellX],
+        [0, -1, cellX]
+      ]) {
+        const nr = row + dr
+        const nc = col + dc
+        if (nr < 0 || nr > grid.segments || nc < 0 || nc > grid.segments) continue
+        const ni = nr * grid.stride + nc
+        if (!grid.inside[ni]) continue
+        const nh = baseArr[ni]
+        if (!Number.isFinite(nh)) continue
+        if (Math.abs(nh - h) / dist > wallSlope) return true
+      }
+      return false
+    }
+    // 落笔点附近（局部圆盘）采样，避免整条轨迹后段扫到的高地把目标面抬高
+    const seedR = Math.min(radius, Math.max(12, radius * 0.75))
+    const seedSq = seedR * seedR
+    const seedIdx: number[] = []
+    for (let k = 0; k < insideIdx.length; k++) {
+      const index = insideIdx[k]
+      const row = (index / grid.stride) | 0
+      const col = index - row * grid.stride
+      const vx = (b.minLng + col * grid.dLng - originLng) * mLng
+      const vy = (b.minLat + row * grid.dLat - originLat) * mLat
+      if ((vx - px[0]) * (vx - px[0]) + (vy - py[0]) * (vy - py[0]) <= seedSq) {
+        seedIdx.push(index)
+      }
+    }
+    const seedPool = seedIdx.length >= 4 ? seedIdx : insideIdx
+    let pool = finiteVals(seedPool)
+    if (!pool.length) pool = finiteVals(insideIdx)
+    if (!pool.length) {
+      const fallback = sampleGridHeight(grid, pts[0].lng, pts[0].lat, { height: baseArr })
+      if (fallback != null && Number.isFinite(fallback)) pool = [fallback]
+    }
+    if (!pool.length) return null
+
+    // 剔除陡壁样本（若剔除后样本太少说明整片都是陡坡，退回全部样本）
+    if (seedPool.length > 8) {
+      const flatVals: number[] = []
+      for (let k = 0; k < seedPool.length; k++) {
+        const index = seedPool[k]
+        if (isSteep(index)) continue
+        const v = baseArr[index]
+        if (Number.isFinite(v)) flatVals.push(v)
+      }
+      if (flatVals.length >= Math.max(8, Math.floor(pool.length * 0.15))) {
+        pool = flatVals
+      }
+    }
+    if (pool.length < 5) return medianOf(pool)
+
+    let hMin = Infinity
+    let hMax = -Infinity
+    for (let k = 0; k < pool.length; k++) {
+      if (pool[k] < hMin) hMin = pool[k]
+      if (pool[k] > hMax) hMax = pool[k]
+    }
+    const span = hMax - hMin
+    if (span < 0.2) {
+      let sum = 0
+      for (let k = 0; k < pool.length; k++) sum += pool[k]
+      return sum / pool.length
+    }
+    // 直方图找主平台：箱宽 0.1~0.4m，±1 箱窗口计数
+    const binW = clamp(span / 48, 0.1, 0.4)
+    const binCount = Math.max(1, Math.ceil(span / binW) + 1)
+    const counts = new Int32Array(binCount)
+    for (let k = 0; k < pool.length; k++) {
+      const bi = Math.min(binCount - 1, Math.floor((pool[k] - hMin) / binW))
+      counts[bi]++
+    }
+    const windowAt = (bi: number): number => {
+      let n = counts[bi]
+      if (bi > 0) n += counts[bi - 1]
+      if (bi + 1 < binCount) n += counts[bi + 1]
+      return n
+    }
+    let maxWindow = 0
+    for (let bi = 0; bi < binCount; bi++) {
+      const n = windowAt(bi)
+      if (n > maxWindow) maxWindow = n
+    }
+    // 主峰不明显（均匀斜坡 / 碗形）→ 中位数压成水平面
+    if (maxWindow / pool.length < 0.18) return medianOf(pool)
+    // 多个平台票数相近时优先较低的那个（整平是削高填低，不能把低台面抬到高台面）
+    let chosen = 0
+    for (let bi = 0; bi < binCount; bi++) {
+      if (windowAt(bi) >= maxWindow * 0.98) {
+        chosen = bi
+        break
+      }
+    }
+    const lo = hMin + Math.max(0, chosen - 1) * binW
+    const hi = hMin + Math.min(binCount, chosen + 2) * binW
+    let sum = 0
+    let n = 0
+    for (let k = 0; k < pool.length; k++) {
+      if (pool[k] >= lo && pool[k] <= hi) {
+        sum += pool[k]
+        n++
+      }
+    }
+    return n > 0 ? sum / n : medianOf(pool)
+  }
+
+  const planeTarget = manual != null ? manual : choosePlaneTarget()
+  if (planeTarget == null || !Number.isFinite(planeTarget)) return null
+
   let changed = 0
-for (let k = 0; k < insideIdx.length; k++) {
-  const index = insideIdx[k]
-  const base = baseArr[index]
-  if (!Number.isFinite(base)) continue
-  const row = (index / grid.stride) | 0
-  const col = index - row * grid.stride
-  if (verticalMask) {
-    const vr = row - vRow0
-    const vc = col - vCol0
-    if (
-      vr >= 0 &&
-      vr < vRows &&
-      vc >= 0 &&
-      vc < vCols &&
-      (verticalMask[vr * vCols + vc] ||
-        !reachableMask ||
-        !reachableMask[vr * vCols + vc] ||
-        (crossesBarrier && crossesBarrier(anchorRow, anchorCol, row, col)))
-    ) {
-      continue
+  for (let k = 0; k < eligible.length; k++) {
+    const index = eligible[k]
+    const base = baseArr[index]
+    // 自动 / 手动目标都按同一水平面削高填低：把范围内的凸起压下去、坑洼填到目标面，
+    // 出笔就是一块水平平整地面；参考系是固定的本笔起始快照，重复整平幂等。
+    const shaped = base + (planeTarget - base) * strength
+    const h = grid.current[index]
+    if (Math.abs(shaped - h) > 1e-7) {
+      grid.current[index] = shaped
+      changed++
+      const row = (index / grid.stride) | 0
+      const col = index - row * grid.stride
+      if (row < minRow) minRow = row
+      if (row > maxRow) maxRow = row
+      if (col < minCol) minCol = col
+      if (col > maxCol) maxCol = col
     }
   }
-  const lng = b.minLng + col * grid.dLng
-  const lat = b.minLat + row * grid.dLat
-  const vx = (lng - originLng) * mLng
-  const vy = (lat - originLat) * mLat
-  const targetHere = fitValid ? fitA + fitB * nearestPathT(vx, vy) : NaN
-  if (!Number.isFinite(targetHere)) continue
-  let shaped: number
-  if (manual == null) {
-    // 自动整平只削不填：高于该处局部中心平面的地形压下去，低于平面的保持原样，
-    // 不会把低台阶拉起来，也不会把其他区域拖到更低。
-    shaped = base + (Math.min(targetHere, base) - base) * strength
-  } else {
-    shaped = base + (targetHere - base) * strength
-  }
-  const h = grid.current[index]
-  if (Math.abs(shaped - h) > 1e-7) {
-    grid.current[index] = shaped
-    changed++
-    if (row < minRow) minRow = row
-    if (row > maxRow) maxRow = row
-    if (col < minCol) minCol = col
-    if (col > maxCol) maxCol = col
-  }
-}
 
-const lastTarget = pointTargets[pointTargets.length - 1]
-// 目标面用于 UI / 日志展示：取当前终点对应的局部平面
-const displayTarget = Number.isFinite(lastTarget)
-  ? lastTarget
-  : (pointTargets.find((v) => Number.isFinite(v)) ?? 0)
+  const displayTarget = planeTarget
 
   if (!changed) {
     // 目标没变时也返回范围，但 changed=0 不会触发脏刷新

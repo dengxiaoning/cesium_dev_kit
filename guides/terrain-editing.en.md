@@ -53,9 +53,12 @@ kit.terrainEdit
 of the stroke (or the path's original surface) as reference and moves the footprint by at most the accumulated
 delta, so a `0.01` m step only moves 1 cm on slopes or existing terraces instead of cutting multi-metre walls
 to reach an absolute target plane. Dragging does not accumulate; holding still adds one step per tick.
-`level` is not limited by `maxDelta`: in auto mode each point on the brush-centre path uses its current ground
-height (linearly interpolated along the path) as the local target plane; cells above it are cut down in one pass
-and lower cells stay untouched, so dragging onto lower ground never re-presses previously levelled areas deeper.
+`level` is not limited by `maxDelta`: in auto mode it uses the dominant ground height near the stroke start
+(steep wall / pit-wall samples excluded, lower platform preferred on ties) as a single horizontal target plane
+and cuts highs / fills lows in one pass — bumps are cut down and pits or lower steps are filled up to the same
+level, turning pitted ground into a flat horizontal surface; anchoring the target near the stroke start keeps high
+walls swept later in a long drag from lifting a lowered bench back up. Repeated strokes are idempotent and never
+dig deeper or create more pits.
 Pass `targetHeight` to level the whole footprint to an absolute elevation. On flat ground the core is still a
 flat platform with a narrow wall. `lower` only moves downward and `raise` only upward, so downhill cells are
 never lifted into a rim.
@@ -231,7 +234,12 @@ need a blend.
 
 Limits worth knowing: floor / wall materials only need vertex positions and normals, so they keep
 working with imagery turned off (vertex-colour mode); hand-drawn patches are painted into the
-imagery canvas, so `addSurfacePatch()` throws when `setTextureEnabled(false)`; patches survive
+imagery canvas, so `addSurfacePatch()` throws when `setTextureEnabled(false)`;
+`setTextureEnabled(false)` is a global display switch: it immediately falls back to vertex colours,
+cancels in-flight imagery sampling / high-res upgrades and discards late results, and applies to
+both the active region and the read-only views of inactive regions. Turning it back on re-requests
+imagery, reuses existing caches for other regions and restores textures for regions added while it
+was off; patches survive
 further sculpting (they are re-baked after the imagery is re-sampled) but `clear()` wipes them;
 snapshots only keep URL sources, so `File`-based textures must be re-uploaded after `importData()`.
 

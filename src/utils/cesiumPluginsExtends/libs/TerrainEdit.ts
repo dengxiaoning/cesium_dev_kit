@@ -1847,10 +1847,12 @@ export interface TerrainEditInstance {
   endStroke(): TerrainEditInstance
 
   /**
-   * 是否用影像贴图显示编辑区（默认 true）。
+   * 是否用影像贴图显示编辑区（默认 true，全局显示开关）。
    *
    * 开启后会向当前影像图层要瓦片，把地表纹理贴到编辑区，
    * 挖开的地表仍是它本来的颜色，而不是一块纯色网格。
+   * 关闭时立即退回顶点着色：同步所有区域（含只读视图）并取消在途请求、丢弃迟到结果；
+   * 重新开启会重新取图，已缓存区域继续复用缓存，关闭期间新增的区域也会恢复影像贴图。
    */
   setTextureEnabled(enabled: boolean): TerrainEditInstance
 
@@ -4845,7 +4847,8 @@ export function createTerrainEditModule() {
       // 片元着色器按它把影像渐变成岩土（见 EARTH_APPLY_GLSL），值在 _bakeShading 里写。
       const cuts = new Float32Array(grid.vertexCount)
       const localXZ = new Float32Array(grid.vertexCount * 3)
-      const texture = this._texture
+      // 防御：贴图开关关闭时即便 `_texture` 还有残留引用，也绝不把它挂回材质
+      const texture = this._useTexture ? this._texture : null
       const useMap = !!(texture && texture.canvas)
 
       for (let i = 0; i < grid.vertexCount; i++) {
@@ -5374,10 +5377,12 @@ export function createTerrainEditModule() {
       // 这块的影像以前烘过（例如收笔后重建只读视图），直接套用旧结果 —— 别每收一笔就重拉一遍瓦片。
       const bakeKey = this._staticBakeKey(grid)
       const baked: any = this._viewBakes.get(record.id)
-      if (baked && baked.key === bakeKey) {
-        this._applyStaticViewTexture(view, baked.result)
-      } else {
-        this._queueStaticViewTexture(record.id)
+      if (this._useTexture && this._staticViewTexture) {
+        if (baked && baked.key === bakeKey) {
+          this._applyStaticViewTexture(view, baked.result)
+        } else {
+          this._queueStaticViewTexture(record.id)
+        }
       }
       return this
     },
@@ -5530,6 +5535,7 @@ export function createTerrainEditModule() {
     /** 跑只读视图高清升档：所有快档 / 活动贴图空闲后才开始，一旦有新任务立刻让路 @private */
     _pumpStaticUpgrades(this: TerrainEditInstance & Record<string, any>) {
       if (this._disposed || this._staticUpgradeRunning) return this
+      if (!this._useTexture || !this._staticViewTexture) return this
       if (!this._staticUpgradeQueue || !this._staticUpgradeQueue.length) return this
       if (this._hasPriorityTextureWork()) return this
       let view: any = null
@@ -5591,7 +5597,10 @@ export function createTerrainEditModule() {
         return (r.missing || 0) / total <= 0.2 && this._bakeCanvasUsable(r)
       }
       const alive = () =>
-        !this._disposed && this._views.has(view.id) && this._views.get(view.id) === view
+        !this._disposed &&
+        this._useTexture &&
+        this._views.has(view.id) &&
+        this._views.get(view.id) === view
       // 旧活动区的在飞快档已经落地并套上贴图：排队任务直接收工，别重复再烘一遍
       if (view.textureSize > 0 && view.material && view.material.map) {
         view.texturePending = false
@@ -5614,6 +5623,7 @@ export function createTerrainEditModule() {
         timeoutMs: 9000
       }, 20000, usable, alive)
       if (got) {
+        if (!alive()) return this
         view._bakeRetryCount = 0
         this._applyStaticViewTexture(view, got)
         // 高清升档先排队，必须等所有快档 / 活动区贴图空闲后再跑；否则一块区域的
@@ -5691,7 +5701,10 @@ export function createTerrainEditModule() {
         return (r.missing || 0) / total <= 0.2 && this._bakeCanvasUsable(r)
       }
       const alive = () =>
-        !this._disposed && this._views.has(view.id) && this._views.get(view.id) === view
+        !this._disposed &&
+        this._useTexture &&
+        this._views.has(view.id) &&
+        this._views.get(view.id) === view
       const paused = () => !!(priorityPause && priorityPause())
       const canContinue = () => alive() && !paused()
       // 像素预算按「已用量」摊：预算见底也只降到 512 的兜底级，**不能跳过**——
@@ -5742,6 +5755,8 @@ export function createTerrainEditModule() {
 
     /** 把烘好的画布套到某块只读视图上 @private */
     _applyStaticViewTexture(this: TerrainEditInstance & Record<string, any>, view: any, result: any) {
+      // 影像贴图开关关闭后，任何迟到的只读视图贴图结果都不允许往网格上挂
+      if (!this._useTexture || !this._staticViewTexture) return this
       const mesh = view.mesh
       const geometry = mesh && mesh.geometry
       if (!geometry || !result || !result.canvas) return this
@@ -8204,6 +8219,8 @@ export function createTerrainEditModule() {
       result: any,
       bounds: { minLng: number; minLat: number; maxLng: number; maxLat: number }
     ) {
+      // 影像贴图已关闭：晚到的异步结果一律丢弃（取消 token 之外再加一道状态兜底）
+      if (!this._useTexture) return this
       this._texture = result
       this._textureBounds = bounds
       this._pristineCanvas = null
@@ -8390,7 +8407,7 @@ export function createTerrainEditModule() {
       // 期间范围又变了 / 已销毁，丢弃这次结果：此时自己已不是最新一路请求，
       // 但若 `_texturePending` 仍是本路置上的（比如新一路还没开始 / 已被切区清掉），
       // 必须由这里复位，否则网格会永远停在「贴图没就绪」的状态里。
-      if (token !== this._textureToken || this._disposed) {
+      if (token !== this._textureToken || this._disposed || !this._useTexture) {
         if (this._pendingToken === token) {
           this._pendingToken = 0
           this._texturePending = false
@@ -8457,7 +8474,7 @@ export function createTerrainEditModule() {
         while (this._upgradeReq && !this._disposed) {
           const req = this._upgradeReq
           this._upgradeReq = null
-          const ok = () => req.token === this._textureToken && !this._disposed
+          const ok = () => req.token === this._textureToken && !this._disposed && this._useTexture
           if (!ok()) continue
           const presets: any[] = Array.isArray(req.preset) ? req.preset : [req.preset]
           const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -8981,8 +8998,8 @@ export function createTerrainEditModule() {
         const step = Math.max(0.01, brush.maxDelta)
         let levelImpact: any = null
         if (brush.mode === 'level') {
-          // 整平：整条路径扫掠范围一次性压平，不再按台阶落差逐级限深。
-          // - 未填目标高程（自动）：按笔刷中心路径各点地面高度（线性插值）作为局部平面只下压；
+          // 整平：整条路径扫掠范围一次性压成一个水平面，不再按台阶落差逐级限深。
+          // - 未填目标高程（自动）：取落笔点附近原地面的主地面高程作为水平目标面，削高填低；
           // - 填了目标高程（手动）：整片压到指定标高。
           // 鼠标交互时先 deferLevel 只收集轨迹点，等移动停下 / 抬笔再统一执行（见 _levelPending）。
           if (state.levelManual == null) {
@@ -9364,19 +9381,40 @@ export function createTerrainEditModule() {
      */
     setTextureEnabled(this: TerrainEditInstance & Record<string, any>, enabled: boolean) {
       const next = !!enabled
-      if (next === this._useTexture) return this
+      // 开关状态一致时不必重建；但关闭态下若仍有残留贴图（历史在途请求回贴等），继续执行清理
+      if (next === this._useTexture && next) return this
       this._useTexture = next
-      if (!next) {
-        this._texture = null
-        this._texturePending = false
-        this._pendingToken = 0
-        this._upgradeReq = null
-        this._textureBounds = null
-        this._disposeSurfaceTextures()
-        this._rebuild()
-      } else {
-        this._requestTexture()
+      // 递增 token：取消所有在途的贴图请求 / 高清升档，避免关闭后迟到的结果又贴回来
+      this._textureToken++
+      this._texturePending = false
+      this._pendingToken = 0
+      this._upgradeReq = null
+      this._texRetryCount = 0
+      this._texture = null
+      this._textureBounds = null
+      this._textureRefitKey = null
+      if (this._textureRefitTimer) {
+        if (typeof window !== 'undefined') window.clearTimeout(this._textureRefitTimer)
+        this._textureRefitTimer = null
       }
+      // 把显示模式写回所有区域记录：这里开关是全局显示开关，导出 / 保存快照 / 切区后
+      // 重开时状态保持一致（关闭期间新增的区域也一起记为关闭，重新打开时统一恢复取图）
+      if (this._regions) {
+        const list = this._regions.list()
+        for (let i = 0; i < list.length; i++) {
+          const r = list[i]
+          if (r && r.view) r.view.texture = next
+        }
+      }
+      this._disposeSurfaceTextures()
+      // 只读视图（非活动区域）也一起切换：先销毁旧带图网格、清掉排队任务，再按新开关重建
+      // （重建时 `_useTexture=false` 不会套缓存贴图，也不会重新排队烘图）
+      for (const key of Array.from(this._views.keys())) this._disposeStaticView(key)
+      if (this._bakeQueue) this._bakeQueue.length = 0
+      if (this._staticUpgradeQueue) this._staticUpgradeQueue.length = 0
+      this._syncStaticViews()
+      this._rebuild()
+      if (next) this._requestTexture()
       return this
     },
 

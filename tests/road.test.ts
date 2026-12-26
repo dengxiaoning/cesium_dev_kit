@@ -1005,6 +1005,75 @@ describe('Road M2 沿程绑定', () => {
     road.destroy()
   })
 
+  it('修复抬高后的路面与手柄同高：控制点不按裸采样高度飘在路面外', () => {
+    const Cesium = makeCesium()
+    const road: any = new Road(makeViewer(), Cesium)
+    const points = [
+      { lng: 104.06, lat: 30.67 },
+      { lng: 104.07, lat: 30.68 },
+      { lng: 104.08, lat: 30.69 }
+    ]
+    const mid = points[1]
+    const cosLat = Math.cos((mid.lat * Math.PI) / 180)
+    const provider = vi.fn((lng: number, lat: number) => {
+      const dx = (lng - mid.lng) * 111319.49079327358 * cosLat
+      const dy = (lat - mid.lat) * 111319.49079327358
+      // 控制点落在窄缝低点（40m），两侧 10m 外都是 100m 台面
+      return Math.hypot(dx, dy) < 10 ? 40 : 100
+    })
+    road.setHeightProvider(provider)
+    road.applyState([{ points, surface: { width: 8 } }])
+    const [state] = road.getAllRoads()
+    const rendered = road._renderedCenterlines.get(state.id)
+    expect(Array.isArray(rendered) && rendered.length).toBeGreaterThan(2)
+    const midStation = road._alignToRenderedCenterline(state, [
+      { lng: mid.lng, lat: mid.lat, height: 40 }
+    ])[0]
+    // 路面密集中心线已把窄缝低点桥接抬高（高于控制点裸采样的 40m）
+    expect(midStation.height).toBeGreaterThan(60)
+
+    road.select(state.id)
+    const layer = layerOf(road)
+    const pointHandles = [...road._handleMap.values()].filter((m: any) => m.kind === 'point')
+    expect(pointHandles).toHaveLength(3)
+    const middle = layer.entities.getById(`__road-handle#${state.id}#1`)
+    expect(middle.position.height).toBeCloseTo(midStation.height, 3)
+    road.destroy()
+  })
+
+  it('three 后端手柄与控制点同样对齐到实际渲染中心线高程', () => {
+    const Cesium = makeCesium()
+    const road: any = new Road(makeViewer(), Cesium)
+    const points = [
+      { lng: 104.06, lat: 30.67 },
+      { lng: 104.07, lat: 30.68 },
+      { lng: 104.08, lat: 30.69 }
+    ]
+    road.setHeightProvider(() => 60)
+    road.applyState([{ points, surface: { width: 8 } }])
+    const [state] = road.getAllRoads()
+    // 模拟路面最终渲染高程已修复抬高到 95m（手柄若再用裸采样的 60m 就会脱离路面）
+    road._renderedCenterlines.set(
+      state.id,
+      points.map((p) => ({ ...p, height: 95 }))
+    )
+    let captured: any = null
+    road._three = {
+      clearHandles: () => undefined,
+      setHandles: (...args: any[]) => {
+        captured = args
+      }
+    }
+    road._selectedId = state.id
+    road._refreshHandles()
+    expect(captured).toBeTruthy()
+    const pts = captured[1]
+    expect(pts).toHaveLength(3)
+    for (const p of pts) expect(p.height).toBeCloseTo(95, 3)
+    road._three = null
+    road.destroy()
+  })
+
   it('attachVehicle 打开时钟动画并保证时间轴覆盖整段行程', () => {
     const Cesium = makeCesium()
     const viewer: any = makeViewer()
