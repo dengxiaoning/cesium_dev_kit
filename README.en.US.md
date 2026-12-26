@@ -15,10 +15,10 @@
 
 ### Why choose it
 
-- **Import only what you need**: 21 subpaths (`/graphics`, `/analysis`, `/three`, `/terrain`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
+- **Import only what you need**: 24 subpaths (`/graphics`, `/analysis`, `/three`, `/terrain`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
 - **Rare capabilities**: terrain editing (excavation / raise / terraces / water / cut-fill) and Three.js single-context fusion (sharing Cesium's canvas and depth buffer) are uncommon in the Cesium ecosystem.
 - **Framework-agnostic**: a plain API that works in React / Vue / vanilla; `createKit()` has a clear lifecycle and an idempotent `dispose()`.
-- **Maintainable**: TypeScript types, stable error codes, 535 APIs, 70+ live examples, docs and demo match one-to-one.
+- **Maintainable**: TypeScript types, stable error codes, 28 classes / ~500 methods, 80+ live examples, docs and demo match one-to-one.
 
 ### 30-second quick start
 
@@ -65,7 +65,7 @@ Templates: `vue-ts` (Vue 3 + TS, default) and `vanilla-ts` (no framework). Sourc
 Full walkthrough: [A runnable digital twin in five minutes](./guides/create-twin-app.en.md).
 
 **Docs**: [API docs](https://dengxiaoning.github.io/cesium_dev_kit/) ·
-[Examples (70+)](https://dengxiaoning.github.io/cesium_dev_kit/examples/) ·
+[Examples (80+)](https://dengxiaoning.github.io/cesium_dev_kit/examples/) ·
 [Live demo](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1) ·
 [中文](./README.md)
 
@@ -98,6 +98,8 @@ Pushing to `main` triggers `.github/workflows/docs.yml`, which builds both and d
 |                heatmap3d |                 extrude         |     fireworksEffect      |
 |![videoFusion](src/assets/image/preview/videoFusion.png)|![roaming](src/assets/image/preview/pathRoam.png)|![custPrimitive](src/assets/image/preview/custPrimitive.png) |
 |             videoFusion          |               roaming              |                  custPrimitive          |
+|![water](src/assets/image/preview/water.jpg)| | |
+|             water editing        | | |
 
 [More>>](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1)
 
@@ -180,7 +182,8 @@ Each subpath only bundles its own dependency graph. For example
 Available subpaths: `/graphics`, `/material`, `/primitive`, `/draw`, `/analysis`,
 `/plugin`, `/pass-effect`, `/control`, `/three`, `/vue`, `/react`, `/plot`,
 `/history`, `/annotation`, `/web-components`, `/custom-cesium-plugin`,
-`/default-static`, `/terrain`, `/perf`, `/twin-scene`, `/tiles`.
+`/default-static`, `/terrain`, `/perf`, `/twin-scene`, `/tiles`,
+`/video`, `/earthwork`, `/water-edit`.
 
 ### Default images and assets
 
@@ -402,9 +405,9 @@ Five node kinds: `camera`, `layer` (imagery / data source / 3D Tiles), `annotati
 (point / polyline / polygon), `analysis` (result snapshot, never recomputed) and `custom`
 (contributed by adapters).
 
-Existing modules plug in through adapters. Three of them — video fusion, tileset styling and
-terrain editing — are already registered by `createKit()`, so they reach the document with no
-extra code:
+Existing modules plug in through adapters. Six of them — terrain editing, water editing, roads,
+earthwork, video fusion and 3D Tiles — are already registered by `createKit()`, so they reach the
+document with no extra code:
 
 ```ts
 kit.video.attach({ id: 'cam-01', url: 'static/data/file/cs.mp4', pose: { lon: 104.09, lat: 30.65, height: 120, heading: 20, pitch: -28, fov: 60 } })
@@ -642,6 +645,48 @@ height field from 4 bytes/point to 2 bytes/point.
 
 > See the full walkthrough in [Terrain editing](./guides/terrain-editing.en.md).
 
+## Water editing: dig a lake, draw a river
+
+`kit.waterEdit` is a standalone water plugin that does not depend on terrain editing: drop a lake, draw a river,
+and shorelines are clipped per pixel against terrain height — changing a water level only updates a uniform (O(1)):
+
+```ts
+const { scene } = kit.threeJs.initThree({ center: [117.1, 36.25], fusion: 'single-context', depth: 'canvas-blit' })
+kit.threeJs.loop(() => scene?.update?.())
+
+// Drop a lake (omitted level = automatic: ground at the seed + 0.5 m), then raise it by 2 m
+const lake = await kit.waterEdit.addWater({ at: [117.1, 36.25], type: 'lake', radius: 60 })
+kit.waterEdit.setWaterLevel(lake.id, lake.level + 2)
+
+// Draw a river: centreline + width (m); per-node levels follow the terrain automatically
+const river = await kit.waterEdit.addWater({
+  type: 'river',
+  path: [[117.105, 36.25], [117.11, 36.252], [117.115, 36.255]],
+  width: 18
+})
+
+kit.waterEdit.sampleWaterAmount(117.11, 36.252)   // { level, depth } | null, for your own inundation logic
+```
+
+To dig a pit first and flood it later, use the composition facade `kit.terrainWater`: terrain regions map 1:1 to water scopes, `setTool('terrain' | 'water' | 'none')` arbitrates left-click, and surfaces re-clip live as terrain changes:
+
+```ts
+await kit.terrainEdit.setArea([117.1, 36.25], { size: 2000, segments: 160 })
+kit.terrainWater.setTool('water')   // hand left-click to the water tool
+await kit.waterEdit.addWater({ at: [117.1, 36.25], type: 'lake', radius: 60 })
+const envelope = kit.terrainWater.exportAll()   // one snapshot carries terrain + water
+```
+
+Import only what you need through the `cesium_dev_kit/water-edit` subpath (`WaterEdit` / `TerrainWater` plus all pure helpers).
+
+![water](src/assets/image/preview/water.jpg)
+
+Demos: [water editing](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/water) ·
+[terrain + water](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/terrainWater) ·
+[river](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/primitive/waterPath)
+
+> Full walkthrough: [Water editing: dig a lake, draw a river and keep the water level right](./guides/water.en.md).
+
 ## Roads: draw a road on the terrain, then let a model run it
 
 `kit.road` chains "drop a few points → drag tangent handles for curvature → swap material and
@@ -866,12 +911,13 @@ sample and it does not mutate a running scene — it produces documents, and you
 - [Getting started with cesium_dev_kit: your first 3D scene in 10 minutes](./guides/getting-started.en.md)
 - [A runnable digital twin in five minutes: create-twin-app](./guides/create-twin-app.en.md)
 - [Terrain editing in practice: dig a foundation pit and save/reload it](./guides/terrain-editing.en.md)
+- [Water editing: dig a lake, draw a river and keep the water level right](./guides/water.en.md)
 - [Roads: draw a driveable road on the terrain](./guides/road.en.md)
+- [Earthwork: from "it can dig" to "it can settle the bill"](./guides/earthwork.en.md)
 - [Performance diagnostics in practice: from "it feels laggy" to "here is what to change"](./guides/performance-diagnosis.en.md)
 - [Scene documents: turning "what you see" into "what you can save"](./guides/scene-document.en.md)
 - [The 3D Tiles keeper: from "it will not load" to "I know what is wrong"](./guides/3d-tiles.en.md)
 - [Video fusion: draping camera footage onto terrain and calibrating the pose](./guides/video.en.md)
-- [Earthwork: from "it can dig" to "it can settle the bill"](./guides/earthwork.en.md)
 - [Cesium + Three.js single-context fusion: make ground objects really sink into terrain](./guides/cesium-three-fusion.en.md)
 
 (Chinese versions: [`guides/*.zh.md`](./guides/))
@@ -927,7 +973,8 @@ This project includes but is not limited to the reference and reference of the a
 ## Project deficiency and optimization
 
 - 1、Errors are normalized as `CesiumDevKitError` with stable codes, and non-fatal ones go through `setErrorHandler` (see above); a few legacy helpers still swallow errors silently
-- 2、Unit tests cover the pure algorithm layers (12 suites). Browser/DOM-level integration tests and a Cesium version matrix are still missing
+- 2、Unit tests cover 45 test files / 796 cases, mostly the pure algorithm layers and module cores. Browser / WebGL-level scene smoke tests are still being built; the Cesium compatibility matrix (1.105 / 1.122 / latest) runs typecheck and unit tests weekly via `compat.yml`
+- 3、Documentation facts (subpath count / class table / guides / example count) are checked by `npm run docs:facts` in CI, and `docs:check` checks bilingual parity
 
 ## How to contribute
 

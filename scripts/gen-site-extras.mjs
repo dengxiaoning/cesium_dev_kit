@@ -452,7 +452,7 @@ function examplesIndexPage(examples) {
     })
     .join('\n')
 
-  const description = `cesium_dev_kit 全部 ${examples.length} 个在线示例：标绘、量算、空间分析、材质、传感器、雷达扫描、地形编辑与 Cesium + Three.js 融合，每个示例都提供完整源码与在线 Demo。`
+  const description = `cesium_dev_kit 全部 ${examples.length} 个在线示例：标绘、量算、空间分析、材质、传感器、雷达扫描、地形编辑、土方计算、道路、水域编辑、3D Tiles、视频融合、性能诊断，以及与 Cesium + Three.js 的融合渲染，每个示例都提供完整源码与在线 Demo。`
   const canonical = `${BASE_URL}/examples/`
 
   return `<!DOCTYPE html>
@@ -462,7 +462,7 @@ function examplesIndexPage(examples) {
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Cesium 示例大全（${examples.length} 个） | cesium_dev_kit</title>
 <meta name="description" content="${escapeHtml(description)}">
-<meta name="keywords" content="Cesium 示例, CesiumJS 示例, 三维GIS, 标绘, 量算, 空间分析, 地形编辑, Three.js, cesium_dev_kit">
+<meta name="keywords" content="Cesium 示例, CesiumJS 示例, 三维GIS, 标绘, 量算, 空间分析, 地形编辑, 水域编辑, 道路, 土方计算, 3D Tiles, 视频融合, 性能诊断, Three.js, cesium_dev_kit">
 <meta name="robots" content="index,follow">
 <link rel="canonical" href="${canonical}">
 <meta property="og:type" content="website">
@@ -655,7 +655,7 @@ function writeLlms(api) {
 
   const llms = `# cesium_dev_kit
 
-> Cesium 开发工具包：标绘、量算、空间分析、自定义材质 / 图元、传感器、热力图、后处理特效、地形编辑，以及与 Three.js 的单上下文深度融合。按需引入，不绑定任何前端框架。
+> Cesium 开发工具包：标绘、量算、空间分析、自定义材质 / 图元、传感器、热力图、后处理特效、地形编辑、土方计算、道路、水域编辑、3D Tiles、视频融合、性能诊断、场景文档，以及与 Three.js 的单上下文深度融合。按需引入，不绑定任何前端框架。
 
 - 版本：${pkg.version}
 - 文档：${BASE_URL}/

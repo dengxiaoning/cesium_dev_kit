@@ -1,9 +1,10 @@
 # cesium_dev_kit
 
-Cesium 开发套件：标绘、量算、分析、自定义材质 / 图元、传感器、热力图、后处理特效、Three.js 集成，以及地形编辑（开挖 / 堆高）。
+Cesium 开发套件：标绘、量算、分析、自定义材质 / 图元、传感器、热力图、后处理特效、Three.js 集成、地形编辑（开挖 / 堆高）、土方计算、道路、水域编辑、3D Tiles、视频融合、性能诊断与场景文档。
 
 A Cesium development kit: plotting, measurement, analysis, custom materials / primitives, sensors,
-heatmap, post-processing effects, Three.js integration and terrain editing.
+heatmap, post-processing effects, Three.js integration, terrain editing, earthwork, roads,
+water editing, 3D Tiles, video fusion, performance diagnostics and scene documents.
 
 > **在线 Demo：<https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1>**
 >
@@ -70,11 +71,13 @@ graphics.createLineGraphics({ positions: [[104.09, 30.65], [104.11, 30.68]], wid
 ```
 
 可用子路径：`/graphics`、`/material`、`/primitive`、`/draw`、`/analysis`、`/plugin`、
-`/pass-effect`、`/control`、`/three`、`/custom-cesium-plugin`、`/default-static`。
+`/pass-effect`、`/control`、`/three`、`/vue`、`/react`、`/plot`、`/history`、`/annotation`、
+`/web-components`、`/custom-cesium-plugin`、`/default-static`、`/terrain`、`/perf`、`/twin-scene`、
+`/tiles`、`/video`、`/earthwork`、`/water-edit`。
 
 ## API 索引（一个类一页）
 
-左侧目录就是全部 20 个类，点进去是该类的完整方法列表：每个方法的参数含义、默认值，
+左侧目录就是全部 28 个类，点进去是该类的完整方法列表：每个方法的参数含义、默认值，
 以及源码里写好的 `@example` 都能直接复制运行。
 
 | 分类 | 类 | 能力 |
@@ -95,10 +98,18 @@ graphics.createLineGraphics({ positions: [[104.09, 30.65], [104.11, 30.68]], wid
 | 数学计算 | [Math3d](./classes/Math3d.html) | 三维距离、面积、方位角、地形插值、射线求交 |
 | Three.js 集成 | [ThreeJs](./classes/ThreeJs.html) | Three.js 场景叠加与同步 |
 | 地形编辑 | [TerrainEdit](./classes/TerrainEdit.html) | 按住拖动的地形笔刷（下沉/抬升/整平/平滑），保留影像贴图与等高线；也支持多边形一次成型、台阶、水面与土方统计 |
+| 地形与水域 | [TerrainWater](./classes/TerrainWater.html) | 地形 + 水域组合门面（胶水层，唯一同时认识 TerrainEdit 与 WaterEdit 的地方） |
+| 水域编辑 | [WaterEdit](./classes/WaterEdit.html) | 水域编辑独立插件（不依赖 TerrainEdit）：湖泊 / 河流、水位与水深、多区域 scopes、导出导入 |
+| 土方计算 | [Earthwork](./classes/Earthwork.html) | 分层、放坡、台阶、报表（挖填方 / 分层土方 / Markdown / CSV / GeoTIFF）与两期对比 |
+| 道路 | [Road](./classes/Road.html) | 贴地画路（地形 / 模型 / 混合贴地）、路口融合、车辆沿路行驶、状态序列化 |
+| 性能诊断 | [Perf](./classes/Perf.html) | 性能体检与处方：FPS / 帧时间 / 绘制调用归因、自动处方 |
 | DOM 与提示 | [DomUtil](./classes/DomUtil.html) | DOM 创建、样式、事件绑定 |
 | DOM 与提示 | [TooltipUtil](./classes/TooltipUtil.html) | 地图气泡 / 提示框 |
 | 基础设施 | [Base](./classes/Base.html) | 坐标转换、事件绑定、拾取、天空盒、特效 |
 | 扩展 | [CustomCesiumPlugin](./classes/CustomCesiumPlugin.html) | 自定义 Cesium 插件基类 |
+| 场景文档 | [TwinScene](./classes/TwinScene.html) | 场景状态采集 / 恢复 / 增量 diff，多模块节点适配 |
+| 三维瓦片 | [Tiles](./classes/Tiles.html) | 3D Tiles 加载、样式（分类 / 区间）、拾取、诊断与抬高 |
+| 视频融合 | [Video](./classes/Video.html) | 摄像头画面贴地投影、机位标定（solvePose / refinePose / verifyPose）与多路管理 |
 
 地形编辑需要在 `createKit` 里传入 three，并先 `initThree`：
 

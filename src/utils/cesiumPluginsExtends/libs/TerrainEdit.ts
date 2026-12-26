@@ -6506,8 +6506,12 @@ export function createTerrainEditModule() {
         }
         return this
       }
-      // 已经设过别人的裁剪：不去覆盖，避免和外部功能互相打架
-      const current = globe.clippingPolygons
+      // 已经设过别人的裁剪：不去覆盖，避免和外部功能互相打架。
+      // `Globe.clippingPolygons` 只有较高版本的 Cesium 类型里才声明（库声明支持 >=1.105），
+      // 低版本已在上面按 `Cesium.ClippingPolygon*` 是否存在提前 return，运行时走不到这里；
+      // 用结构化视图读写该成员，既不把 globe 整个退回 any，也能跨版本通过 typecheck。
+      const clipGlobe = globe as typeof globe & { clippingPolygons?: any }
+      const current = clipGlobe.clippingPolygons
       if (current && (!this._ctx.clip || current !== this._ctx.clip.collection)) return this
 
       // 裁剪多边形必须贴在该处地表高度上，不能放在椭球面（height = 0）。
@@ -6603,8 +6607,8 @@ export function createTerrainEditModule() {
         }
         const collection = new Cesium.ClippingPolygonCollection({ polygons })
         this._clearTerrainClip()
-        globe.clippingPolygons = collection
-        this._ctx.clip = { globe, collection }
+        clipGlobe.clippingPolygons = collection
+        this._ctx.clip = { globe: clipGlobe, collection }
         // 地形洞已经挖好，但 three 若没有和 Cesium 共享深度，块面仍会整片盖在地形上：
         // 前景山体挡不住它，看起来还是「贴片」。这里提示一次，方便集成时对齐配置。
         const threeJs: any = this._threeJs

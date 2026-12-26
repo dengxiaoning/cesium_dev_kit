@@ -1,6 +1,6 @@
 # cesium_dev_kit
 
-Cesium development kit: plotting, measurement, analysis, custom materials / primitives, sensors, heatmap, post-processing effects, Three.js integration and terrain editing.
+Cesium development kit: plotting, measurement, analysis, custom materials / primitives, sensors, heatmap, post-processing effects, Three.js integration, terrain editing, earthwork, roads, water editing, 3D Tiles, video fusion, performance diagnostics and scene documents.
 
 > **Live demo: <https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1>**
 >
@@ -74,7 +74,9 @@ graphics.createLineGraphics({ positions: [[104.09, 30.65], [104.11, 30.68]], wid
 ```
 
 Available subpaths: `/graphics`, `/material`, `/primitive`, `/draw`, `/analysis`, `/plugin`,
-`/pass-effect`, `/control`, `/three`, `/custom-cesium-plugin`, `/default-static`.
+`/pass-effect`, `/control`, `/three`, `/vue`, `/react`, `/plot`, `/history`, `/annotation`,
+`/web-components`, `/custom-cesium-plugin`, `/default-static`, `/terrain`, `/perf`, `/twin-scene`,
+`/tiles`, `/video`, `/earthwork`, `/water-edit`.
 
 ## API index (one page per class)
 
@@ -96,10 +98,18 @@ Available subpaths: `/graphics`, `/material`, `/primitive`, `/draw`, `/analysis`
 | Math | [Math3d](./classes/Math3d.html) | 3D distance, area, bearing, terrain interpolation, ray intersection |
 | Three.js Integration | [ThreeJs](./classes/ThreeJs.html) | Three.js scene overlay and synchronization |
 | Terrain Editing | [TerrainEdit](./classes/TerrainEdit.html) | drag-to-edit terrain brush (lower / raise / flatten / smooth), polygon one-shot, steps, water, volume stats |
+| Terrain & Water | [TerrainWater](./classes/TerrainWater.html) | terrain + water facade (glue layer; the only place that knows both TerrainEdit and WaterEdit) |
+| Water Editing | [WaterEdit](./classes/WaterEdit.html) | standalone water editing plugin (no TerrainEdit dependency): lakes / rivers, water level & depth, multi-region scopes, export / import |
+| Earthwork | [Earthwork](./classes/Earthwork.html) | strata, slopes, benches, reports (cut / fill, strata volumes, Markdown / CSV / GeoTIFF) and period comparison |
+| Roads | [Road](./classes/Road.html) | terrain-fit roads (terrain / model / mixed clamp), junction fusion, vehicles driving along the road, state serialization |
+| Performance Diagnostics | [Perf](./classes/Perf.html) | performance check-up and prescriptions: FPS / frame time / draw-call attribution, automatic fixes |
 | DOM & Tooltips | [DomUtil](./classes/DomUtil.html) | DOM creation, styling, event binding |
 | DOM & Tooltips | [TooltipUtil](./classes/TooltipUtil.html) | map bubbles / tooltips |
 | Infrastructure | [Base](./classes/Base.html) | coordinate transforms, events, picking, skybox, effects |
 | Extensions | [CustomCesiumPlugin](./classes/CustomCesiumPlugin.html) | base class for custom Cesium plugins |
+| Scene Documents | [TwinScene](./classes/TwinScene.html) | scene state capture / restore / incremental diff, adapters for multiple modules |
+| 3D Tiles | [Tiles](./classes/Tiles.html) | 3D Tiles loading, styling (category / range), picking, diagnostics and height offset |
+| Video Fusion | [Video](./classes/Video.html) | camera footage draped on terrain, pose calibration (solvePose / refinePose / verifyPose) and multi-camera management |
 
 Terrain editing requires passing `three` to `createKit` and calling `initThree` first:
 

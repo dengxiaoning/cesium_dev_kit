@@ -15,10 +15,10 @@
 
 ### 为什么选它
 
-- **按需引入**：21 个子路径（`/graphics`、`/analysis`、`/three`、`/terrain`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
+- **按需引入**：24 个子路径（`/graphics`、`/analysis`、`/three`、`/terrain`……），用哪个装哪个，不会连带引入 `echarts` / `dat.gui`。
 - **稀缺能力**：地形编辑（开挖 / 堆高 / 台阶 / 水面 / 土方统计）和 Three.js 单上下文深度融合（共享 Cesium 的 canvas 与深度缓冲），在 Cesium 生态里都不常见。
 - **无框架绑定**：原生 API，React / Vue / 原生页面都能用；`createKit()` 生命周期清晰，`dispose()` 幂等。
-- **可维护**：TypeScript 类型、稳定错误码、535 个 API、70+ 在线示例，文档与 Demo 一一对应。
+- **可维护**：TypeScript 类型、稳定错误码、28 个类 / 约 500 个方法、80+ 在线示例，文档与 Demo 一一对应。
 
 ### 30 秒上手
 
@@ -65,7 +65,7 @@ npm create twin-app@latest my-park
 完整说明见 [5 分钟搭一个能跑的数字孪生](./guides/create-twin-app.zh.md)。
 
 **文档入口**：[API 文档](https://dengxiaoning.github.io/cesium_dev_kit/) ·
-[示例大全（70+）](https://dengxiaoning.github.io/cesium_dev_kit/examples/) ·
+[示例大全（80+）](https://dengxiaoning.github.io/cesium_dev_kit/examples/) ·
 [在线 Demo](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1) ·
 [English](./README.en.US.md)
 
@@ -98,6 +98,8 @@ npm run docs:serve       # 本地预览 http://localhost:5174
 |                                    三维热力 |                 图形挤压         |           烟花      |
 |![videoFusion](src/assets/image/preview/videoFusion.png)|![roaming](src/assets/image/preview/pathRoam.png) |![自定义图元](src/assets/image/preview/custPrimitive.png) |
 |                视频融合          |                            第一人称漫游             |                  自定义图元          |
+|![water](src/assets/image/preview/water.jpg)| | |
+|                水域编辑          | | |
 
 [更多示例（含源码）>>](https://dengxiaoning.github.io/cesium_dev_kit/examples/)
 
@@ -171,7 +173,8 @@ dispose()
 `cesium_dev_kit/graphics` 不会连带引入 `echarts` / `dat.gui`。可用子路径：
 `/graphics`、`/material`、`/primitive`、`/draw`、`/analysis`、`/plugin`、
 `/pass-effect`、`/control`、`/three`、`/vue`、`/react`、`/plot`、`/history`、
-`/annotation`、`/web-components`、`/custom-cesium-plugin`、`/default-static`、`/terrain`、`/perf`。
+`/annotation`、`/web-components`、`/custom-cesium-plugin`、`/default-static`、`/terrain`、`/perf`、
+`/twin-scene`、`/tiles`、`/video`、`/earthwork`、`/water-edit`。
 
 ### 默认图片与静态资源
 
@@ -384,7 +387,7 @@ diff.changed[0].fields                     // ['label']
 五类节点：`camera`、`layer`（影像 / 数据源 / 3D Tiles）、`annotation`（点线面）、
 `analysis`（结果快照，只存不算）、`custom`（适配器贡献的内容）。
 
-已有模块通过适配器接入。视频融合、瓦片样式、地形编辑三个适配器 `createKit()` 已经自动挂上，
+已有模块通过适配器接入。地形编辑、水域编辑、道路、土方计算、视频融合、3D Tiles 六个适配器 `createKit()` 已经自动挂上，
 不用写代码就能进文档：
 
 ```ts
@@ -611,6 +614,48 @@ const restored = applyHeightPatch({ ...field, current: field.base }, patch)
 
 > 完整用法见 [地形编辑实战](./guides/terrain-editing.zh.md)。
 
+## 水域编辑：在地形上挖湖、画河
+
+`kit.waterEdit` 是独立的水域插件，不依赖地形编辑：落笔成湖、手绘成河，水面按地形高度逐像素裁出岸线，
+调水位只改 uniform（O(1)），不重建地形：
+
+```ts
+const { scene } = kit.threeJs.initThree({ center: [117.1, 36.25], fusion: 'single-context', depth: 'canvas-blit' })
+kit.threeJs.loop(() => scene?.update?.())
+
+// 落笔成湖（level 缺省 = 自动水位：落点地表 + 0.5 m），再抬高 2 m
+const lake = await kit.waterEdit.addWater({ at: [117.1, 36.25], type: 'lake', radius: 60 })
+kit.waterEdit.setWaterLevel(lake.id, lake.level + 2)
+
+// 画河：中心线 + 河宽（m），沿程水位自动贴地形
+const river = await kit.waterEdit.addWater({
+  type: 'river',
+  path: [[117.105, 36.25], [117.11, 36.252], [117.115, 36.255]],
+  width: 18
+})
+
+kit.waterEdit.sampleWaterAmount(117.11, 36.252)   // { level, depth } | null，淹没判定用
+```
+
+先挖坑再蓄水用组合门面 `kit.terrainWater`：地形区域与水域 scope 1:1 映射，`setTool('terrain' | 'water' | 'none')` 仲裁左键，地形改了水面实时重切：
+
+```ts
+await kit.terrainEdit.setArea([117.1, 36.25], { size: 2000, segments: 160 })
+kit.terrainWater.setTool('water')   // 左键交给水域工具
+await kit.waterEdit.addWater({ at: [117.1, 36.25], type: 'lake', radius: 60 })
+const envelope = kit.terrainWater.exportAll()   // 地形 + 水域一份快照存走
+```
+
+按需引入用子路径 `cesium_dev_kit/water-edit`（`WaterEdit` / `TerrainWater` 与全部纯函数）。
+
+![water](src/assets/image/preview/water.jpg)
+
+Demo：[水域绘制](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/water) ·
+[地形 + 水域](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/tools/terrainWater) ·
+[河流](https://dengxiaoning.github.io/cesium_dev_kit/demo/?auto=1#/primitive/waterPath)
+
+> 完整用法见 [水域编辑：在地形上挖湖、画河并保证水位正确](./guides/water.zh.md)。
+
 ## 道路：贴地画路，再让模型沿着路跑
 
 `kit.road` 把「点几个点 → 拖切线杆调弧度 → 换材质贴图 → 分车道 → 绑模型行走」串成一条链路：
@@ -833,6 +878,7 @@ kit.twinScene.importScene(sceneJson)
 - [快速上手：10 分钟画出第一个三维场景](./guides/getting-started.zh.md)
 - [5 分钟搭一个能跑的数字孪生：create-twin-app](./guides/create-twin-app.zh.md)
 - [地形编辑实战：开挖基坑并导出 / 载入](./guides/terrain-editing.zh.md)
+- [水域编辑：在地形上挖湖、画河并保证水位正确](./guides/water.zh.md)
 - [道路：在地形上画出能跑车的路](./guides/road.zh.md)
 - [土方计算：把「能挖」变成「能算账」](./guides/earthwork.zh.md)
 - [性能体检实战：从「感觉卡」到「知道改哪」](./guides/performance-diagnosis.zh.md)
@@ -893,7 +939,8 @@ npm run build        # 查看案例
 ## 项目不足与优化
 
 - 1、错误已统一为 `CesiumDevKitError`（稳定 code），非致命错误走 `setErrorHandler`；少数旧工具方法仍会静默吞掉异常
-- 2、单元测试覆盖纯算法层（12 个套件），浏览器 / DOM 级集成测试与 Cesium 版本矩阵仍缺失
+- 2、单元测试覆盖 45 个测试文件 / 796 个用例，集中在纯算法层与各模块 core；浏览器 / WebGL 级场景冒烟仍在建设，Cesium 兼容矩阵（1.105 / 1.122 / latest）已由 `compat.yml` 每周跑类型检查与单测
+- 3、文档事实（子路径数 / 类表 / 指南 / 示例数）由 `npm run docs:facts` 在 CI 校验，`docs:check` 校验中英文文档一致
 
 ## 如何贡献
 
