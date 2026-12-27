@@ -2359,7 +2359,7 @@ export function createTerrainEditModule() {
       if (!scene) {
         throw new CesiumDevKitError(
           'INVALID_ARGUMENT',
-          'TerrainEdit 需要 three.js 场景：请先 createKit({ three: THREE })，再调用 kit.threeJs.initThree({ center })'
+          'TerrainEdit 需要 three.js 场景：请先调用 threeJs.initThree({ center })（整体引入用 kit.threeJs，按需引入用返回的 threeJs）'
         )
       }
       return scene

@@ -186,7 +186,7 @@
 <script>
 import * as Cesium from 'cesium'
 import * as THREE from 'three'
-import { createKit } from '@/utils/cesiumPluginsExtends/index'
+import { TerrainEdit } from '@/utils/cesiumPluginsExtends/singleImport/TerrainEdit'
 import {
   heightFieldToGeoTIFF,
   geoTIFFToHeightField,
@@ -281,7 +281,8 @@ export default {
   },
   methods: {
     async initMap () {
-      const kit = createKit({
+      // 按需引入：只加载 cesium_dev_kit/terrain-edit（TerrainEdit + 配套 ThreeJs），不走 createKit 整体引入
+      const { viewer, terrainEdit, threeJs, dispose } = TerrainEdit({
         Cesium,
         three: THREE,
         containerId: 'cesiumContainer',
@@ -311,8 +312,9 @@ export default {
         defaultStatic
       })
 
-      this.kit = kit
-      this.viewer = kit.viewer
+      // 单模块入口统一托管：viewer / terrainEdit / threeJs / dispose
+      this.terrainModule = { viewer, terrainEdit, threeJs, dispose }
+      this.viewer = viewer
       // 底图不走 Viewer 构造参数，改用 addImageryProvider 显式挂载。
       // 影像 img 在下、注记 cia 在上；不重建 provider，切换显隐只改 show 即可。
       const imgLayer = this.viewer.imageryLayers.addImageryProvider(createTdtProvider('img'))
@@ -325,7 +327,7 @@ export default {
       // 关闭 canvas MSAA 才能把地形深度搬给 three，边缘锯齿交给 FXAA 补
       const stages = this.viewer.scene.postProcessStages
       if (stages && stages.fxaa) stages.fxaa.enabled = true
-      this.terrainEdit = kit.terrainEdit
+      this.terrainEdit = terrainEdit
       // 调试用：控制台可拿到场景与模块实例
       if (typeof window !== 'undefined') {
         window.__terrainDemo = this
@@ -337,10 +339,10 @@ export default {
       // 地形编辑以影像判读为主：关闭 globe 的真实太阳光照，
       // 否则夜间 / 低太阳高度角时影像会被 Lambert 漫反射压得漆黑；
       // 同时避免本地 CesiumLab 瓦片法线噪声造成的斑驳暗块。
-      const { scene } = kit.threeJs.initThree({ center: DEFAULT_CENTER, threeHabit: false, fusion: 'single-context', depth: 'canvas-blit', enableLighting: false })
+      const { scene } = threeJs.initThree({ center: DEFAULT_CENTER, threeHabit: false, fusion: 'single-context', depth: 'canvas-blit', enableLighting: false })
       this.scene = scene
       // 单帧循环交给 three 统一驱动：先渲染 cesium，再用同一帧的相机矩阵渲染 three
-      kit.threeJs.loop(() => this.scene.update())
+      threeJs.loop(() => this.scene.update())
 
       await this.addTerrain()
       this.ready = true
@@ -351,13 +353,16 @@ export default {
     },
     //Test： 左键点击后位置
     getClickPosition () {
-      var $this = this;
-      this.kit.base.bindHandelEvent({
-        leftClick: function click (event, _handlers) {
-          const pos = $this.kit.base.getHandlerClickPosition(event);
-          console.log(pos);
-        }
-      })
+      const viewer = this.viewer
+      if (!viewer) return
+      // 按需引入没有 kit.base，这里直接用 Cesium 的屏幕空间事件处理器
+      if (this.clickHandler) this.clickHandler.destroy()
+      this.clickHandler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas)
+      this.clickHandler.setInputAction(function click (event) {
+        const picked = viewer.scene.pickPosition(event.position)
+        const pos = picked || viewer.camera.pickEllipsoid(event.position, viewer.scene.globe.ellipsoid)
+        console.log(pos)
+      }, Cesium.ScreenSpaceEventType.LEFT_CLICK)
     },
     /** 把镜头对准编辑区：用包围球 + 俯角偏移，避免只朝某个方向看而没框住区域 */
     focusArea () {
@@ -1112,14 +1117,18 @@ export default {
       clearInterval(this.statsTimer)
       this.statsTimer = null
     }
-    // 拖拽手柄 / 贴地绑定都要在 kit.dispose 之前摘掉
+    // 拖拽手柄 / 贴地绑定都要在模块 dispose 之前摘掉
     this.unbindBoxHandler()
+    if (this.clickHandler) {
+      this.clickHandler.destroy()
+      this.clickHandler = null
+    }
     if (this.testBox && this.terrainEdit) this.terrainEdit.unplaceOnSurface(this.testBox)
     this.testBox = null
     this.prevBoxController = null
-    if (this.kit) {
-      this.kit.dispose()
-      this.kit = null
+    if (this.terrainModule) {
+      this.terrainModule.dispose()
+      this.terrainModule = null
       this.viewer = null
       this.scene = null
       this.terrainEdit = null

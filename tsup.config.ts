@@ -40,6 +40,7 @@ export default defineConfig({
     video: 'src/utils/cesiumPluginsExtends/singleImport/Video.ts',
     earthwork: 'src/utils/cesiumPluginsExtends/singleImport/Earthwork.ts',
     'water-edit': 'src/utils/cesiumPluginsExtends/singleImport/WaterEdit.ts',
+    'terrain-edit': 'src/utils/cesiumPluginsExtends/singleImport/TerrainEdit.ts',
     road: 'src/utils/cesiumPluginsExtends/singleImport/Road.ts'
   },
   format: ['esm', 'cjs'],

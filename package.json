@@ -1,6 +1,6 @@
 {
   "name": "cesium_dev_kit",
-  "version": "1.16.5",
+  "version": "1.17.0",
   "description": "A Cesium development kit: plotting, measurement, analysis, custom materials/primitives, sensors, heatmap, effects, terrain editing, earthwork, roads, water editing, 3D Tiles, video fusion, performance diagnostics, scene documents and more.",
   "keywords": [
     "cesium",
@@ -306,6 +306,16 @@
         "default": "./dist/water-edit.cjs"
       }
     },
+    "./terrain-edit": {
+      "import": {
+        "types": "./dist/terrain-edit.d.mts",
+        "default": "./dist/terrain-edit.mjs"
+      },
+      "require": {
+        "types": "./dist/terrain-edit.d.ts",
+        "default": "./dist/terrain-edit.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "typesVersions": {
@@ -384,6 +394,9 @@
       ],
       "water-edit": [
         "dist/water-edit.d.ts"
+      ],
+      "terrain-edit": [
+        "dist/terrain-edit.d.ts"
       ]
     }
   },

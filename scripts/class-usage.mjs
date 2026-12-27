@@ -596,10 +596,26 @@ kit.dispose()`
   },
 
   TerrainEdit: {
-    subpath: null,
-    single: null,
-    noteZh: '地形编辑依赖 Three.js 场景，目前没有独立子路径，请使用 `createKit` 整体引入后通过 `kit.terrainEdit` 调用。',
-    noteEn: 'Terrain editing depends on a Three.js scene and has no standalone subpath yet; use `createKit` and call `kit.terrainEdit`.',
+    subpath: 'cesium_dev_kit/terrain-edit',
+    single: `import * as Cesium from 'cesium'
+import * as THREE from 'three'
+import { TerrainEdit } from 'cesium_dev_kit/terrain-edit'
+
+// Standalone entry: creates viewer, ThreeJs and TerrainEdit in one call
+const { terrainEdit, threeJs, viewer, dispose } = TerrainEdit({
+  Cesium,
+  three: THREE,
+  containerId: 'cesiumContainer'
+})
+// TerrainEdit needs a ready three.js scene: initThree first, then start the loop
+const { scene } = threeJs.initThree({ center: [117.1, 36.25] })
+threeJs.loop(() => scene?.update?.())
+
+await terrainEdit.setArea([117.1, 36.25], { size: 2000, segments: 160 })
+terrainEdit.setBrush({ mode: 'lower', radius: 110, maxDelta: 3 }).enableBrush(true)
+
+// dispose() releases terrainEdit -> threeJs -> viewer in order
+dispose()`,
     kit: `import * as Cesium from 'cesium'
 import * as THREE from 'three'
 import { createKit } from 'cesium_dev_kit'

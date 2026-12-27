@@ -6,6 +6,22 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.17.0 - 2026-12-27
+
+### 新增 / 变更（Added / Changed）
+
+- 新增 `cesium_dev_kit/road` 按需引入子路径（`Road`、`createRoadAdapter` 与道路纯函数），README 中英文、`typedoc` 入口与 package exports 同步接入。
+  
+  所有 API 类页顶部新增可直接复制的「按需引入 + 整体引入」调用示例（由 `scripts/class-usage.mjs` 统一维护），并修正 `Graphics` 单模块示例；文档首页补充「子路径与类对照」表与无独立子路径类的说明。
+- 新增 `cesium_dev_kit/terrain-edit` 独立子路径，`TerrainEdit` 支持按需引入：单模块入口自动创建 `viewer + ThreeJs + TerrainEdit`，返回 `{ viewer, terrainEdit, threeJs, dispose }`（先 `threeJs.initThree({ center })` 再绘制），销毁时按 `terrainEdit → threeJs → viewer` 逆序释放，构造失败自动回滚；同时兼容已有 viewer / ThreeJs 的构造调用。
+  
+  同步更新 `TerrainEdit` 报错提示（不再只提示 createKit）、README 中英文、typedoc 入口与子路径对照表；地形编辑示例页 `src/views/example/terrain/terrainEdit.vue` 改为通过 `singleImport/TerrainEdit` 按需引入验证。
+
+### 修复（Fixed）
+
+- 修复 Cesium 1.105 / latest 类型声明兼容问题：`TerrainEdit` 中对 `Globe.clippingPolygons` 的访问改为兼容类型断言，`Base` 中对可选的 `scene.sun` / `scene.moon` / `scene.skyAtmosphere` 判空，`npm run typecheck` 在兼容矩阵下通过。
+- 修复文档漂移并补齐水域可发现性：同步 README 中英文与 typedoc 入口的子路径数量 / 清单 / 类表 / 示例数，新增中英文水域编辑指南与 README 水域章节、演示截图，并新增 `scripts/check-docs-facts.mjs`（`npm run docs:facts`）作为快照文档事实的 CI 门禁。
+
 ## 1.16.5 - 2026-12-26
 
 ### 修复（Fixed）

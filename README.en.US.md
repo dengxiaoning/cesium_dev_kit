@@ -15,7 +15,7 @@
 
 ### Why choose it
 
-- **Import only what you need**: 25 subpaths (`/graphics`, `/analysis`, `/three`, `/road`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
+- **Import only what you need**: 26 subpaths (`/graphics`, `/analysis`, `/three`, `/road`, ...) — use only what you install, without pulling in `echarts` / `dat.gui`.
 - **Rare capabilities**: terrain editing (excavation / raise / terraces / water / cut-fill) and Three.js single-context fusion (sharing Cesium's canvas and depth buffer) are uncommon in the Cesium ecosystem.
 - **Framework-agnostic**: a plain API that works in React / Vue / vanilla; `createKit()` has a clear lifecycle and an idempotent `dispose()`.
 - **Maintainable**: TypeScript types, stable error codes, 28 classes / ~500 methods, 80+ live examples, docs and demo match one-to-one.
@@ -183,7 +183,7 @@ Available subpaths: `/graphics`, `/material`, `/primitive`, `/draw`, `/analysis`
 `/plugin`, `/pass-effect`, `/control`, `/three`, `/vue`, `/react`, `/plot`,
 `/history`, `/annotation`, `/web-components`, `/custom-cesium-plugin`,
 `/default-static`, `/terrain`, `/perf`, `/twin-scene`, `/tiles`,
-`/video`, `/earthwork`, `/road`, `/water-edit`.
+`/video`, `/earthwork`, `/road`, `/water-edit`, `/terrain-edit`.
 
 > Every class page starts with copy-pasteable "Import only what you need" and
 > "Import the whole kit" examples; see "Subpath ↔ class map" on the
@@ -613,6 +613,23 @@ import * as THREE from 'three'
 const { scene } = kit.threeJs.initThree({ center: [117.1, 36.25] })
 await kit.terrainEdit.setArea([117.1, 36.25], { size: 2000, segments: 160 })
 kit.terrainEdit.setBrush({ mode: 'lower', radius: 110, maxDelta: 3 }).enableBrush(true)
+```
+
+For on-demand import use the `cesium_dev_kit/terrain-edit` subpath. Its return value carries a paired `threeJs` (call `initThree` first, then draw):
+
+```ts
+import * as THREE from 'three'
+import { TerrainEdit } from 'cesium_dev_kit/terrain-edit'
+
+const { terrainEdit, threeJs, viewer, dispose } = TerrainEdit({
+  Cesium,
+  three: THREE,
+  containerId: 'cesiumContainer'
+})
+const { scene } = threeJs.initThree({ center: [117.1, 36.25] })
+threeJs.loop(() => scene?.update?.())
+await terrainEdit.setArea([117.1, 36.25], { size: 2000, segments: 160 })
+dispose()
 ```
 
 You can also stamp a one-click engineering template (pit / mound / platform / ramp),
