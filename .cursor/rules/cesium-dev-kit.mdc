@@ -1,0 +1,67 @@
+---
+description: cesium_dev_kit（Cesium 三维 GIS / 数字孪生）开发规则：按需子路径引入、Cesium 静态资源、不要把 kit 放进响应式状态、MCP 工具工作流
+globs:
+alwaysApply: true
+---
+
+# cesium_dev_kit 开发规则
+
+本项目使用 [`cesium_dev_kit`](https://github.com/dengxiaoning/cesium_dev_kit)（Cesium 工具包：标绘 / 量算 / 分析 / 地形编辑 / 土方 / 水域 / 道路 / 3D Tiles / 视频融合 / 性能诊断 / 场景文档）。
+
+## 1. 先查文档再写代码
+
+- **不要凭记忆猜 API 名称或签名。** 配了 `cesium-dev-kit-mcp` 时先查：
+  - `search` → 找类 / 方法 / 示例（支持「道路融合」「混合贴地」「手绘河流」这类中文功能词）
+  - `get_class_doc` → 拿完整签名、参数、`@example`（类名：`Graphics` `Analysis` `Road` `TerrainEdit` `WaterEdit` `TerrainWater` `Earthwork` `Tiles` `Video` `TwinScene` `Perf` `ThreeJs` …）
+  - `get_example` / `get_quickstart` → 在线示例与最小可运行代码
+- 没有 MCP 时读 `node_modules/cesium_dev_kit/README.md`、`guides/*.zh.md` 或文档站 <https://dengxiaoning.github.io/cesium_dev_kit/>。
+
+## 2. 引入与初始化
+
+```bash
+npm install cesium_dev_kit cesium
+# three / echarts / dat.gui / libgif 是可选 peer 依赖，只在用对应功能时安装
+```
+
+```ts
+import * as Cesium from 'cesium'
+import { createKit } from 'cesium_dev_kit'
+
+const kit = createKit({ Cesium, containerId: 'cesiumContainer' })
+// 页面卸载时释放（幂等）：
+kit.dispose()
+```
+
+- 优先**按需子路径**引入（如 `cesium_dev_kit/graphics`、`cesium_dev_kit/analysis`、`cesium_dev_kit/road`、`cesium_dev_kit/terrain-edit` 等），不要整包引入；可用子路径见 README 的子路径与类对照表。
+- `containerId` / `threeContainerId` 同时接受 dom id 或真实元素。
+- 库**不内置** Cesium Ion token：通过 `extraConfig.AccessToken` 传入，或在应用入口设置 `Cesium.Ion.defaultAccessToken`。
+- 要求 Cesium `>=1.105`。
+
+## 3. 硬性约束（踩过的坑，必须遵守）
+
+1. **绝不把 `kit`、`kit.viewer`、`terrainProvider`、`terrainEdit`、`road` 等 Cesium / three 实例放进会递归包代理的响应式状态**——否则 Cesium 内部身份比较失效，典型报错：
+   `CesiumTerrainProvider: Failed to obtain terrain tile ... Cannot read properties of undefined (reading 'rectangles')`，页面整片漆黑。
+   - Vue：`markRaw()` / `shallowRef()` / `toRaw()`，或放在组件外的普通变量 / `Map`
+   - MobX：`observable.ref` / `observable.shallow`；Svelte：不要放进深层 store
+2. **Cesium 静态资源必须可访问**：`Assets/`、`Workers/`、`ThirdParty/`、`Widgets/widgets.css`。Vite 用 `vite-plugin-cesium`；其他构建把 `node_modules/cesium/Build/Cesium/{Assets,Workers,ThirdParty,Widgets}` 拷到静态目录，并在引入 Cesium **之前**设置 `window.CESIUM_BASE_URL`。
+3. **容器必须有明确宽高**（否则画布高度为 0，页面空白）。
+4. **演示页 / 示例页的 Vue SFC 脚本用 `<script setup lang="ts">` 并补 TypeScript 类型标注**，不写纯 JS 选项式脚本。
+
+## 4. 场景级任务走 MCP 两步工作流
+
+MCP 跑在 Node 里，**看不到浏览器里的 viewer**，不会自己采样、也不会直接改正在运行的场景：
+
+```
+页面导出 JSON → 交给 MCP 分析 / 编辑 → 把结果导入回页面
+```
+
+- **读 / 改场景**：页面 `const doc = kit.twinScene.exportScene()` → MCP `scene_get` 读摘要与隐患 → `scene_apply` 输出改好的文档 → 页面 `kit.twinScene.importScene(nextDoc)`。导入顺序不能反：先构建已有图层（如 `buildPark(kit)`）再 `importScene()`。
+  - `scene_apply` 支持 `set-camera` / `add-annotation` / `add-analysis` / `set-layer` / `set-custom` / `remove-node` / `rename`；道路（`kind: 'road'`）用 `set-custom` 改 `payload.surface` / `points` / `vehicles`。
+- **性能诊断**：页面 `JSON.stringify({ report: kit.perf.report(), prescriptions: kit.perf.prescribe() })` → MCP `perf_report`，只采信它给出的处方，不要自行发明阈值。
+- **地形编辑**：MCP `terrain_plan` 产出 `cesium-dev-kit/terrain-plan` 计划 → 页面 `await terrainEdit.runPlan(plan)`；形变数学只有库里一份，不要在 Node 侧重算高度场。
+- 不要声称「我已经帮你改好了正在运行的场景」——MCP 只产出文档 / 计划，落地由业务代码调用 `importScene()` / `runPlan()` 完成。
+
+## 5. 报错与排查
+
+- 改地形 / 道路 / 水域 / 贴地相关逻辑前，先读 `guides/` 对应指南与已有测试，不要凭现象盲改。
+- 报错优先看控制台第一条 Cesium / three 报错与 `kit.context`（`containerEl` / `threeContainerEl`）。

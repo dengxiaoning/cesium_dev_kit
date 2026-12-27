@@ -1,0 +1,21 @@
+# Smithery configuration — https://smithery.ai/docs/build/project-config
+#
+# 本包是纯 Node（stdio）MCP server，由 `npx -y cesium-dev-kit-mcp` 直接拉起，
+# 不依赖 Smithery SDK 的 `createServer` 导出，因此这里用 startCommand 声明启动命令。
+# 若 Smithery 新版 GitHub 集成要求 `runtime: "typescript"` 构建，改走本地 stdio 的
+# MCPB 发布路径（https://smithery.ai/new → Local (MCPB Bundle)），见 README「发布」一节。
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      apiIndex:
+        type: string
+        description: "可选：API 索引的 URL 或本地路径（映射为环境变量 CESIUM_DEV_KIT_API_INDEX），不填则使用内置快照"
+    additionalProperties: false
+  commandFunction: |-
+    (config) => ({
+      command: 'npx',
+      args: ['-y', 'cesium-dev-kit-mcp'],
+      env: config.apiIndex ? { CESIUM_DEV_KIT_API_INDEX: config.apiIndex } : {}
+    })

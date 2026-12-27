@@ -1,0 +1,33 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.dengxiaoning/cesium-dev-kit",
+  "title": "cesium_dev_kit MCP",
+  "description": "Look up cesium_dev_kit APIs, edit twin-scene docs, diagnose performance, and plan terrain edits.",
+  "version": "0.7.1",
+  "websiteUrl": "https://dengxiaoning.github.io/cesium_dev_kit/",
+  "repository": {
+    "url": "https://github.com/dengxiaoning/cesium_dev_kit",
+    "source": "github",
+    "subfolder": "mcp"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "cesium-dev-kit-mcp",
+      "version": "0.7.1",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "CESIUM_DEV_KIT_API_INDEX",
+          "description": "Optional URL or local file path of the API index. Defaults to the snapshot bundled in the package.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

@@ -393,6 +393,7 @@ export default defineComponent({
     return {
       kit: null as ResModulesType | null,
       viewer: null as Cesium.Viewer | null,
+      clickHandler: null as Cesium.ScreenSpaceEventHandler | null,
       scene: null as any,
       terrainEdit: null as ResModulesType['terrainEdit'] | null,
       ready: false,
@@ -479,7 +480,11 @@ export default defineComponent({
       /** 待执行的重采样是否来自瓦片精化 / 建区补贴（不受镜头位移阈值限制） */
       roadResampleForce: false,
       /** 上次真正重采样时的相机位姿：仅旋转镜头 / 微小平移时跳过，避免无谓卡顿 */
-      lastResampleView: null as { lng: number; lat: number; height: number } | null,
+      lastResampleView: null as {
+        lng: number
+        lat: number
+        height: number
+      } | null,
       /** 重建后延时补贴路面的定时器集合，卸载时统一清掉 */
       roadFollowTimers: [] as number[],
       /** 地形瓦片渲染出错后是否已退回 0 高程平面（只退一次） */
@@ -875,17 +880,33 @@ export default defineComponent({
       this.bindTerrainSettle()
       this.lastResampleView = this.currentResampleView()
       // 在初始视角中心放一块 foundation.glb 测试台，方便验证 clamp: 'model' 贴模型表面
-      this.addFoundationModel()
+      this.addFoundationModel({
+        heightOffset: 1010.2689466641693,
+        lat: 36.248395244531984,
+        lng: 117.10140722182497
+      })
       this.ready = true
       this.checkTimer = window.setInterval(() => this.updateCheck(), 1000)
-
+      // this.getClickPosition()
       if (typeof window !== 'undefined') {
         // 调试 / 自动化探针用
         ;(window as any).__roadTerrainDemo = this
         ;(window as any).Cesium = Cesium
       }
     },
-
+    //Test： 左键点击后位置
+    getClickPosition() {
+      const viewer = this.viewer
+      if (!viewer) return
+      const base: any = this.kit?.base
+      base.bindHandleEvent({
+        leftClick: function click(event: any, _handlers: any) {
+          const { wgs84Coor, graphicCoor, cameraPosition } =
+            base.getHandlerClickPosition(event)
+          console.log(wgs84Coor, graphicCoor, cameraPosition)
+        }
+      })
+    },
     /**
      * 在场景里放一个 foundation.glb 测试台（默认初始视野中心），用于验证道路 `clamp: 'model'`。
      *
@@ -926,7 +947,8 @@ export default defineComponent({
       }
       // glb 原点在模型几何中心，底面在 -0.4 × scale；抬高半个厚度让底面落在地表
       const halfThickness = 0.4 * scale
-      const centerHeight = ground + halfThickness + 0.2 + heightOffset
+      // const centerHeight = ground + halfThickness + 0.2 + heightOffset
+      const centerHeight = halfThickness + 0.2 + heightOffset
       const entity = viewer.entities.add({
         id,
         name: 'foundation.glb（道路贴模型测试台）',
@@ -955,9 +977,9 @@ export default defineComponent({
     applyTerrainBindings() {
       if (!this.kit) return
       // 路面离地抬量：近景时路面三角面与 Cesium 地形瓦片 / 模型表面深度打架，
-// 抬 0.35m 视觉上察觉不到，却能保证路面稳定压在地表之上（RoadThree 还会再加
-// ROAD_SURFACE_LIFT 0.3m）。同时把 surfaceLift 声明到 heightProvider.lift，
-// 让贴地守卫把它算作已有净空，避免重复补抬把缓坡抬出肿块。
+      // 抬 0.35m 视觉上察觉不到，却能保证路面稳定压在地表之上（RoadThree 还会再加
+      // ROAD_SURFACE_LIFT 0.3m）。同时把 surfaceLift 声明到 heightProvider.lift，
+      // 让贴地守卫把它算作已有净空，避免重复补抬把缓坡抬出肿块。
       const surfaceLift = 0.35
       // 复用同一个 options 对象：`sampleHeight` 只读不写，省掉每次调用的对象分配。
       // `surface: 'mesh'`：编辑地形渲染出来的是按对角线切分的三角网格，双线性取高
@@ -1018,8 +1040,9 @@ export default defineComponent({
         return false
       }
       this.kit.road.setHeightProvider(heightProvider)
-      this.kit.road.setSurfacePicker((position: { x: number; y: number }, clamp?: RoadClampMode) =>
-        this.pickSurfaceAt(position, clamp)
+      this.kit.road.setSurfacePicker(
+        (position: { x: number; y: number }, clamp?: RoadClampMode) =>
+          this.pickSurfaceAt(position, clamp)
       )
     },
 
@@ -1072,12 +1095,17 @@ export default defineComponent({
       // GPU 的 scene.pick + pickPosition 每动一次鼠标要重渲染 + 回读两遍，拖控制点明显卡顿，
       // 而且深度缓冲里偶尔读到远平面伪坐标，控制点会瞬间飞走。
       const cpuPick = this.kit?.road?.pickModelSurfaceAt?.(position)
-      if (cpuPick && Number.isFinite(cpuPick.lng) && Number.isFinite(cpuPick.lat)) {
+      if (
+        cpuPick &&
+        Number.isFinite(cpuPick.lng) &&
+        Number.isFinite(cpuPick.lat)
+      ) {
         return {
           lng: cpuPick.lng,
           lat: cpuPick.lat,
           height:
-            typeof cpuPick.height === 'number' && Number.isFinite(cpuPick.height)
+            typeof cpuPick.height === 'number' &&
+            Number.isFinite(cpuPick.height)
               ? cpuPick.height
               : undefined
         }
@@ -1095,7 +1123,8 @@ export default defineComponent({
         const isEntityModel = !!(id && (id.model || id.entity?.model))
         const isModelPrimitive =
           primitive?.isModel === true ||
-          (typeof Cesium.Model === 'function' && primitive instanceof Cesium.Model)
+          (typeof Cesium.Model === 'function' &&
+            primitive instanceof Cesium.Model)
         if (!isEntityModel && !isModelPrimitive) return null
         const cartesian = viewer.scene.pickPosition?.(win)
         if (!cartesian) return null
@@ -1173,7 +1202,9 @@ export default defineComponent({
       ) {
         if (this.tileProgressHandler) {
           try {
-            globe.tileLoadProgressEvent.removeEventListener(this.tileProgressHandler)
+            globe.tileLoadProgressEvent.removeEventListener(
+              this.tileProgressHandler
+            )
           } catch (err) {
             /* 忽略 */
           }
@@ -1724,7 +1755,8 @@ export default defineComponent({
       } else {
         this.terrainEdit?.enableBrush(false)
         this.painting = false
-        this.tip = '道路模式：左键 / 右键拖动均可转视角；点「绘制道路」后左键落点，右键结束'
+        this.tip =
+          '道路模式：左键 / 右键拖动均可转视角；点「绘制道路」后左键落点，右键结束'
         // 选中道路后把面板读数对齐到这条路的实际配置，避免「面板说 16m、路还是 12m」
         const road = this.selected
         if (road) this.syncPanelFromRoad(road)
@@ -2027,7 +2059,9 @@ export default defineComponent({
       for (const road of this.roads) {
         for (const vehicle of road.vehicles ?? []) {
           const bindingId =
-            typeof vehicle.meta?.bindingId === 'string' ? vehicle.meta.bindingId : ''
+            typeof vehicle.meta?.bindingId === 'string'
+              ? vehicle.meta.bindingId
+              : ''
           if (!bindingId || seen.has(bindingId)) continue
           seen.add(bindingId)
           const existing = this.bindings.find((item) => item.id === bindingId)
@@ -2053,12 +2087,19 @@ export default defineComponent({
     },
 
     routeKey(legs: RoadRouteLeg[]): string {
-      return JSON.stringify(legs.map((leg) => ({ roadId: leg.roadId, reverse: leg.reverse === true })))
+      return JSON.stringify(
+        legs.map((leg) => ({
+          roadId: leg.roadId,
+          reverse: leg.reverse === true
+        }))
+      )
     },
 
     /** 绑定车辆当前生效路线（供列表内的切换下拉回显） */
     bindingRouteById(bindingId: string): RoadRouteLeg[] {
-      const route = this.kit ? this.kit.road.getVehicleRoute(bindingId) : undefined
+      const route = this.kit
+        ? this.kit.road.getVehicleRoute(bindingId)
+        : undefined
       if (route && route.length) return route
       const roadId = this.bindingRoadId(bindingId)
       return roadId ? [{ roadId }] : []
@@ -2074,7 +2115,8 @@ export default defineComponent({
       const options: RoadRouteLeg[][] = []
       const push = (legs: RoadRouteLeg[]) => {
         const key = this.routeKey(legs)
-        if (!options.some((item) => this.routeKey(item) === key)) options.push(legs)
+        if (!options.some((item) => this.routeKey(item) === key))
+          options.push(legs)
       }
       push([{ roadId: id }])
       push([{ roadId: id, reverse: true }])
@@ -2099,11 +2141,12 @@ export default defineComponent({
           if (!branch) continue
           const seam = road?.mergeRef?.end ?? branch.end
           const endsAtSeam: RoadRouteLeg =
-            seam === 'start'
-              ? { roadId: id, reverse: true }
-              : { roadId: id }
+            seam === 'start' ? { roadId: id, reverse: true } : { roadId: id }
           for (const hostReverse of [false, true]) {
-            push([{ ...endsAtSeam }, { roadId: junction.hostRoadId, reverse: hostReverse }])
+            push([
+              { ...endsAtSeam },
+              { roadId: junction.hostRoadId, reverse: hostReverse }
+            ])
           }
         }
       }

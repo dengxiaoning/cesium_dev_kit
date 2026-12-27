@@ -194,6 +194,48 @@ kit.twinScene.importScene(sceneJson)
 
 单条改动失败不会中断整批：错了的进「跳过」并说明原因，其余照常落地。AI 一次给五条改动、第三条 id 写错，不会五条全丢。
 
+## 一键接入 AI 编辑器（推荐）
+
+先确认能跑（stdio，Ctrl+C 退出）：
+
+```bash
+npx -y cesium-dev-kit-mcp
+```
+
+| 客户端 | 一键安装 |
+| --- | --- |
+| Claude Code | `claude mcp add cesium-dev-kit -- npx -y cesium-dev-kit-mcp` |
+| Cursor | [Add to Cursor](https://cursor.com/en/install-mcp?name=cesium-dev-kit&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImNlc2l1bS1kZXYta2l0LW1jcCJdfQ==)（等价 deeplink：`cursor://anysphere.cursor-deeplink/mcp/install?name=cesium-dev-kit&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImNlc2l1bS1kZXYta2l0LW1jcCJdfQ==`） |
+| VS Code / Copilot | `code --add-mcp '{"name":"cesium-dev-kit","command":"npx","args":["-y","cesium-dev-kit-mcp"]}'`，或打开 [Install in VS Code](https://insiders.vscode.dev/redirect/mcp/install?name=cesium-dev-kit&config=%7B%22name%22%3A%22cesium-dev-kit%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22cesium-dev-kit-mcp%22%5D%7D) |
+| Claude Desktop | 见下一节 `claude_desktop_config.json` |
+| 任意 MCP 客户端（JSON 配置） | `{"mcpServers":{"cesium-dev-kit":{"command":"npx","args":["-y","cesium-dev-kit-mcp"]}}}` |
+
+Cursor 也可以手动写 `~/.cursor/mcp.json`（或项目内 `.cursor/mcp.json`）：
+
+```json
+{
+  "mcpServers": {
+    "cesium-dev-kit": {
+      "command": "npx",
+      "args": ["-y", "cesium-dev-kit-mcp"]
+    }
+  }
+}
+```
+
+### 让新项目同时带上「规则 + MCP」
+
+只装 MCP，AI 只知道有哪些工具；再配一份规则文件，AI 才会稳定遵守本库的硬性约定（不把 kit 放进响应式状态、按需子路径、MCP 两步工作流等）。把仓库里的规则文件拷进你的项目即可：
+
+```bash
+mkdir -p .cursor/rules
+curl -fsSL https://raw.githubusercontent.com/dengxiaoning/cesium_dev_kit/main/.cursor/rules/cesium-dev-kit.mdc -o .cursor/rules/cesium-dev-kit.mdc
+```
+
+- Cursor 会自动加载 `.cursor/rules/cesium-dev-kit.mdc`（`alwaysApply: true`）。
+- 用 Codex / Claude Code / Copilot / Windsurf 的项目，把同一份内容保存为项目根目录的 `AGENTS.md` / `CLAUDE.md` / `.github/copilot-instructions.md` 即可。
+- 仓库根目录的 [`AGENTS.md`](../AGENTS.md) 是本仓库自己的 AI 协作指南（结构、命令、约定），可作为新项目改写模板。
+
 ## 接入 Claude Desktop
 
 在 `claude_desktop_config.json` 里加：
@@ -208,6 +250,40 @@ kit.twinScene.importScene(sceneJson)
   }
 }
 ```
+
+## 发布（维护者）
+
+### 发布 npm 包
+
+```bash
+cd mcp
+npm test        # 单测 + 协议冒烟
+npm publish     # 版本号必须比 npm 上的新；package.json 的 mcpName 会随包一起发布
+```
+
+### 发布到官方 MCP Registry（registry.modelcontextprotocol.io）
+
+`server.json` 的 `name` / `version` 必须与 `package.json` 的 `mcpName` / `version` 完全一致，且对应版本要先发布到 npm —— Registry 会回查 npm 包里是否带同样的 `mcpName`。改版本时两边要一起改。
+
+```bash
+# 1. 安装 mcp-publisher（一次性；Windows PowerShell）
+$arch = if ([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -eq "Arm64") { "arm64" } else { "amd64" }
+Invoke-WebRequest -Uri "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_windows_$arch.tar.gz" -OutFile "mcp-publisher.tar.gz"
+tar xf mcp-publisher.tar.gz mcp-publisher.exe
+
+# 2. 在 mcp/ 目录下校验、GitHub 登录并发布
+cd mcp
+mcp-publisher validate
+mcp-publisher login github
+mcp-publisher publish
+
+# 3. 验证收录
+curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.dengxiaoning/cesium-dev-kit"
+```
+
+### 发布到 Smithery
+
+仓库已带 [`smithery.yaml`](./smithery.yaml)（`startCommand` 声明 `npx -y cesium-dev-kit-mcp`，可选配置 `apiIndex`）。在 <https://smithery.ai/new> 连接 GitHub 仓库、base directory 填 `mcp`；若新版流程只接受 `runtime: "typescript"` 构建或同仓库不能选子目录，则改走 Local (MCPB Bundle) 发布本地 stdio 包。
 
 ## 开发
 

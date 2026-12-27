@@ -905,6 +905,8 @@ the assistant can work directly on the scene documents and performance reports y
 npx cesium-dev-kit-mcp
 ```
 
+One-click install: run `claude mcp add cesium-dev-kit -- npx -y cesium-dev-kit-mcp` in Claude Code, or use the Cursor / VS Code links in [mcp/README.md](./mcp/README.md). To bring both the rules and the MCP server into a new project, copy [`.cursor/rules/cesium-dev-kit.mdc`](./.cursor/rules/cesium-dev-kit.mdc) into it.
+
 | Tool | Input | Output |
 | --- | --- | --- |
 | `perf_report` | JSON from `kit.perf.report()` + `prescribe()` | Metrics table, symptom-vs-cause attribution, prescriptions ranked by value, each with the code to apply it |

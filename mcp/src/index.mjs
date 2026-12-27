@@ -202,7 +202,7 @@ function exampleMarkdown(index, name) {
   ].join('\n')
 }
 
-const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.7.0' })
+const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.7.1' })
 
 server.registerTool(
   'search',
