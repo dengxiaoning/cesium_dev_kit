@@ -44,3 +44,6 @@ src/utils/cesiumPluginsExtends/api
 
 research
 
+# 维护者本地的目录上架手册（提交文案 / 各目录步骤），不提交
+mcp/LISTINGS.md
+

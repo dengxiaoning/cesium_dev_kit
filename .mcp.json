@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cesium-dev-kit": {
+      "command": "npx",
+      "args": ["-y", "cesium-dev-kit-mcp"]
+    }
+  }
+}

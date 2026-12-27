@@ -872,7 +872,7 @@ kit.analysis.createProfileAnalysis({
 npx cesium-dev-kit-mcp
 ```
 
-编辑器里一键安装：Claude Code 执行 `claude mcp add cesium-dev-kit -- npx -y cesium-dev-kit-mcp`，Cursor / VS Code 用 [mcp/README.md](./mcp/README.md) 里的一键链接；新项目还能把 [`.cursor/rules/cesium-dev-kit.mdc`](./.cursor/rules/cesium-dev-kit.mdc) 拷进项目，同时带上「规则 + MCP」。
+编辑器里一键安装：Claude Code 执行 `claude mcp add cesium-dev-kit -- npx -y cesium-dev-kit-mcp`，Cursor / VS Code 用 [mcp/README.md](./mcp/README.md) 里的一键链接；新项目还能把 [`.cursor/rules/cesium-dev-kit.mdc`](./.cursor/rules/cesium-dev-kit.mdc) 拷进项目，同时带上「规则 + MCP」。官方 MCP Registry 已收录：[`io.github.dengxiaoning/cesium-dev-kit`](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.dengxiaoning%2Fcesium-dev-kit)（`npx -y cesium-dev-kit-mcp`）。
 
 | 工具 | 输入 | 输出 |
 | --- | --- | --- |

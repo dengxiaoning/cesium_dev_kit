@@ -905,7 +905,7 @@ the assistant can work directly on the scene documents and performance reports y
 npx cesium-dev-kit-mcp
 ```
 
-One-click install: run `claude mcp add cesium-dev-kit -- npx -y cesium-dev-kit-mcp` in Claude Code, or use the Cursor / VS Code links in [mcp/README.md](./mcp/README.md). To bring both the rules and the MCP server into a new project, copy [`.cursor/rules/cesium-dev-kit.mdc`](./.cursor/rules/cesium-dev-kit.mdc) into it.
+One-click install: run `claude mcp add cesium-dev-kit -- npx -y cesium-dev-kit-mcp` in Claude Code, or use the Cursor / VS Code links in [mcp/README.md](./mcp/README.md). To bring both the rules and the MCP server into a new project, copy [`.cursor/rules/cesium-dev-kit.mdc`](./.cursor/rules/cesium-dev-kit.mdc) into it. Listed on the official MCP Registry as [`io.github.dengxiaoning/cesium-dev-kit`](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.dengxiaoning%2Fcesium-dev-kit) (`npx -y cesium-dev-kit-mcp`).
 
 | Tool | Input | Output |
 | --- | --- | --- |

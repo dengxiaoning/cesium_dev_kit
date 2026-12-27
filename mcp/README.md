@@ -2,6 +2,9 @@
 
 让 AI 助手（Claude Desktop / Cursor / Copilot / 任意 MCP 客户端）既能**查** [cesium_dev_kit](https://github.com/dengxiaoning/cesium_dev_kit) 的 API，也能**读场景、改场景、诊断性能**。
 
+> 官方 MCP Registry 已收录：[`io.github.dengxiaoning/cesium-dev-kit`](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.dengxiaoning%2Fcesium-dev-kit)（v0.7.1）
+
+[`Official MCP Registry/cesium-dev-kit`](https://registry.modelcontextprotocol.io/?q=cesium-dev-kit)（v0.7.1）
 ## 安装与运行
 
 ```bash
@@ -284,6 +287,10 @@ curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.den
 ### 发布到 Smithery
 
 仓库已带 [`smithery.yaml`](./smithery.yaml)（`startCommand` 声明 `npx -y cesium-dev-kit-mcp`，可选配置 `apiIndex`）。在 <https://smithery.ai/new> 连接 GitHub 仓库、base directory 填 `mcp`；若新版流程只接受 `runtime: "typescript"` 构建或同仓库不能选子目录，则改走 Local (MCPB Bundle) 发布本地 stdio 包。
+
+### 上架到其他 MCP 目录
+
+官方 Registry 上架后，Glama、mcp.directory 等会自动同步；Smithery、Cursor Directory、mcp.so、PulseMCP、mcpservers.org 仍需手动提交。
 
 ## 开发
 

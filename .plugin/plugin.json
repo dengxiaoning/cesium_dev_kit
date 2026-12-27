@@ -1,0 +1,13 @@
+{
+  "name": "cesium-dev-kit",
+  "version": "0.7.1",
+  "description": "cesium_dev_kit 开发规则 + MCP server：让 AI 查 API、读写三维场景文档、诊断性能并生成地形编辑计划",
+  "author": {
+    "name": "dengxiaoning",
+    "url": "https://github.com/dengxiaoning"
+  },
+  "homepage": "https://dengxiaoning.github.io/cesium_dev_kit/",
+  "repository": "https://github.com/dengxiaoning/cesium_dev_kit",
+  "license": "MIT",
+  "keywords": ["cesium", "3d", "gis", "digital-twin", "mcp", "terrain", "cesium-dev-kit"]
+}
