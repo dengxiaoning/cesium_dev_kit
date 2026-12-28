@@ -8,6 +8,8 @@
  * 4. docs/robots.txt             允许搜索引擎与 AI 爬虫
  * 5. docs/llms.txt + docs/llms/  给 AI 助手读的 Markdown 版 API
  * 6. docs/api-index.json         机器可读的 API / 示例索引
+ * 7. docs/.well-known/ai-catalog.json + docs/mcp/server-card.json
+ *                                给 AI 目录（PulseMCP 等）的 AI Catalog 与 MCP Server Card
  *
  * 依赖上一步 `typedoc --json docs/_api.json` 的产物；缺失时会跳过 5/6，
  * 其余部分仍然生成，方便单独调试。
@@ -736,6 +738,76 @@ function writeApiIndex(api, examples) {
   fs.writeFileSync(path.join(DOCS, 'api-index.json'), JSON.stringify(data, null, 2), 'utf8')
 }
 
+/* ============================ AI Catalog / MCP Server Card ============================ */
+
+/**
+ * 给 AI 目录（PulseMCP 等）读取的两个发现文件：
+ * - docs/.well-known/ai-catalog.json  AI Catalog：specVersion 取 MCP Server Card 扩展示例的 "1.0"，
+ *                                     条目类型 application/mcp-server-card+json，url 指向下面的卡片
+ * - docs/mcp/server-card.json         MCP Server Card（SEP-2127）：只描述身份与仓库；
+ *                                     本包是本地 stdio（npx）包，没有远程 endpoint，因此不写 remotes，
+ *                                     安装方式放在 _meta 里
+ * 版本号读取 mcp/package.json，随文档站构建自动更新。
+ */
+function writeAiCatalog() {
+  const mcpPkgPath = path.join(ROOT, 'mcp/package.json')
+  if (!fs.existsSync(mcpPkgPath)) {
+    console.warn('[gen-site-extras] 未找到 mcp/package.json，跳过 ai-catalog.json / server-card.json')
+    return null
+  }
+  const mcpPkg = JSON.parse(fs.readFileSync(mcpPkgPath, 'utf8'))
+  const registryName = mcpPkg.mcpName || 'io.github.dengxiaoning/cesium-dev-kit'
+  const description =
+    'Look up cesium_dev_kit APIs, edit twin-scene docs, diagnose performance, and plan terrain edits.'
+  const card = {
+    $schema: 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
+    name: registryName,
+    title: 'cesium_dev_kit MCP',
+    description,
+    version: mcpPkg.version,
+    websiteUrl: `${BASE_URL}/`,
+    repository: {
+      url: REPO_URL,
+      source: 'github',
+      subfolder: 'mcp'
+    },
+    _meta: {
+      [registryName]: {
+        registry: registryName,
+        npm: mcpPkg.name,
+        transport: 'stdio',
+        command: 'npx',
+        args: ['-y', mcpPkg.name],
+        optionalEnv: ['CESIUM_DEV_KIT_API_INDEX']
+      }
+    }
+  }
+  const catalog = {
+    specVersion: '1.0',
+    host: {
+      displayName: 'cesium_dev_kit',
+      documentationUrl: `${BASE_URL}/llms.txt`
+    },
+    entries: [
+      {
+        identifier: 'urn:air:dengxiaoning.github.io:mcp:cesium-dev-kit',
+        displayName: 'cesium_dev_kit MCP',
+        description,
+        tags: ['cesium', '3d', 'gis', 'digital-twin', 'terrain', 'mcp'],
+        version: mcpPkg.version,
+        updatedAt: new Date().toISOString(),
+        type: 'application/mcp-server-card+json',
+        url: `${BASE_URL}/mcp/server-card.json`
+      }
+    ]
+  }
+  ensureDir(path.join(DOCS, '.well-known'))
+  ensureDir(path.join(DOCS, 'mcp'))
+  fs.writeFileSync(path.join(DOCS, '.well-known', 'ai-catalog.json'), `${JSON.stringify(catalog, null, 2)}\n`, 'utf8')
+  fs.writeFileSync(path.join(DOCS, 'mcp', 'server-card.json'), `${JSON.stringify(card, null, 2)}\n`, 'utf8')
+  return catalog
+}
+
 /* ============================ 主流程 ============================ */
 
 function main() {
@@ -762,12 +834,15 @@ function main() {
   const urlCount = writeSitemap()
   writeRobots()
   writeVersions()
+  const catalog = writeAiCatalog()
 
   // 原始 TypeDoc JSON 体积大且不适合直接发布，生成完紧凑索引后删除
   if (fs.existsSync(API_JSON)) fs.rmSync(API_JSON, { force: true })
 
   console.log(
-    `[gen-site-extras] ${examples.length} 个示例页 / ${api ? api.classes.length : 0} 个类 / ${urlCount} 条 sitemap`
+    `[gen-site-extras] ${examples.length} 个示例页 / ${api ? api.classes.length : 0} 个类 / ${urlCount} 条 sitemap${
+      catalog ? ` / AI Catalog ${catalog.entries.length} 条` : ''
+    }`
   )
 }
 

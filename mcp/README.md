@@ -284,13 +284,13 @@ mcp-publisher publish
 curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.dengxiaoning/cesium-dev-kit"
 ```
 
-### 发布到 Smithery
+### 关于 Smithery
 
-仓库已带 [`smithery.yaml`](./smithery.yaml)（`startCommand` 声明 `npx -y cesium-dev-kit-mcp`，可选配置 `apiIndex`）。在 <https://smithery.ai/new> 连接 GitHub 仓库、base directory 填 `mcp`；若新版流程只接受 `runtime: "typescript"` 构建或同仓库不能选子目录，则改走 Local (MCPB Bundle) 发布本地 stdio 包。
+Smithery 自 2026-10-31 起关闭了 MCP 代理、托管身份、账号、API 与 CLI / SDK，仅保留由 Arcade.dev 提供支持的公共目录（smithery.ai），不再接受自助发布，无需为它准备或提交配置。
 
 ### 上架到其他 MCP 目录
 
-官方 Registry 上架后，Glama、mcp.directory 等会自动同步；Smithery、Cursor Directory、mcp.so、PulseMCP、mcpservers.org 仍需手动提交。
+官方 Registry 上架后，Glama、mcp.directory 等目录会自动同步收录；PulseMCP 改为提交 AI Catalog URL，文档站构建已在 `https://dengxiaoning.github.io/cesium_dev_kit/.well-known/ai-catalog.json`（指向 `/mcp/server-card.json`）生成目录文件，在 <https://www.pulsemcp.com/submit> 提交该 URL 即可；Cursor Directory、mcpservers.org 仍需按各站表单手动提交；mcp.so 已改为付费上架，可选。
 
 ## 开发
 

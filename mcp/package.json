@@ -11,7 +11,6 @@
     "src",
     "assets",
     "server.json",
-    "smithery.yaml",
     "README.md"
   ],
   "scripts": {
