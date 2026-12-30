@@ -103,6 +103,24 @@ it('传入中间列时按左-中-右三列三角化，中间顶点高程生效',
     expect(zs.some((v) => Math.abs(v - 1007.3) < 1e-3)).toBe(true)
   })
 
+it('对数深度对齐 Cesium：顶点着色器减掉相机 near，且渲染前同步 camera.near', () => {
+    const layer = makeLayer()
+    layer.setRoad('rn', { points: base, width: 12 })
+    const material = (layer as any).roads.get('rn').mesh.material
+    const shader: any = {
+      uniforms: {},
+      vertexShader: '#include <common>\n#include <logdepthbuf_vertex>'
+    }
+    material.onBeforeCompile(shader)
+    // three 的 logdepth 默认写 1+w，Cesium 是 w-near+1；不把 near 减掉会差约 1m，路面被模型盖住
+    expect(shader.vertexShader).toContain('uCameraNear')
+    expect(shader.vertexShader).toContain('vFragDepth - uCameraNear')
+    const fakeRenderer = {
+      getContext: () => ({ drawingBufferWidth: 1280, drawingBufferHeight: 720 })
+    }
+    ;(layer as any)._syncRoadUniforms(fakeRenderer, null, { near: 0.25 }, null, material)
+    expect(material.userData.roadUniforms.uCameraNear.value).toBe(0.25)
+  })
 })
 
 describe('RoadThreeLayer.updateVehiclePath 原地替换路径', () => {

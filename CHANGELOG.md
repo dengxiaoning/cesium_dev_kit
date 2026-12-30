@@ -6,6 +6,17 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.17.1 - 2026-12-30
+
+### 修复（Fixed）
+
+- Road：修复控制点拖拽异常中断后相机输入残留锁定（新增 blur / pointercancel / visibilitychange / Esc 与 watchdog 兜底，并公开 `releaseCameraLock()` / `abortDrag()`）；混合贴地拖拽按坐标缓存模型 / 地形采样，只重采受影响段，并提供 `mixed.dragPreview` 拖拽预览降采样与松手全质量重建；混合拾取缝隙探针只使用地形高程，避免高架模型平台把合法地形误判成缝隙底，新增 `mixed.gapFloorPick` 开关；`beginInsertPoint(id)` 改为返回 `boolean`，道路缺失 / 被融合锁定时返回 `false` 且不注册监听（#119）。
+- Road：混合贴地（mixed）自动采样加入可通行过滤，门楼屋顶、栏杆、树冠这类窄且高出地面的模型表面不再被当成路面爬升——新增 `maxModelHeightDiff`、`platformCheck`、`minPlatformRun`、`maxPlatformSlope` 与 `acceptModelSample` 回调配置，中心线与边线采样共用同一套过滤（#118）。
+- TerrainEdit：修复粗基准异步重采完成时把整块编辑区域覆盖回原始地形的问题（重采改在副本上进行，期间可正常涂抹；若已经有编辑掩膜 / 撤销历史，或采样期间用户已经编辑 / 正在拖动 / 撤销，则丢弃本次重采结果，不再出现「平滑等任意一笔后整区突然变回未编辑地面」）。
+- TerrainEdit：修复环形 / 回旋笔触留下的黑色穿孔（编辑掩膜对笔迹围住的内部孔洞做填充，裁剪只保留完整外轮廓）、编辑区外与边界容差处误画红圈（范围外收起笔刷光标、拾取交点限制在格网范围内）、以及陡壁处笔刷圈被逐点高度拉成竖线 / 漂移（所有模式统一画成过落点的水平圆盘）。
+- TerrainEdit：多区域材质与手绘区域按 `regionId` 隔离，非活动区域的只读视图同步渲染各自的底部 / 边坑材质与手绘；材质 API 新增可选 `regionId` 参数；`exportAll()` / `importData()`（v2）持久化每块区域的材质与手绘并兼容 v1 旧快照；异步材质加载加入代次令牌，切区 / 删区 / 清空后迟到结果不再串区；切区不再把上一块的贴图 / 手绘 / 遮罩带过去（#117）。
+- TerrainEdit：地形高度采样增加总时限（8s），`sampleTerrainMostDetailed` / `sampleTerrain` 长时间不返回时退到渲染高度兜底并让 `setArea` 正常完成，再由后台重采补准；示例页进入时先把镜头对准默认编辑区，不再等地形加载和 600 段采样结束后才定位。
+
 ## 1.17.0 - 2026-12-27
 
 ### 新增 / 变更（Added / Changed）

@@ -73,13 +73,16 @@ kit.road.select(roadId)      // 选中后出现控制点手柄
 
 - 拖杆子端部（透明粗拾取体）：改该点的切线方向与长度，相邻两段平滑跟随；
 - 拖十字臂：改该点弧度 `curve`（0 尖角 / 1 默认平滑），`kit.road.setPointCurve(id, index, 0.4)` 等价；
-- 想加弯道：`kit.road.beginInsertPoint(id)` 后点地面，在最近段插入控制点；
+- 想加弯道：`kit.road.beginInsertPoint(id)` 后点地面，在最近段插入控制点；该接口返回 `boolean`，道路不存在或已被融合关系锁定时返回 `false` 且不注册点击监听（不会静默进入假「插入中」状态）；
+- 拖拽手柄结束后会自动恢复相机输入；异常中断（画布外松手、窗口失焦 `blur`、`pointercancel`、`visibilitychange` 隐藏、按 `Esc`、30 秒无指针事件 watchdog）会中止拖拽、还原拖拽前的控制点并解锁相机。宿主也可主动调用 `kit.road.releaseCameraLock()`（只解锁相机，幂等）或 `kit.road.abortDrag()`（终止拖拽并还原几何，返回是否确实中止了拖拽）；
 - 控制点圆点、十字臂、切线杆端点与方向箭头都对齐到**实际渲染中心线的最终高程**：地形台阶 / 立面缝隙处路面被修复抬高后，手柄仍贴在路面高程面上，不会按裸地形采样高度飘在立面或坡脚；
 - 几何调完了：`kit.road.setHandlesVisible(false)` 收起手柄，选中态仍保留。
 
 ```ts
 kit.road.setActivePoint(3)        // 只展开第 4 个点的切线杆
 kit.road.setHandlesVisible(false) // 隐藏控制点，只看成品路面
+kit.road.abortDrag()              // 异常中断兜底：终止拖拽并还原
+kit.road.releaseCameraLock()      // 异常中断兜底：只恢复相机输入
 ```
 
 ## 用法三：宽度、材质、贴图与 UV
@@ -357,7 +360,14 @@ kit.road.startDraw({
     modelId: 'foundation-test-model', // 可选：只把该模型当贴合目标
     blendMeters: 3,         // 模型 ↔ 地面切换的过渡距离（米），0 为硬切换
     maxBlendStep: 1.5,      // 过渡带允许的最大高差（米），超过则硬切并告警
-    fallback: 'terrain'     // 未命中模型时兜底表面：'terrain' | 'ground'
+    fallback: 'terrain',    // 未命中模型时兜底表面：'terrain' | 'ground'
+    platformCheck: true,    // 默认开启：只把连续平缓的平台当可通行路面（过滤屋顶 / 栏杆 / 树冠 / 窄构件）
+    minPlatformRun: 6,      // 平台连续段最小沿路长度（米），0 表示不限制
+    maxPlatformSlope: 0.5,  // 平台表面允许的最大坡度（高差 / 水平距离，0.5 ≈ 26.6°）
+    maxModelHeightDiff: Infinity, // 可选：模型与地面高差上限（米），超过按地面处理；默认不按高差一刀切
+    acceptModelSample: (ctx) => undefined, // 可选：自定义过滤规则，false 丢弃 / true 直接采用 / undefined 走内置判定
+    gapFloorPick: true,     // 可选：混合拾取落点是否过滤立面缝隙底，false 可关闭
+    dragPreview: false      // 可选：true 或 { sampleStride: 2 } 开启拖拽预览降采样，松手后仍全质量重建
   }
 })
 
@@ -379,6 +389,15 @@ const samples = kit.road.getClampSamples(roadId)
   落差超过 `maxBlendStep` 的地方自动硬切，避免把路面拉成斜坡；硬切发生在模型轮廓外侧，表现为一次
   满宽连续的陡降 / 竖直折降，若想要缓坡，除了调大 `blendMeters` / `maxBlendStep`，也可以把模型边缘做成放坡；
 - 模型异步高精度采样完成前先按地表兜底，采样完成后自动重烘；
+- **可通行过滤（屋顶 / 栏杆 / 树冠 / 窄构件）**：`auto` 采样点不再「模型 provider 命中即采用」。
+  中心线与左右边线探到的模型命中必须通过内置判定：① 自定义回调 `acceptModelSample`（`false` 丢弃、
+  `true` 跳过内置判定、`undefined` 走内置判定，上下文含 `index / lng / lat / height / terrainHeight /
+  heightDiff / desired / source`）；② 高差阈值 `maxModelHeightDiff`（默认 `Infinity` 不按高差一刀切）；
+  ③ 平台判定（`platformCheck` 默认开启）：命中点四周 ±d（路宽 1/4，限制 1.5~4 m）采 4 个模型探针，
+  至少 3 个命中且彼此高差在 `maxPlatformSlope` 允许范围内，同时沿路连续段长度不少于
+  `minPlatformRun`（默认 6 m，横断面会抽检多个站位多数表决）；不满足时该点回退地面并在告警里说明。
+  这样门楼屋顶、栏杆顶、树冠等高出地面又窄 / 陡的模型面不会被当成路面把整条路拉上爬坡；显式
+  `clamp: 'model'` 的控制点不受该过滤影响。需要恢复旧的「命中即模型」行为可设 `platformCheck: false`；
 - **相交物体之间的立面缝隙**：编辑地形与模型、模型与模型相交处常留窄缝，缝底落在近垂直立面上而不是顶面。
   道路沿线采样 / 落点拾取会识别「两侧都明显更高且坡度很陡」的缝隙底部：除了逐点多方向探针
   （0.6 m ~ 5 m 半径），还会沿道路高程序列做剖面识别（两侧 10 m 内更高、跨度不超过 18 m 的 V 形凹陷，
@@ -386,6 +405,12 @@ const samples = kit.road.getClampSamples(roadId)
   不再取缝底高程，路带（中心线 + 左右边线）也就不会在缝里折成 90°；`setSurfacePicker` 返回缝底点时
   会视为本次取点失败。近垂直立面命中只对**独立模型**（没有与其它模型 / 地形相交）保留，相交模型的
   立面命中在射线拾取时会被跳过；单侧更高的普通陡坎 / 独立模型侧壁仍保持沿立面变陡的旧行为；
+  **混合贴地（`clamp: 'mixed'`）下缝隙探针只使用地形 / 地面高程**，高架桥面等模型平台不会把桥边 / 桥下
+  合法地形误判成缝底；若宿主场景仍有误判，可设 `mixed.gapFloorPick: false` 关闭该过滤；
+- **混合贴地拖拽性能**：拖拽控制点期间按坐标缓存模型 / 地形 provider 结果，只重采受影响控制点相邻段，
+  未变动段落直接复用；默认拖拽期仍按完整站点采样以保证贴合精度，如需进一步降低 provider 调用频率，
+  可设 `mixed.dragPreview: true`（默认步长 2）或 `{ sampleStride: n }` 做拖拽预览降采样；松手后缓存清空，
+  仍会按完整精度重新采样一次并重建路面；
 - 示例页 `roadTerrain` 里提供了 `addFoundationModel()` 测试辅助，会把
   `public/static/data/model/foundation.glb` 放到初始编辑区中心，方便直接验证贴模型 / 混合贴地。
 
@@ -409,7 +434,10 @@ const samples = kit.road.getClampSamples(roadId)
   并在采样完成后重新 `refreshSurface()`；混合贴地可用 `getClampSamples(roadId)` 看每个点实际来源是
   `model` 还是 `terrain`，判断是否命中模型。
 - **混合贴地一半贴模型一半还是地面**：`mode: 'by-point'` 时检查控制点是否标了 `clamp: 'model'`；
-  `model-first` 时检查 `mixed.modelId` 是否和场景里模型实体 id 一致，以及模型是否在采样时可见。
+  `model-first` 时检查 `mixed.modelId` 是否和场景里模型实体 id 一致，以及模型是否在采样时可见；
+  若模型段高出地面较多却被当成地面，多半是没通过平台判定（模型过窄 / 过陡 / 连续段太短）——
+  看 `getClampSamples(roadId)` 的来源，确认确实需要贴上去时调小 `minPlatformRun` / 调大
+  `maxPlatformSlope`，或用 `acceptModelSample` 单独放行该区域。
 
 ## 完整示例
 

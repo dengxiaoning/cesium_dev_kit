@@ -69,6 +69,10 @@ export interface EditMaskBuffers {
   moved?: Uint8Array
   /** 上面 `moved` 的包围范围 */
   movedRange?: EditMaskRange | null
+  /** 填掉内部孔洞后的有效格（1 = 参与渲染），每次按 `moved` 重算 */
+  filled?: Uint8Array
+  /** 孔洞填充用的栈缓冲 */
+  holeStack?: Int32Array
 }
 
 /** 格坐标范围（含端点） */
@@ -423,13 +427,60 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
 
   const editedRange: EditMaskRange | null =
     mR1 < 0 ? null : { minR: mR0, maxR: mR1, minC: mC0, maxC: mC1 }
+  // 环形 / 回旋笔触会把中间没刷过的格完全围住。裁剪多边形不支持带洞外环
+  // （Cesium ClippingPolygon 只认外环，多个环取并集），如果只按「被刷动过的格」
+  // 生成掩膜，外环会被实心裁掉，而中间没有网格覆盖 → 屏幕上就是一块透出星空的
+  // 黑色穿孔。这里从格网边界对未刷格做一次洪泛，把**被笔迹完全包围**的未刷格
+  // 也并入有效编辑区；真正和格网外相连的未编辑区域不受影响。
+  const filled =
+    reuse && reuse.filled && reuse.filled.length === cellCount
+      ? reuse.filled
+      : new Uint8Array(cellCount)
+  const holeStack =
+    reuse && reuse.holeStack && reuse.holeStack.length >= cellCount
+      ? reuse.holeStack
+      : new Int32Array(cellCount)
+  filled.set(movedCells)
+  if (editedRange) {
+    let sp = 0
+    const pushOutside = (ci: number) => {
+      if (filled[ci] === 0) {
+        filled[ci] = 2
+        holeStack[sp++] = ci
+      }
+    }
+    for (let c = 0; c < segments; c++) {
+      pushOutside(c)
+      pushOutside((segments - 1) * segments + c)
+    }
+    for (let r = 0; r < segments; r++) {
+      pushOutside(r * segments)
+      pushOutside(r * segments + segments - 1)
+    }
+    while (sp > 0) {
+      const ci = holeStack[--sp]
+      const r = (ci / segments) | 0
+      const c = ci - r * segments
+      if (r > 0) pushOutside(ci - segments)
+      if (r < segments - 1) pushOutside(ci + segments)
+      if (c > 0) pushOutside(ci - 1)
+      if (c < segments - 1) pushOutside(ci + 1)
+    }
+    for (let i = 0; i < cellCount; i++) {
+      const v = filled[i]
+      // 2 = 从边界可达的外部未刷格；0 = 被笔迹围住的内部孔洞
+      filled[i] = v === 0 ? 1 : v === 2 ? 0 : 1
+    }
+  }
   const buffers: EditMaskBuffers = {
     alpha,
     cells,
     clipCells,
     dist,
     moved: movedCells,
-    movedRange: editedRange
+    movedRange: editedRange,
+    filled,
+    holeStack
   }
 
   if (!editedRange) {
@@ -470,12 +521,12 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
     }
   }
 
-  // 种下距离场的 0：四个角都被刷动过的格
+  // 种下距离场的 0：四个角都在有效编辑区（原笔迹或内部填充）里的格
   for (let r = cRow0; r <= cRow1; r++) {
     const line = r * stride
     const cellLine = r * segments
     for (let c = cCol0; c <= cCol1; c++) {
-      if (!movedCells[cellLine + c]) continue
+      if (!filled[cellLine + c]) continue
       const i = line + c
       dist[i] = 0
       dist[i + 1] = 0

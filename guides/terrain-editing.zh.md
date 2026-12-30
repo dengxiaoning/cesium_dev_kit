@@ -191,7 +191,7 @@ kit.terrainEdit.clearSurfacePatches() // 全部清掉，回到原始影像
 远处的淡出是自动的——一像素跨过的贴图块小于 2 块时，颜色会渐变到这张图的平均色，
 避免摩尔纹织出一层「网格布」；近处纹理保持清晰。
 
-`tileSize: 0` 表示把整张图拉伸铺满区域外接矩形，适合一张航拍图盖住整片开挖区。
+`tileSize: 0` 表示**不重复**：整张图直接铺满整个区域的外接矩形，适合航拍图 / 整块作业面贴图，不会出现一小块一小块的重复拼接。
 手绘是烘焙进地表贴图的硬边，要过渡就在边缘再叠一块 `opacity: 0.5` 的。
 
 几个边界得说清楚：底部 / 边坑材质只用到顶点位置和法线，**关掉影像贴图（顶点着色模式）也照样生效**；
@@ -200,6 +200,20 @@ kit.terrainEdit.clearSurfacePatches() // 全部清掉，回到原始影像
 活动区域与非活动区域的只读视图一起生效；重新打开会重新取图，多区域下已缓存的区域继续复用缓存，关闭期间新增的区域也会恢复影像贴图；
 手绘区域画完后重新刷地形也会保留（重新采样影像后自动重烘焙），但 `clear()` 会一起清掉；
 快照只记 URL 来源的贴图，本地 `File` 来源的在 `importData()` 后需要重新上传。
+
+多区域下材质与手绘**按区域隔离**：`setFloorMaterial` / `setWallMaterial` / `addSurfacePatch` /
+`removeSurfacePatch` / `clearSurfacePatches` / `getSurfacePatches` / `clearSurfaceMaterials` 都多了一个可选参数
+`regionId`（缺省为当前活动区域）。非活动区域的材质 / 手绘会画在它自己的只读视图上，与活动区域互不串扰；
+`exportAll()` 的快照会带上每块区域的 `materials`（同样只记 URL），`importData()` 还原区域后逐区恢复材质与手绘；
+老的单块 v1 快照与不含 `materials` 的旧 v2 快照原样兼容。异步加载的材质贴图带代次令牌保护：快速重复设置、
+切区、删区或 `clear()` 后，迟到的结果会被丢弃，不会覆盖其他区域。
+
+```ts
+// 给非活动区域单独换材质 / 手绘（不影响当前正在编辑的区域）
+await kit.terrainEdit.setFloorMaterial('/textures/gravel.jpg', { tileSize: 8 }, 'region-1')
+await kit.terrainEdit.addSurfacePatch({ positions: polygon, map: '/textures/sand.jpg' }, 'region-1')
+const patches = kit.terrainEdit.getSurfacePatches('region-1')
+```
 
 `segments = 160` 的导出数据约 277KB（两份 161×161 Float32 base64），gzip 约 180KB。
 要更小就降 `segments`，或自己把 `grid.current` 量化成 Int16 / GeoTIFF。

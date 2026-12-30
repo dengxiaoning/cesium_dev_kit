@@ -210,7 +210,12 @@ export type {
   RoadSurfaceMaterial,
   RoadSurfaceSample,
   RoadMixedClampConfig,
+  RoadMixedDragPreviewConfig,
   RoadMixedClampMode,
+  RoadModelSampleFilter,
+  RoadModelSampleFilterContext,
+  RoadPlatformRunFilterResult,
+  RoadMixedSampleContext,
   RoadPointClamp,
   RoadClampSampleInfo,
   VehicleBindConfig,
@@ -247,7 +252,14 @@ export {
   resolveSampleSegmentIndex,
   resolveMixedDesiredSources,
   resolveMixedSamples,
-  blendMixedSources
+  filterModelPlatformRuns,
+  getMixedFilterCallbackId,
+  blendMixedSources,
+  ROAD_MIXED_DEFAULT_BLEND_METERS,
+  ROAD_MIXED_DEFAULT_MAX_BLEND_STEP,
+  ROAD_MIXED_DEFAULT_FLAT_TOLERANCE,
+  ROAD_MIXED_DEFAULT_MIN_PLATFORM_RUN,
+  ROAD_MIXED_DEFAULT_MAX_PLATFORM_SLOPE
 } from './libs/Road'
 export {
   compareEarthwork,

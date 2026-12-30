@@ -69,6 +69,9 @@ import {
   resolveSampleSegmentIndex,
   resolveMixedDesiredSources,
   resolveMixedSamples,
+  filterModelPlatformRuns,
+  getMixedFilterCallbackId,
+  ROAD_MIXED_DEFAULT_FLAT_TOLERANCE,
   blendMixedSources
 } from './road/roadCore'
 import type {
@@ -77,6 +80,7 @@ import type {
   NormalizedRoadMixedClampConfig,
   RoadSampleSegmentInfo,
   RoadMixedResolution,
+  RoadMixedSampleContext,
   RoadMixedBlendResult
 } from './road/roadCore'
 import { resolveRoamingOrientation } from './roaming'
@@ -132,6 +136,10 @@ export {
 const PREVIEW_ENTITY_ID = '__road-preview'
 /** 地表变更后重烘路面的合并窗口（毫秒）：地形连续涂抹时只做一次 */
 const SURFACE_REFRESH_DEBOUNCE_MS = 120
+/** 手柄拖拽 watchdog（毫秒）：超过该时间没有指针事件就自动中止拖拽并释放相机，防止 pointerup 丢失后卡死 */
+const ROAD_DRAG_WATCHDOG_MS = 30000
+/** 混合贴地拖拽预览默认降采样步长（`mixed.dragPreview: true` 时使用） */
+const ROAD_MIXED_DRAG_PREVIEW_STRIDE = 2
 /** 尖刺过滤：左右邻点本身的高差上限（米），超过说明地形真在陡变，不参与中值回正 */
 const ROAD_SPIKE_NEIGHBOR_TOLERANCE = 60
 /** 尖刺过滤：单点偏离左右邻点均值多少米就判定为孤立尖刺（米） */
@@ -402,10 +410,25 @@ export interface RoadInstance {
   rotateRoad(id: string, angleDeg: number): void
   /** 在第 index 与 index+1 控制点之间插入中点 */
   insertMidpoint(id: string, index: number): void
-  /** 进入「点击地面加点」拾取态：左键点击地面，在最近段插入新控制点 */
-  beginInsertPoint(id: string): void
+  /**
+   * 进入「点击地面加点」拾取态：左键点击地面，在最近段插入新控制点。
+   * @param id - 道路 id
+   * @returns 是否成功进入拾取态；道路不存在或已被融合关系锁定时返回 `false`（不会注册点击监听）
+   */
+  beginInsertPoint(id: string): boolean
   /** 退出「点击地面加点」拾取态 */
   cancelInsertPoint(): void
+  /**
+   * 立即释放控制点拖拽期间锁定的相机输入（异常中断兜底，幂等）。
+   * 仅恢复 `screenSpaceCameraController` 的输入开关；如需同时终止进行中的拖拽请调用 {@link abortDrag}。
+   */
+  releaseCameraLock(): void
+  /**
+   * 中止当前控制点拖拽：取消待执行合并帧，还原拖拽前的控制点几何，恢复相机输入与光标并清理 watchdog。
+   * 没有进行中的拖拽时也会释放相机锁。
+   * @returns 是否确实中止了一个进行中的拖拽
+   */
+  abortDrag(): boolean
   /** 设置某控制点弧度（0~1，0 尖角 / 1 默认平滑）；仅改该点相邻段弯曲度 */
   setPointCurve(id: string, index: number, curve: number): void
   /**
@@ -667,6 +690,12 @@ export function createRoadModule(): RoadConstructor {
     private _surfaceVersion = 0
     /** 模型是否「独立」（不与其它模型/地形相交）的缓存，version 不一致即重算 */
     private _modelStandaloneCache = new WeakMap<object, { version: number; standalone: boolean }>()
+    /**
+     * `_modelMayHitAt` 包围球粗筛缓存：包围球 -> 球心高程。
+     * 粗筛必须把查询点放到与球心同高的位置再比距离：模型常架在几百上千米的地形上，
+     * 用默认 height=0（椭球面）的 Cartesian3 去比会永远落在包围球外，把整个模型判成「不命中」。
+     */
+    private _modelMayHitSphereCache = new WeakMap<object, { center: any; radius: number; height: number }>()
     // 地表变更后的重烘合并：地形一笔笔改时，别每次事件都全体重建
     private _surfaceRefreshTimer: any = null
     private _surfaceRefreshAll = false
@@ -739,8 +768,26 @@ export function createRoadModule(): RoadConstructor {
     private _dragRenderRoadId: string | null = null
     /** 拖拽中手柄需要重建（与路面重渲染合并到同一帧，避免一次 pointermove 重建两遍） */
     private _dragHandlesDirty = false
+    /** 拖拽开始前的控制点快照：abortDrag / blur / pointercancel / watchdog 时用于还原几何 */
+    private _dragSnapshot: { roadId: string; points: RoadLngLat[] } | null = null
+    /** 拖拽 watchdog 定时器：长时间无指针事件自动中止，避免相机锁残留 */
+    private _dragWatchdogTimer: any = null
     /** 拖拽期间被锁定的相机输入原始值，松开时还原 */
     private _cameraLock: Array<[string, boolean]> | null = null
+    /** 拖拽窗口级兜底监听（blur / pointercancel / visibilitychange / Escape） */
+    private _onWindowBlur: (() => void) | null = null
+    private _onPointerCancel: ((ev: any) => void) | null = null
+    private _onVisibilityChange: (() => void) | null = null
+    private _onKeyDown: ((ev: any) => void) | null = null
+    /**
+     * 拖拽期的模型 / 地形采样缓存：只覆盖一次拖拽会话，按坐标复用 provider 结果，
+     * 避免每帧对未受影响的路段重复调用宿主 provider；松手 / 中止即清空，
+     * 松手后的完整重建仍会重新采样（保证最终结果与 provider 当前状态一致）。
+     */
+    private _dragSampleCache: {
+      model: Map<string, RoadSurfaceSample | null | undefined>
+      terrain: Map<string, number | undefined>
+    } | null = null
     /** 当前显示切线杆的控制点索引 */
     private _activeIndex: number | null = null
     /** 控制点手柄是否可见（几何调整完成后可收起） */
@@ -821,7 +868,11 @@ export function createRoadModule(): RoadConstructor {
       this._handler = handler
 
       handler.setInputAction((movement: any) => {
-        const point = this._pickLngLat(movement.position, this._pendingSurface?.clamp)
+        const point = this._pickLngLat(
+          movement.position,
+          this._pendingSurface?.clamp,
+          this._pendingSurface?.mixed
+        )
         if (!point) return
         const last = this._draftPoints[this._draftPoints.length - 1]
         if (last && this._samePoint(last, point)) return
@@ -830,7 +881,11 @@ export function createRoadModule(): RoadConstructor {
       }, Cesium.ScreenSpaceEventType.LEFT_CLICK)
 
       handler.setInputAction((movement: any) => {
-        this._floating = this._pickLngLat(movement.endPosition, this._pendingSurface?.clamp)
+        this._floating = this._pickLngLat(
+          movement.endPosition,
+          this._pendingSurface?.clamp,
+          this._pendingSurface?.mixed
+        )
         this._refreshPreview()
       }, Cesium.ScreenSpaceEventType.MOUSE_MOVE)
 
@@ -846,14 +901,12 @@ export function createRoadModule(): RoadConstructor {
 
     private _endDraw(commit: boolean): void {
       if (commit) this._commitDraft()
+      // 绘制期间若曾接管过相机输入 / 手柄拖拽态，结束绘制时一并释放，避免右键 / 左键拖动地图失效
+      this._abortDragInternal()
       this._destroyHandler()
       this._removePreview()
       this._draftPoints = []
       this._floating = null
-      // 绘制期间若曾接管过相机输入 / 手柄拖拽态，结束绘制时一并释放，避免右键 / 左键拖动地图失效
-      this._nativeDrag = false
-      this._drag = null
-      this._setCameraInputs(true)
     }
 
     private _destroyHandler(): void {
@@ -896,6 +949,7 @@ export function createRoadModule(): RoadConstructor {
 
     select(id?: string | null): void {
       this._assertAlive()
+      if (this._drag) this._abortDragInternal()
       this._selectedId = id ?? null
       const road = this._selectedId ? (this.getRoad(this._selectedId) ?? null) : null
       // 选中后默认展开首个控制点的切线杆；无选中则收起
@@ -959,7 +1013,7 @@ export function createRoadModule(): RoadConstructor {
       this._afterGeometryChange(road)
     }
 
-    beginInsertPoint(id: string): void {
+    beginInsertPoint(id: string): boolean {
       this._assertAlive()
       if (!this._viewer || !this._Cesium) {
         throw new CesiumDevKitError(
@@ -968,8 +1022,15 @@ export function createRoadModule(): RoadConstructor {
         )
       }
       const road = this._roads.get(id)
-      if (!road) return
-      if (this._isRoadFusionLocked(road)) return
+      if (!road) {
+        this.cancelInsertPoint()
+        return false
+      }
+      if (this._isRoadFusionLocked(road)) {
+        // 融合锁定的道路不允许插入控制点：明确失败并清掉旧的拾取态，避免 UI 误以为已进入插入模式
+        this.cancelInsertPoint()
+        return false
+      }
       // 与绘制态、旧拾取态互斥
       this._endDraw(false)
       this._destroyInsertHandler()
@@ -978,7 +1039,7 @@ export function createRoadModule(): RoadConstructor {
       const Cesium = this._Cesium
       const handler = new Cesium.ScreenSpaceEventHandler(this._viewer.scene.canvas)
       handler.setInputAction((movement: any) => {
-        const point = this._pickLngLat(movement.position, road.surface.clamp)
+        const point = this._pickLngLat(movement.position, road.surface.clamp, road.surface.mixed)
         if (!point) return
         this._insertPointAtGround(id, point)
         // 单次插入后退出拾取态，避免连续误加点
@@ -986,6 +1047,7 @@ export function createRoadModule(): RoadConstructor {
       }, Cesium.ScreenSpaceEventType.LEFT_CLICK)
       handler.setInputAction(() => this.cancelInsertPoint(), Cesium.ScreenSpaceEventType.RIGHT_CLICK)
       this._insertHandler = handler
+      return true
     }
 
     cancelInsertPoint(): void {
@@ -1074,8 +1136,21 @@ export function createRoadModule(): RoadConstructor {
     /** 显示 / 隐藏控制点手柄：仅影响视觉与拾取，选中态与数据不变 */
     setHandlesVisible(visible: boolean): void {
       this._assertAlive()
+      if (!visible && this._drag) this._abortDragInternal()
       this._handlesVisible = Boolean(visible)
       this._refreshHandles()
+    }
+
+    /** 立即恢复被拖拽锁定的相机输入（异常中断 / 外部强制兜底，幂等） */
+    releaseCameraLock(): void {
+      this._assertAlive()
+      this._setCameraInputs(true)
+    }
+
+    /** 中止当前控制点拖拽并还原几何 / 相机 / 光标；无拖拽时也释放相机锁 */
+    abortDrag(): boolean {
+      this._assertAlive()
+      return this._abortDragInternal()
     }
 
     /** 导出 JSON 文本：不传 id 导出全部道路状态 */
@@ -1390,9 +1465,11 @@ export function createRoadModule(): RoadConstructor {
       // 兜底：three 叠加渲染 / scene.pick 拾取不到路面时，把点击位置反算成经纬度，
       // 再按到各道路中心线的距离匹配目标道路（宽度 / 2 + 4m 容差）。
       try {
+        const sourceRoad = this._roads.get(sourceId)
         const lngLat = this._pickLngLat(
           position,
-          this._roads.get(sourceId)?.surface.clamp ?? 'terrain'
+          sourceRoad?.surface.clamp ?? 'terrain',
+          sourceRoad?.surface.mixed
         )
         if (!lngLat) return undefined
         let best: { id: string; distance: number } | null = null
@@ -2715,6 +2792,7 @@ export function createRoadModule(): RoadConstructor {
       this._assertAlive()
       this._heightProvider = typeof provider === 'function' ? provider : null
       // 高程来源变了，中心线高程缓存全部失效，已画道路要重建成逐点高程网格
+      this._dragSampleCache = null
       this._centerlineCache.clear()
       this._modelDetailedHeights.clear()
       this._modelDetailedSource.clear()
@@ -2736,6 +2814,7 @@ export function createRoadModule(): RoadConstructor {
           ? provider
           : null
       this._modelSamplerVersion += 1
+      this._dragSampleCache = null
       this._centerlineCache.clear()
       this._modelDetailedHeights.clear()
       this._modelDetailedSource.clear()
@@ -3188,6 +3267,7 @@ export function createRoadModule(): RoadConstructor {
       if (!options?.three || !options?.scene) {
         throw new Error('attachThreeRenderer 需要 three 与 scene')
       }
+      this._abortDragInternal()
       this.detachThreeRenderer()
       this._three = new RoadThreeLayer({
         three: options.three,
@@ -3231,6 +3311,7 @@ export function createRoadModule(): RoadConstructor {
     }
 
     detachThreeRenderer(): void {
+      this._abortDragInternal()
       if (this._threeOffTick) {
         try {
           this._threeOffTick()
@@ -3646,6 +3727,7 @@ export function createRoadModule(): RoadConstructor {
 
     clear(): void {
       if (this._disposed) return
+      this._abortDragInternal(false)
       this.exitMerge()
       this._destroyHandler()
       this._destroyHandleHandler()
@@ -4021,20 +4103,45 @@ export function createRoadModule(): RoadConstructor {
       if (!scene || !Cesium?.Cartesian3?.fromDegrees) return true
       const { models, tilesets } = this._collectSceneSurfacePrimitives()
       if (!models.length) return tilesets.length > 0
-      let p: any
-      try {
-        p = Cesium.Cartesian3.fromDegrees(lng, lat)
-      } catch {
-        return true
-      }
+      const ellipsoid = scene.globe?.ellipsoid ?? Cesium.Ellipsoid?.WGS84
       for (const model of models) {
         const bs = model?.boundingSphere
         if (!bs || !bs.center) return true
-        const r = (Number.isFinite(bs.radius) ? bs.radius : 0) + 5
+        const radius = (Number.isFinite(bs.radius) ? bs.radius : 0) + 5
+        let centerH: number | undefined
+        const cached = this._modelMayHitSphereCache.get(bs)
+        if (cached && cached.center === bs.center && cached.radius === bs.radius) {
+          centerH = cached.height
+        } else {
+          try {
+            const carto = ellipsoid
+              ? Cesium.Cartographic.fromCartesian(bs.center, ellipsoid)
+              : Cesium.Cartographic.fromCartesian(bs.center)
+            centerH = carto?.height
+            if (typeof centerH === 'number' && Number.isFinite(centerH)) {
+              this._modelMayHitSphereCache.set(bs, {
+                center: bs.center,
+                radius: bs.radius,
+                height: centerH
+              })
+            }
+          } catch {
+            centerH = undefined
+          }
+        }
+        if (typeof centerH !== 'number' || !Number.isFinite(centerH)) return true
+        let p: any
+        try {
+          // 把查询点放到与球心同高的椭球面上：粗筛只关心水平距离，
+          // 不能用默认 height=0（模型在千米高程地形上时会被误判到包围球外）
+          p = Cesium.Cartesian3.fromDegrees(lng, lat, centerH)
+        } catch {
+          return true
+        }
         const dx = p.x - bs.center.x
         const dy = p.y - bs.center.y
         const dz = p.z - bs.center.z
-        if (dx * dx + dy * dy + dz * dz <= r * r) return true
+        if (dx * dx + dy * dy + dz * dz <= radius * radius) return true
       }
       return false
     }
@@ -4106,12 +4213,59 @@ export function createRoadModule(): RoadConstructor {
       // 边线，只要任一边线还命中模型，整站三列一起提回模型顶面；反过来模型
       // 来源站整站压平在模型顶面（含低于模型表面的过渡高度），避免模型把路面吃掉。
       if (clampMode === 'mixed') {
+        const config = resolveMixedClampConfig(state.surface.mixed)
+        const previewStride = this._dragMixedPreviewStride(state)
+        const previewSampled = (i: number): boolean =>
+          previewStride <= 1 ||
+          i === 0 ||
+          i === left.length - 1 ||
+          i % previewStride === 0
+        const lockedTerrain: boolean[] = centerline.map((c) => {
+          const stationKey = this._modelPointKey(c.lng, c.lat)
+          const record = this._mixedSampleInfo.get(state.id)?.get(stationKey)
+          const detailedSrc = this._modelDetailedSource.get(state.id)?.get(stationKey)
+          // 显式贴地（控制点 clamp:'terrain'）或高精度重烘焙已判定为地面来源的站，
+          // 尊重既有结果，不因为边线探到模型投影就改判整站来源
+          return record?.desired === 'terrain' || detailedSrc === 'terrain'
+        })
+        // 先统一探边线模型命中，再按平台连续段过滤（与中心线同一套可通行规则）：
+        // 屋顶 / 栏杆 / 树冠等不可通行表面上的边线命中不会把整条横断面抬到模型顶面
+        const edgeHits: Array<
+          { height: number; lng: number; lat: number; terrainHeight?: number } | undefined
+        > = new Array(left.length)
+        for (let i = 0; i < left.length; i++) {
+          if (!previewSampled(i)) continue
+          const c = centerline[i]
+          if (this._mixedSampleSourceAt(state, c) === 'model' || lockedTerrain[i]) continue
+          let best: { height: number; lng: number; lat: number } | undefined
+          for (const edge of [left[i], right[i]]) {
+            if (!this._modelMayHitAt(edge.lng, edge.lat)) continue
+            const ms = this._sampleModelWithSource(edge.lng, edge.lat, state)
+            if (ms && ms.source === 'model' && Number.isFinite(ms.height)) {
+              if (!best || ms.height > best.height) {
+                best = { height: ms.height, lng: edge.lng, lat: edge.lat }
+              }
+            }
+          }
+          if (best) {
+            const terrainBase = (points[i]?.height ?? 0) - heightOffset
+            edgeHits[i] = { ...best, terrainHeight: terrainBase }
+          }
+        }
+        const edgeAccepted = this._filterEdgeModelHits(
+          state,
+          config,
+          width,
+          centerline,
+          edgeHits,
+          lockedTerrain
+        )
         for (let i = 0; i < left.length; i++) {
           const c = centerline[i]
           const base = points[i]?.height ?? 0
           if (this._mixedSampleSourceAt(state, c) === 'model') {
             let h = base
-            if (this._modelMayHitAt(c.lng, c.lat)) {
+            if (previewSampled(i) && this._modelMayHitAt(c.lng, c.lat)) {
               const ms = this._sampleModelWithSource(c.lng, c.lat, state)
               if (ms && ms.source === 'model' && Number.isFinite(ms.height)) {
                 h = Math.max(h, ms.height + heightOffset)
@@ -4122,30 +4276,16 @@ export function createRoadModule(): RoadConstructor {
             right[i].height = h
             continue
           }
-          let modelTop: number | undefined
-          const stationKey = this._modelPointKey(c.lng, c.lat)
-          const record = this._mixedSampleInfo.get(state.id)?.get(stationKey)
-          const detailedSrc = this._modelDetailedSource.get(state.id)?.get(stationKey)
-          // 显式贴地（控制点 clamp:'terrain'）或高精度重烘焙已判定为地面来源的站，
-          // 尊重既有结果，不因为边线探到模型投影就改判整站来源
-          const lockedTerrain = record?.desired === 'terrain' || detailedSrc === 'terrain'
-          if (!lockedTerrain) {
-            for (const edge of [left[i], right[i]]) {
-              if (!this._modelMayHitAt(edge.lng, edge.lat)) continue
-              const ms = this._sampleModelWithSource(edge.lng, edge.lat, state)
-              if (ms && ms.source === 'model' && Number.isFinite(ms.height)) {
-                modelTop = modelTop === undefined ? ms.height : Math.max(modelTop, ms.height)
-              }
-            }
-          }
-          if (modelTop !== undefined) {
-            const h = modelTop + heightOffset
+          if (edgeAccepted[i] && edgeHits[i]) {
+            const h = edgeHits[i]!.height + heightOffset
             if (points[i]) points[i].height = h
             left[i].height = h
             right[i].height = h
             this._writeMixedSampleInfo(state, c, { height: h, source: 'model' })
             continue
           }
+          // 拖拽预览降采样：非采样站保留中心线横坡外推的边线，跳过逐边线地形 / provider 采样
+          if (!previewSampled(i)) continue
           const lh = this._sampleBandEdgeHeight(
             state,
             left[i].lng,
@@ -4215,6 +4355,8 @@ export function createRoadModule(): RoadConstructor {
       const hasExactRegion = !!(provider && typeof provider.coversRegion === 'function')
       const clamp = state.surface.clamp ?? 'terrain'
       if (clamp === 'absolute') return undefined
+      // 拖拽期开启混合预览降采样时跳过 2m 边界细分（松手后会按完整精度重建）
+      if (clamp === 'mixed' && this._dragMixedPreviewStride(state) > 1) return undefined
       // 非混合贴地没有任何精确区就只能沿用原带宽；混合贴地即使没有编辑地形
       // （coversRegion），模型边缘的来源切换段也必须细分（见下）
       if (!hasExactRegion && clamp !== 'mixed') return undefined
@@ -4281,6 +4423,8 @@ export function createRoadModule(): RoadConstructor {
       // 某列在模型投影外时也跟着一起等高 — 否则模型顶面会把它啃掉（模型边缺口）。
       const denseIsModel: boolean[] = new Array(dense.length).fill(false)
       const denseSectionModel: Array<number | undefined> = new Array(dense.length).fill(undefined)
+      const mixedConfig =
+        clamp === 'mixed' ? resolveMixedClampConfig(state.surface.mixed) : undefined
       const sectionModelTop = (idx: number): number | undefined => {
         const candidates: Array<[number, number]> = [
           [dense[idx].lng, dense[idx].lat],
@@ -4291,9 +4435,30 @@ export function createRoadModule(): RoadConstructor {
         for (const [lng, lat] of candidates) {
           if (!this._modelMayHitAt(lng, lat)) continue
           const ms = this._sampleModelWithSource(lng, lat, state)
-          if (ms && ms.source === 'model' && Number.isFinite(ms.height)) {
-            top = top === undefined ? ms.height : Math.max(top, ms.height)
+          if (!(ms && ms.source === 'model' && Number.isFinite(ms.height))) continue
+          if (mixedConfig) {
+            const sampledTerrain = this._sampleTerrainHeight(lng, lat)
+            const terrainH =
+              typeof sampledTerrain === 'number' && Number.isFinite(sampledTerrain)
+                ? sampledTerrain
+                : undefined
+            if (
+              !this._acceptModelSurfaceHit(
+                state,
+                mixedConfig,
+                lng,
+                lat,
+                ms.height,
+                terrainH,
+                width,
+                'section',
+                idx
+              )
+            ) {
+              continue
+            }
           }
+          top = top === undefined ? ms.height : Math.max(top, ms.height)
         }
         return top
       }
@@ -4640,7 +4805,7 @@ export function createRoadModule(): RoadConstructor {
         clamp === 'model'
           ? `|model:${state.surface.model?.id ?? ''}|${state.surface.model?.source ?? ''}|${this._modelSamplerVersion}|${this._modelHeightProvider ? 1 : 0}`
           : clamp === 'mixed'
-            ? `|mixed:${JSON.stringify(resolveMixedClampConfig(state.surface.mixed))}|${JSON.stringify(state.points.map((p) => p.clamp ?? ''))}|${this._modelSamplerVersion}|${this._modelHeightProvider ? 1 : 0}|${this._heightProvider ? 1 : 0}`
+            ? `|mixed:${JSON.stringify(resolveMixedClampConfig(state.surface.mixed))}|cb:${getMixedFilterCallbackId(state.surface.mixed?.acceptModelSample)}|${JSON.stringify(state.points.map((p) => p.clamp ?? ''))}|${this._modelSamplerVersion}|${this._modelHeightProvider ? 1 : 0}|${this._heightProvider ? 1 : 0}`
             : ''
       return `${clamp}|${String(smooth)}|${offset}|${JSON.stringify(state.points)}${modelKey}`
     }
@@ -4822,18 +4987,27 @@ export function createRoadModule(): RoadConstructor {
     }
 
     /** 落点是否正好落在两侧都更高的立面缝隙底部（相交物体缝底不取点） @private */
-    private _isGapFloorPick(point: RoadLngLat, clamp?: RoadClampMode): boolean {
+    private _isGapFloorPick(
+      point: RoadLngLat,
+      clamp?: RoadClampMode,
+      mixedConfig?: RoadMixedClampConfig
+    ): boolean {
       const mode = clamp ?? 'terrain'
       if (mode === 'absolute') return false
+      if (mode === 'mixed' && mixedConfig?.gapFloorPick === false) return false
       let h = typeof point.height === 'number' && Number.isFinite(point.height) ? point.height : undefined
       if (h === undefined) {
         const s = this._sampleHeightAt(point.lng, point.lat, mode)
         if (typeof s === 'number' && Number.isFinite(s)) h = s
       }
       if (h === undefined) return false
-      return isVerticalGapBottom(point.lng, point.lat, h, (lng, lat) =>
-        this._sampleHeightAt(lng, lat, mode)
-      )
+      const probe = (lng: number, lat: number): number | undefined => {
+        if (mode !== 'mixed') return this._sampleHeightAt(lng, lat, mode)
+        // 混合拾取：缝隙探针只认地形 / 地面高程。模型顶面（如高架桥面）在点两侧
+        // 探针上都高于地面点只说明头顶有高架，不能把桥边 / 桥下合法地形判成缝底。
+        return this._sampleTerrainHeight(lng, lat)
+      }
+      return isVerticalGapBottom(point.lng, point.lat, h, probe)
     }
 
     /**
@@ -5161,6 +5335,191 @@ export function createRoadModule(): RoadConstructor {
       return points.map((p, i) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, resolved[i]))
     }
 
+    /**
+     * 混合贴地平台探针距离（米）：命中点四周检查范围。
+     * 取路宽的 1/4 并限制在 1.5 ~ 4 m，至少 1.5 m 才能跨过门楼之类 2.6 m 深的窄屋顶。
+     * @private
+     */
+    private _mixedPlatformProbeDistance(width?: number): number {
+      const w = typeof width === 'number' && Number.isFinite(width) && width > 0 ? width : 8
+      return Math.max(1.5, Math.min(4, w * 0.25))
+    }
+
+    /**
+     * 模型表面平台探针：在命中点东 / 西 / 南 / 北各 d 米处再采模型，要求至少 `require` 个探针
+     * 命中模型、探针之间高差不超过允许坡度，且（默认）与参考高差一致。
+     *
+     * 屋顶、栏杆、树冠、窄构件在四周探针上会落空或高差突变，从而被判为不可通行表面；
+     * 连续缓变的大平台 / 桥面 / 台地则能通过。
+     * @private
+     */
+    private _probeModelPlatformAround(
+      lng: number,
+      lat: number,
+      refHeight: number,
+      width: number | undefined,
+      config: NormalizedRoadMixedClampConfig,
+      road?: RoadState,
+      opts?: { require?: number; ignoreRef?: boolean }
+    ): boolean {
+      const d = this._mixedPlatformProbeDistance(width)
+      const mPerDegLat = 111319.49079327358
+      const cosLat = Math.cos((lat * Math.PI) / 180) || 1
+      const dLat = d / mPerDegLat
+      const dLng = d / (mPerDegLat * cosLat)
+      const probes: Array<[number, number]> = [
+        [lng + dLng, lat],
+        [lng - dLng, lat],
+        [lng, lat + dLat],
+        [lng, lat - dLat]
+      ]
+      const hs: number[] = []
+      for (const [plng, plat] of probes) {
+        if (!this._modelMayHitAt(plng, plat)) continue
+        const hit = this._sampleModelWithSource(plng, plat, road)
+        if (hit && hit.source === 'model' && Number.isFinite(hit.height)) hs.push(hit.height)
+      }
+      const need = opts?.require ?? 3
+      if (hs.length < need) return false
+      const minH = Math.min(...hs)
+      const maxH = Math.max(...hs)
+      const tol = Math.max(0.75, d * config.maxPlatformSlope)
+      if (maxH - minH > tol * 2 + 1e-9) return false
+      if (!opts?.ignoreRef) {
+        for (const h of hs) {
+          if (Math.abs(h - refHeight) > tol + 1e-9) return false
+        }
+      }
+      return true
+    }
+
+    /**
+     * 单个模型命中（边线探针 / 边界段细分点）的可通行过滤：自定义回调 → 高差阈值 → 平台探针。
+     * @private
+     */
+    private _acceptModelSurfaceHit(
+      state: RoadState,
+      config: NormalizedRoadMixedClampConfig,
+      lng: number,
+      lat: number,
+      height: number,
+      terrainHeight: number | undefined,
+      width: number | undefined,
+      source: 'edge' | 'section',
+      index: number
+    ): boolean {
+      const heightDiff =
+        typeof terrainHeight === 'number' && Number.isFinite(terrainHeight)
+          ? Math.abs(height - terrainHeight)
+          : undefined
+      if (config.acceptModelSample) {
+        let decision: boolean | undefined
+        try {
+          const res = config.acceptModelSample({
+            index,
+            lng,
+            lat,
+            height,
+            terrainHeight,
+            heightDiff,
+            desired: 'auto',
+            source
+          })
+          if (res === true || res === false) decision = res
+        } catch {
+          decision = undefined
+        }
+        if (decision === false) return false
+        if (decision === true) return true
+      }
+      if (heightDiff === undefined || heightDiff <= ROAD_MIXED_DEFAULT_FLAT_TOLERANCE) return true
+      if (heightDiff > config.maxModelHeightDiff) return false
+      if (!config.platformCheck) return true
+      return this._probeModelPlatformAround(lng, lat, height, width, config, state)
+    }
+
+    /**
+     * 混合贴地边线探针命中模型的过滤：按沿路连续段做平台判定（与中心线同一套规则），
+     * 通过后才允许把整条横断面抬到模型顶面，避免边线单独撞上门楼屋顶把路面拉上去。
+     * @private
+     */
+    private _filterEdgeModelHits(
+      state: RoadState,
+      config: NormalizedRoadMixedClampConfig,
+      width: number,
+      centerline: RoadLngLat[],
+      hits: Array<{ height: number; lng: number; lat: number; terrainHeight?: number } | undefined>,
+      lockedTerrain: boolean[]
+    ): boolean[] {
+      const n = centerline.length
+      const accepted = new Array<boolean>(n).fill(false)
+      const isCandidate = new Array<boolean>(n).fill(false)
+      const candidateHeights: Array<number | undefined> = new Array(n)
+      const pendingIdx: number[] = []
+      for (let i = 0; i < n; i++) {
+        const hit = hits[i]
+        if (!hit || lockedTerrain[i]) continue
+        const heightDiff =
+          typeof hit.terrainHeight === 'number' && Number.isFinite(hit.terrainHeight)
+            ? Math.abs(hit.height - hit.terrainHeight)
+            : undefined
+        if (config.acceptModelSample) {
+          let decision: boolean | undefined
+          try {
+            const res = config.acceptModelSample({
+              index: i,
+              lng: hit.lng,
+              lat: hit.lat,
+              height: hit.height,
+              terrainHeight: hit.terrainHeight,
+              heightDiff,
+              desired: 'auto',
+              source: 'edge'
+            })
+            if (res === true || res === false) decision = res
+          } catch {
+            decision = undefined
+          }
+          if (decision === true) {
+            accepted[i] = true
+            continue
+          }
+          if (decision === false) continue
+        }
+        if (heightDiff === undefined || heightDiff <= ROAD_MIXED_DEFAULT_FLAT_TOLERANCE) {
+          accepted[i] = true
+          continue
+        }
+        if (heightDiff > config.maxModelHeightDiff) continue
+        if (!config.platformCheck) {
+          accepted[i] = true
+          continue
+        }
+        isCandidate[i] = true
+        candidateHeights[i] = hit.height
+        pendingIdx.push(i)
+      }
+      if (pendingIdx.length) {
+        const { accepted: runAccepted } = filterModelPlatformRuns(
+          centerline,
+          isCandidate,
+          candidateHeights,
+          config,
+          (idx, h) => {
+            const hit = hits[idx]
+            return (
+              !!hit &&
+              this._probeModelPlatformAround(hit.lng, hit.lat, h, width, config, state)
+            )
+          }
+        )
+        for (const idx of pendingIdx) {
+          if (runAccepted[idx]) accepted[idx] = true
+        }
+      }
+      return accepted
+    }
+
     /** 混合贴地：逐点采样模型 / 地形、解析来源并做过渡，返回 Cartesian3[] @private */
     private _buildMixedPositions(
       points: RoadLngLat[],
@@ -5177,18 +5536,104 @@ export function createRoadModule(): RoadConstructor {
           config.mode
         )
       )
-      const modelSamples = points.map((p) =>
-        this._sampleModelWithSource(p.lng, p.lat, state)
-      )
-      const terrainSamples = points.map((p) =>
-        this._sampleTerrainHeight(p.lng, p.lat)
-      )
-      const resolution = resolveMixedSamples(
-        modelSamples,
-        terrainSamples,
-        desired,
-        config
-      )
+      const roadId = state.id
+      const widthMeters = state.surface.width
+      const detailedHeights = this._modelDetailedHeights.get(roadId)
+      const makeContext = (samplePoints: RoadLngLat[]): RoadMixedSampleContext => ({
+        samples: samplePoints,
+        width: widthMeters,
+        source: 'center',
+        crossSectionPlatform: (index, height, sample) => {
+          const p = sample ?? samplePoints[index]
+          if (!p) return false
+          const key = this._modelPointKey(p.lng, p.lat)
+          const detailedH = detailedHeights?.get(key)
+          // 高精度缓存命中的中心点高程可能比 provider 粗采样更准（异步两段式），
+          // 此时只校验四周探针彼此连续，不与中心高程比对
+          const trusted =
+            typeof detailedH === 'number' &&
+            Number.isFinite(detailedH) &&
+            Math.abs(detailedH - height) < 1e-6
+          return this._probeModelPlatformAround(
+            p.lng,
+            p.lat,
+            height,
+            widthMeters,
+            config,
+            state,
+            { ignoreRef: trusted }
+          )
+        }
+      })
+      const previewStride = this._dragMixedPreviewStride(state)
+      let resolution: RoadMixedResolution
+      if (previewStride > 1 && points.length > 2) {
+        // 拖拽预览降采样：只按步长抽站调用模型 / 地形 provider，中间站在结果上线性插值；
+        // 松手后拖拽态清除，会按完整精度重新采样（满足「预览降采样 / 松手全质量重建」）。
+        const indices: number[] = []
+        for (let i = 0; i < points.length; i += previewStride) indices.push(i)
+        if (indices[indices.length - 1] !== points.length - 1) indices.push(points.length - 1)
+        const samplePoints = indices.map((i) => points[i])
+        const sampleDesired = indices.map((i) => desired[i])
+        const sampleModel = samplePoints.map((p) =>
+          this._sampleModelWithSource(p.lng, p.lat, state)
+        )
+        const sampleTerrain = samplePoints.map((p) => this._sampleTerrainHeight(p.lng, p.lat))
+        const sub = resolveMixedSamples(
+          sampleModel,
+          sampleTerrain,
+          sampleDesired,
+          config,
+          makeContext(samplePoints)
+        )
+        const heights: Array<number | undefined> = new Array(points.length)
+        const sources: Array<'model' | 'terrain' | undefined> = new Array(points.length)
+        for (let k = 0; k < indices.length; k++) {
+          const idx = indices[k]
+          heights[idx] = sub.heights[k]
+          sources[idx] = sub.sources[k]
+          if (k === indices.length - 1) break
+          const nextIdx = indices[k + 1]
+          const ha = sub.heights[k]
+          const hb = sub.heights[k + 1]
+          const sa = sub.sources[k]
+          const sb = sub.sources[k + 1]
+          for (let j = idx + 1; j < nextIdx; j++) {
+            const t = (j - idx) / (nextIdx - idx)
+            if (
+              typeof ha === 'number' &&
+              Number.isFinite(ha) &&
+              typeof hb === 'number' &&
+              Number.isFinite(hb)
+            ) {
+              heights[j] = ha + (hb - ha) * t
+            } else {
+              heights[j] =
+                typeof ha === 'number' && Number.isFinite(ha)
+                  ? ha
+                  : typeof hb === 'number' && Number.isFinite(hb)
+                    ? hb
+                    : undefined
+            }
+            sources[j] = t < 0.5 ? sa : sb
+          }
+        }
+        resolution = { heights, sources, warnings: sub.warnings }
+      } else {
+        const modelSamples = points.map((p) =>
+          this._sampleModelWithSource(p.lng, p.lat, state)
+        )
+        const terrainSamples = points.map((p) =>
+          this._sampleTerrainHeight(p.lng, p.lat)
+        )
+        resolution = resolveMixedSamples(
+          modelSamples,
+          terrainSamples,
+          desired,
+          config,
+          makeContext(points)
+        )
+      }
       const rawHeights = resolution.heights.slice()
       const bakedRaw = this._bakedHeight.get(state.id)
       let lastRaw: number | undefined
@@ -5269,8 +5714,23 @@ export function createRoadModule(): RoadConstructor {
       )
     }
 
-    /** 采样模型表面并标记来源；命中不到模型返回 null @private */
+    /** 采样模型表面并标记来源（拖拽期走坐标缓存，避免重复调用宿主 provider） @private */
     private _sampleModelWithSource(
+      lng: number,
+      lat: number,
+      road?: RoadState
+    ): RoadSurfaceSample | null | undefined {
+      const cache = this._dragSampleCache?.model
+      if (!cache) return this._sampleModelWithSourceUncached(lng, lat, road)
+      const key = `${road?.id ?? ''}|${this._modelPointKey(lng, lat)}`
+      if (cache.has(key)) return cache.get(key)
+      const result = this._sampleModelWithSourceUncached(lng, lat, road)
+      cache.set(key, result)
+      return result
+    }
+
+    /** `_sampleModelWithSource` 的未缓存内核 @private */
+    private _sampleModelWithSourceUncached(
       lng: number,
       lat: number,
       road?: RoadState
@@ -5784,8 +6244,19 @@ export function createRoadModule(): RoadConstructor {
     }
 
     
-    /** 采样地面 / 地形高程（不涉及模型） @private */
+    /** 采样地面 / 地形高程（不含模型；拖拽期按坐标缓存 provider 结果） @private */
     private _sampleTerrainHeight(lng: number, lat: number): number | undefined {
+      const cache = this._dragSampleCache?.terrain
+      if (!cache) return this._sampleTerrainHeightUncached(lng, lat)
+      const key = this._modelPointKey(lng, lat)
+      if (cache.has(key)) return cache.get(key)
+      const result = this._sampleTerrainHeightUncached(lng, lat)
+      cache.set(key, result)
+      return result
+    }
+
+    /** `_sampleTerrainHeight` 的未缓存内核 @private */
+    private _sampleTerrainHeightUncached(lng: number, lat: number): number | undefined {
       if (this._heightProvider) {
         try {
           const h = this._heightProvider(lng, lat)
@@ -5871,6 +6342,35 @@ export function createRoadModule(): RoadConstructor {
      * - 其余模式：外部地表 provider → globe.sampleHeight / getHeight。
      * 取不到返回 undefined（调用方回退控制点高程 / 上次烘焙值）。
      */
+    /**
+     * 当前是否正在拖拽指定道路的控制点手柄。
+     * @private
+     */
+    private _isDraggingRoad(roadId: string): boolean {
+      return !!this._drag && this._drag.roadId === roadId
+    }
+
+    /**
+     * 拖拽预览的混合采样步长：
+     * - 非拖拽 / 非 mixed / 未开启 `mixed.dragPreview` 时返回 1（完整精度）；
+     * - `dragPreview: true` 返回默认步长 2；传对象按 `sampleStride`（1~16）钳制。
+     * @private
+     */
+    private _dragMixedPreviewStride(state: RoadState): number {
+      if (!this._isDraggingRoad(state.id)) return 1
+      if ((state.surface.clamp ?? 'terrain') !== 'mixed') return 1
+      const raw = state.surface.mixed?.dragPreview
+      if (raw === undefined || raw === false) return 1
+      const cfg = typeof raw === 'object' && raw ? raw : undefined
+      if (!cfg) return ROAD_MIXED_DRAG_PREVIEW_STRIDE
+      const stride = cfg.sampleStride
+      if (stride === undefined) return ROAD_MIXED_DRAG_PREVIEW_STRIDE
+      if (typeof stride !== 'number' || !Number.isFinite(stride)) {
+        return ROAD_MIXED_DRAG_PREVIEW_STRIDE
+      }
+      return Math.max(1, Math.min(16, Math.floor(stride)))
+    }
+
     /** 拖拽期间把完整重渲染合并到每帧最多一次：手柄即时跟随光标，路面/岔路口仍按真实高程精确重算 */
     private _scheduleDragRender(road: RoadState): void {
       this._dragRenderRoadId = road.id
@@ -6539,7 +7039,6 @@ export function createRoadModule(): RoadConstructor {
         }
       }
       this._handleMap.clear()
-      this._drag = null
       this._dragHandlesDirty = false
       // three 后端的手柄不走 _handleMap；不清掉会留在场景里继续被 _pickHandle 命中
       this._three?.clearHandles?.()
@@ -6593,7 +7092,11 @@ export function createRoadModule(): RoadConstructor {
             ev.preventDefault?.()
             this._nativeDrag = true
             this._setCameraInputs(false)
-            this._onHandleDown({ position: cssPos })
+            const started = this._onHandleDown({ position: cssPos })
+            if (!started) {
+              this._nativeDrag = false
+              this._setCameraInputs(true)
+            }
           }
         } catch {
           // 拾取失败不影响后续 ScreenSpaceEventHandler 正常流程
@@ -6610,7 +7113,33 @@ export function createRoadModule(): RoadConstructor {
         this._nativeDrag = false
         this._onHandleUp()
       }
-      const win = canvas?.ownerDocument?.defaultView || (typeof window !== 'undefined' ? window : null)
+      // 窗口失焦 / pointercancel / 页面隐藏 / Esc：异常中断时中止拖拽并释放相机
+      this._onWindowBlur = () => {
+        if (this._drag) this._abortDragInternal()
+        else this._setCameraInputs(true)
+      }
+      this._onPointerCancel = () => {
+        if (this._drag || this._nativeDrag) {
+          this._nativeDrag = false
+          this._abortDragInternal()
+        } else {
+          this._setCameraInputs(true)
+        }
+      }
+      this._onVisibilityChange = () => {
+        const doc = canvas?.ownerDocument
+        if (doc && (doc.visibilityState === 'hidden' || doc.hidden === true)) {
+          if (this._drag) this._abortDragInternal()
+          else this._setCameraInputs(true)
+        }
+      }
+      this._onKeyDown = (ev: any) => {
+        if ((ev?.key === 'Escape' || ev?.key === 'Esc') && this._drag) {
+          this._abortDragInternal()
+        }
+      }
+      const doc = canvas?.ownerDocument
+      const win = doc?.defaultView || (typeof window !== 'undefined' ? window : null)
       this._onWindowMove = (ev: any) => {
         if (!this._nativeDrag || !this._drag) return
         const rect = canvas.getBoundingClientRect?.()
@@ -6622,16 +7151,27 @@ export function createRoadModule(): RoadConstructor {
         })
       }
       try {
-        canvas?.ownerDocument?.addEventListener?.('mouseup', this._onWindowUp)
-        win?.addEventListener?.('pointerup', this._onWindowUp)
+        doc?.addEventListener?.('mouseup', this._onWindowUp)
+        doc?.addEventListener?.('pointercancel', this._onPointerCancel, true)
+        doc?.addEventListener?.('visibilitychange', this._onVisibilityChange)
+        win?.addEventListener?.('pointerup', this._onWindowUp, true)
         win?.addEventListener?.('pointermove', this._onWindowMove)
+        win?.addEventListener?.('pointercancel', this._onPointerCancel, true)
+        win?.addEventListener?.('blur', this._onWindowBlur)
+        win?.addEventListener?.('keydown', this._onKeyDown)
       } catch {
         this._onWindowUp = null
         this._onWindowMove = null
+        this._onWindowBlur = null
+        this._onPointerCancel = null
+        this._onVisibilityChange = null
+        this._onKeyDown = null
       }
     }
 
     private _destroyHandleHandler(): void {
+      // 销毁 / 清理前先结束拖拽并释放相机锁
+      this._abortDragInternal(false)
       if (this._handleHandler) {
         try {
           this._handleHandler.destroy()
@@ -6642,23 +7182,36 @@ export function createRoadModule(): RoadConstructor {
       }
       const doc = this._viewer?.scene?.canvas?.ownerDocument
       const win = doc?.defaultView || (typeof window !== 'undefined' ? window : null)
-      if (this._onWindowUp && doc?.removeEventListener) {
-        try {
-          doc.removeEventListener('mouseup', this._onWindowUp)
-          win?.removeEventListener?.('pointerup', this._onWindowUp)
-        } catch (err) {
-          reportError(err, { scope: 'Road.destroyHandleHandler' })
+      try {
+        if (this._onWindowUp) {
+          doc?.removeEventListener?.('mouseup', this._onWindowUp)
+          win?.removeEventListener?.('pointerup', this._onWindowUp, true)
         }
-      }
-      if (this._onWindowMove && win?.removeEventListener) {
-        try {
-          win.removeEventListener('pointermove', this._onWindowMove)
-        } catch (err) {
-          reportError(err, { scope: 'Road.destroyHandleHandler' })
+        if (this._onWindowMove) {
+          win?.removeEventListener?.('pointermove', this._onWindowMove)
         }
+        if (this._onPointerCancel) {
+          doc?.removeEventListener?.('pointercancel', this._onPointerCancel, true)
+          win?.removeEventListener?.('pointercancel', this._onPointerCancel, true)
+        }
+        if (this._onVisibilityChange) {
+          doc?.removeEventListener?.('visibilitychange', this._onVisibilityChange)
+        }
+        if (this._onWindowBlur) {
+          win?.removeEventListener?.('blur', this._onWindowBlur)
+        }
+        if (this._onKeyDown) {
+          win?.removeEventListener?.('keydown', this._onKeyDown)
+        }
+      } catch (err) {
+        reportError(err, { scope: 'Road.destroyHandleHandler' })
       }
       this._onWindowUp = null
       this._onWindowMove = null
+      this._onWindowBlur = null
+      this._onPointerCancel = null
+      this._onVisibilityChange = null
+      this._onKeyDown = null
       this._nativeDrag = false
       const canvas = this._viewer?.scene?.canvas
       if (this._onCanvasHandleDown && canvas?.removeEventListener) {
@@ -6670,7 +7223,81 @@ export function createRoadModule(): RoadConstructor {
         }
       }
       this._onCanvasHandleDown = null
+      this._setCameraInputs(true)
       this._setCursor('')
+    }
+
+    /** 开始一次拖拽采样缓存会话 @private */
+    private _beginDragSampleCache(): void {
+      this._dragSampleCache = {
+        model: new Map(),
+        terrain: new Map()
+      }
+    }
+
+    /** 重置拖拽 watchdog：每次指针移动都会续期，静默超时自动中止 @private */
+    private _resetDragWatchdog(): void {
+      this._clearDragWatchdog()
+      if (!this._drag) return
+      this._dragWatchdogTimer = setTimeout(() => {
+        this._dragWatchdogTimer = null
+        if (this._disposed) return
+        this._abortDragInternal()
+      }, ROAD_DRAG_WATCHDOG_MS)
+    }
+
+    /** 清除拖拽 watchdog @private */
+    private _clearDragWatchdog(): void {
+      if (this._dragWatchdogTimer !== null) {
+        try {
+          clearTimeout(this._dragWatchdogTimer)
+        } catch {
+          /* ignore */
+        }
+        this._dragWatchdogTimer = null
+      }
+    }
+
+    /**
+     * 中止拖拽内部实现：取消合并帧、清缓存/watchdog、按快照还原几何并恢复相机。
+     * `restoreGeometry=false` 用于销毁 / 清理流程（道路即将清空，不再重渲染）。
+     * @returns 是否确实存在进行中的拖拽
+     * @private
+     */
+    private _abortDragInternal(restoreGeometry = true): boolean {
+      const drag = this._drag
+      const snapshot = this._dragSnapshot
+      this._nativeDrag = false
+      this._cancelDragRender()
+      this._clearDragWatchdog()
+      this._dragHandlesDirty = false
+      this._dragSampleCache = null
+      this._dragSnapshot = null
+      this._drag = null
+      if (drag && restoreGeometry) {
+        const road = this._roads.get(drag.roadId)
+        if (road && snapshot && snapshot.roadId === road.id) {
+          road.points = snapshot.points.map((p) => ({
+            ...p,
+            tangent: p.tangent ? { ...p.tangent } : undefined
+          }))
+          try {
+            this._renderRoad(road)
+          } catch (err) {
+            reportError(err, { scope: 'Road.abortDrag.render' })
+          }
+          if (this._selectedId === road.id) {
+            try {
+              this._refreshHandles()
+            } catch (err) {
+              reportError(err, { scope: 'Road.abortDrag.handles' })
+            }
+          }
+        }
+      }
+      this._setCameraInputs(true)
+      this._setCursor('')
+      return !!drag
     }
 
     /** 拖拽手柄期间锁定相机输入，避免左键拖动时带动地图旋转 / 平移 */
@@ -6704,9 +7331,23 @@ export function createRoadModule(): RoadConstructor {
       if (canvas.style && canvas.style.cursor !== next) canvas.style.cursor = next
     }
 
-    private _onHandleDown(movement: any): void {
+    private _onHandleDown(movement: any): boolean {
+      if (this._drag) return true
       const meta = this._pickHandle(movement?.position)
-      if (!meta) return
+      if (!meta) {
+        this._setCameraInputs(true)
+        return false
+      }
+      const dragRoad = this._roads.get(meta.roadId)
+      this._dragSnapshot = dragRoad
+        ? {
+            roadId: dragRoad.id,
+            points: dragRoad.points.map((p) => ({
+              ...p,
+              tangent: p.tangent ? { ...p.tangent } : undefined
+            }))
+          }
+        : null
       // 点手柄：把该点设为当前控制点，展开其切线杆
       if (meta.kind === 'point') {
         this._activeIndex = meta.index
@@ -6717,9 +7358,12 @@ export function createRoadModule(): RoadConstructor {
         this._activeIndex = meta.index
       }
       this._drag = meta
+      this._beginDragSampleCache()
       this._setCursor('move')
       // 命中手柄后禁用相机拖拽，防止地图跟着移动
       this._setCameraInputs(false)
+      this._resetDragWatchdog()
+      return true
     }
 
     private _onHandleMove(movement: any): void {
@@ -6730,10 +7374,12 @@ export function createRoadModule(): RoadConstructor {
         this._setCursor(draggable ? 'move' : '')
         return
       }
+      this._resetDragWatchdog()
       const dragRoad = this._roads.get(this._drag.roadId)
       const point = this._pickLngLat(
         movement.endPosition ?? movement.position,
-        dragRoad?.surface.clamp
+        dragRoad?.surface.clamp,
+        dragRoad?.surface.mixed
       )
       if (!point) return
       // 融合后的道路同样允许拖动控制点：岔路口裁切几何每次渲染都由主干/支路最新
@@ -6781,23 +7427,29 @@ export function createRoadModule(): RoadConstructor {
     }
 
     private _onHandleUp(): void {
-      if (this._drag) {
-        const road = this._roads.get(this._drag.roadId)
-        const handlesDirty = this._dragHandlesDirty
-        this._dragHandlesDirty = false
-        // 松手时取消尚未执行的合并帧，并按最新位置做一次精确重渲染（地形/模型/岔路口全部实算）
-        this._cancelDragRender()
-        if (road) {
+      this._nativeDrag = false
+      this._clearDragWatchdog()
+      const drag = this._drag
+      const road = drag ? this._roads.get(drag.roadId) : undefined
+      const handlesDirty = this._dragHandlesDirty
+      // 松手：退出拖拽态并清空拖拽期采样缓存，再做一次不命中缓存的完整精度重渲染
+      this._drag = null
+      this._dragHandlesDirty = false
+      this._dragSnapshot = null
+      this._dragSampleCache = null
+      this._cancelDragRender()
+      try {
+        if (drag && road) {
           this._renderRoad(road)
           if (handlesDirty || this._three) this._refreshHandles()
           this._emit({ type: 'update', road: cloneRoadState(road) })
         }
-      } else {
-        this._dragHandlesDirty = false
+      } catch (err) {
+        reportError(err, { scope: 'Road.handleUp.render' })
+      } finally {
+        this._setCameraInputs(true)
+        this._setCursor('')
       }
-      this._drag = null
-      this._setCameraInputs(true)
-      this._setCursor('')
     }
 
     // ------------------------------------------------------------------ 工具
@@ -6806,7 +7458,11 @@ export function createRoadModule(): RoadConstructor {
       return Math.abs(a.lng - b.lng) < 1e-9 && Math.abs(a.lat - b.lat) < 1e-9
     }
 
-    private _pickLngLat(position: any, clamp?: RoadClampMode): RoadLngLat | null {
+    private _pickLngLat(
+      position: any,
+      clamp?: RoadClampMode,
+      mixedConfig?: RoadMixedClampConfig
+    ): RoadLngLat | null {
       const viewer = this._viewer
       const Cesium = this._Cesium
       if (!viewer || !Cesium || !position) return null
@@ -6836,7 +7492,7 @@ export function createRoadModule(): RoadConstructor {
               out.height = hit.height
             }
             // 相交物体缝隙底部不取点（避免控制点落进立面缝底，成路后折成 90°）
-            return this._isGapFloorPick(out, clamp) ? null : out
+            return this._isGapFloorPick(out, clamp, mixedConfig) ? null : out
           }
         } catch (err) {
           reportError(err, { scope: 'Road.surfacePicker' })
@@ -6855,7 +7511,7 @@ export function createRoadModule(): RoadConstructor {
         try {
           const picked = viewer.scene.pickPosition(position)
           const hit = fromCartesian(picked)
-          if (hit) return this._isGapFloorPick(hit, clamp) ? null : hit
+          if (hit) return this._isGapFloorPick(hit, clamp, mixedConfig) ? null : hit
         } catch (err) {
           reportError(err, { scope: 'Road.pickModelPosition' })
         }
@@ -6906,7 +7562,7 @@ export function createRoadModule(): RoadConstructor {
       const lat = Cesium.Math.toDegrees(carto.latitude)
       if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null
       const out: RoadLngLat = { lng, lat, height: carto.height }
-      return this._isGapFloorPick(out, clamp) ? null : out
+      return this._isGapFloorPick(out, clamp, mixedConfig) ? null : out
     }
 
     private _assertAlive(): void {
@@ -6918,6 +7574,7 @@ export function createRoadModule(): RoadConstructor {
     /** 释放监听与图层，幂等；外部传入的 viewer 不销毁 */
     destroy(): void {
       if (this._disposed) return
+      this._abortDragInternal(false)
       this._cancelDragRender()
       if (this._surfaceRefreshTimer) {
         clearTimeout(this._surfaceRefreshTimer)
@@ -7007,9 +7664,14 @@ export {
   resolveSampleSegmentIndex,
   resolveMixedDesiredSources,
   resolveMixedSamples,
+  filterModelPlatformRuns,
+  getMixedFilterCallbackId,
   blendMixedSources,
   ROAD_MIXED_DEFAULT_BLEND_METERS,
-  ROAD_MIXED_DEFAULT_MAX_BLEND_STEP
+  ROAD_MIXED_DEFAULT_MAX_BLEND_STEP,
+  ROAD_MIXED_DEFAULT_FLAT_TOLERANCE,
+  ROAD_MIXED_DEFAULT_MIN_PLATFORM_RUN,
+  ROAD_MIXED_DEFAULT_MAX_PLATFORM_SLOPE
 } from './road/roadCore'
 export type {
   MergeDetectionResult,
@@ -7018,9 +7680,15 @@ export type {
   NormalizedRoadMixedClampConfig,
   RoadSampleSegmentInfo,
   RoadMixedResolution,
+  RoadMixedSampleContext,
   RoadMixedBlendResult
 } from './road/roadCore'
 export type { TextureUvLike } from './road/roadCore'
+export type {
+  RoadModelSampleFilter,
+  RoadModelSampleFilterContext,
+  RoadPlatformRunFilterResult
+} from './road/types'
 export type {
   RoadApplyResult,
   RoadEventPayload,
@@ -7034,6 +7702,7 @@ export type {
   RoadModelSurfaceConfig,
   RoadSurfaceSample,
   RoadMixedClampConfig,
+  RoadMixedDragPreviewConfig,
   RoadMixedClampMode,
   RoadPointClamp,
   RoadClampSampleInfo,

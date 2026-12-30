@@ -2902,7 +2902,12 @@ describe('Road Step6：混合贴地类型与纯函数', () => {
       modelId: undefined,
       blendMeters: 3,
       maxBlendStep: 1.5,
-      fallback: 'terrain'
+      fallback: 'terrain',
+      maxModelHeightDiff: Infinity,
+      platformCheck: true,
+      minPlatformRun: 6,
+      maxPlatformSlope: 0.5,
+      acceptModelSample: undefined
     })
     expect(
       resolveMixedClampConfig({
@@ -2910,19 +2915,31 @@ describe('Road Step6：混合贴地类型与纯函数', () => {
         modelId: 'deck',
         blendMeters: 8,
         maxBlendStep: 2.5,
-        fallback: 'ground'
+        fallback: 'ground',
+        maxModelHeightDiff: 4,
+        platformCheck: false,
+        minPlatformRun: 12,
+        maxPlatformSlope: 0.3
       })
     ).toEqual({
       mode: 'by-point',
       modelId: 'deck',
       blendMeters: 8,
       maxBlendStep: 2.5,
-      fallback: 'ground'
+      fallback: 'ground',
+      maxModelHeightDiff: 4,
+      platformCheck: false,
+      minPlatformRun: 12,
+      maxPlatformSlope: 0.3,
+      acceptModelSample: undefined
     })
     // 非法数值回退默认
     expect(
       resolveMixedClampConfig({ blendMeters: -1, maxBlendStep: NaN })
     ).toMatchObject({ blendMeters: 3, maxBlendStep: 1.5 })
+    expect(
+      resolveMixedClampConfig({ maxModelHeightDiff: 0, maxPlatformSlope: -1, minPlatformRun: -2 })
+    ).toMatchObject({ maxModelHeightDiff: Infinity, maxPlatformSlope: 0.5, minPlatformRun: 6 })
     expect(isMixedClampConfigEqual(undefined, { mode: 'model-first' })).toBe(true)
     expect(
       isMixedClampConfigEqual({ blendMeters: 5 }, { blendMeters: 8 })
@@ -2933,6 +2950,15 @@ describe('Road Step6：混合贴地类型与纯函数', () => {
     expect(
       isMixedClampConfigEqual({ mode: 'by-point' }, { mode: 'model-first' })
     ).toBe(false)
+    // 新增的可通行过滤配置也参与一致性比较
+    expect(isMixedClampConfigEqual({ platformCheck: true }, { platformCheck: false })).toBe(false)
+    expect(isMixedClampConfigEqual({ maxModelHeightDiff: 3 }, { maxModelHeightDiff: 5 })).toBe(false)
+    expect(isMixedClampConfigEqual({ minPlatformRun: 6 }, { minPlatformRun: 8 })).toBe(false)
+    expect(isMixedClampConfigEqual({ maxPlatformSlope: 0.5 }, { maxPlatformSlope: 0.3 })).toBe(false)
+    const cbA = () => true
+    const cbB = () => true
+    expect(isMixedClampConfigEqual({ acceptModelSample: cbA }, { acceptModelSample: cbA })).toBe(true)
+    expect(isMixedClampConfigEqual({ acceptModelSample: cbA }, { acceptModelSample: cbB })).toBe(false)
   })
 
   it('resolveMixedDesiredSource：显式标记优先，auto/缺省自动检测', () => {
@@ -3004,6 +3030,139 @@ describe('Road Step6：混合贴地类型与纯函数', () => {
     expect(res2.heights).toEqual([8])
     expect(res2.sources).toEqual(['terrain'])
     expect(res2.warnings.length).toBe(1)
+  })
+
+  it('resolveMixedSamples：高差阈值 / 平台连续段 / 自定义回调过滤不可通行的模型表面', () => {
+    const mkSamples = (count: number, stepDeg = 0.00002) =>
+      Array.from({ length: count }, (_, i) => pt(104.0 + i * stepDeg, 30))
+    // 场景 A：孤立短段（2 站、间距约 2m）模型比地面高 7.3m —— 门楼屋顶类，平台长度不足 → 拒绝
+    {
+      const samples = mkSamples(5)
+      const model = samples.map((_, i) =>
+        i === 2 || i === 3 ? { height: 7.3, source: 'model' as const } : null
+      )
+      const terrain = samples.map(() => 0)
+      const res = resolveMixedSamples(model, terrain, samples.map(() => 'auto' as const), undefined, {
+        samples,
+        crossSectionPlatform: () => true
+      })
+      expect(res.sources).toEqual(['terrain', 'terrain', 'terrain', 'terrain', 'terrain'])
+      expect(res.heights).toEqual([0, 0, 0, 0, 0])
+      expect(res.warnings.some((w) => w.includes('平台'))).toBe(true)
+    }
+    // 场景 B：沿路足够长（> minPlatformRun）且横断面探针通过的连续平台 → 采用模型
+    {
+      const samples = mkSamples(6)
+      const model = samples.map(() => ({ height: 7.3, source: 'model' as const }))
+      const terrain = samples.map(() => 0)
+      const res = resolveMixedSamples(model, terrain, samples.map(() => 'auto' as const), undefined, {
+        samples,
+        crossSectionPlatform: () => true
+      })
+      expect(res.sources.every((s) => s === 'model')).toBe(true)
+      expect(res.heights.every((h) => h === 7.3)).toBe(true)
+    }
+    // 场景 C：沿路很长但横断面探针多数不通过（栏杆 / 树冠类）→ 整段拒绝
+    {
+      const samples = mkSamples(6)
+      const model = samples.map(() => ({ height: 1.2, source: 'model' as const }))
+      const terrain = samples.map(() => 0)
+      let calls = 0
+      const res = resolveMixedSamples(model, terrain, samples.map(() => 'auto' as const), undefined, {
+        samples,
+        crossSectionPlatform: () => {
+          calls++
+          return false
+        }
+      })
+      expect(calls).toBeGreaterThan(0)
+      expect(res.sources.every((s) => s === 'terrain')).toBe(true)
+      expect(res.heights.every((h) => h === 0)).toBe(true)
+    }
+    // 场景 D：高差阈值 maxModelHeightDiff 直接拒绝超过上限的模型面
+    {
+      const samples = mkSamples(6)
+      const model = samples.map(() => ({ height: 7.3, source: 'model' as const }))
+      const terrain = samples.map(() => 0)
+      const res = resolveMixedSamples(
+        model,
+        terrain,
+        samples.map(() => 'auto' as const),
+        { maxModelHeightDiff: 3, platformCheck: false },
+        { samples, crossSectionPlatform: () => true }
+      )
+      expect(res.sources.every((s) => s === 'terrain')).toBe(true)
+      expect(res.warnings.some((w) => w.includes('超过上限'))).toBe(true)
+      // 平台判定关闭但阈值放宽到 10m → 采用模型
+      const res2 = resolveMixedSamples(
+        model,
+        terrain,
+        samples.map(() => 'auto' as const),
+        { maxModelHeightDiff: 10, platformCheck: false },
+        { samples, crossSectionPlatform: () => true }
+      )
+      expect(res2.sources.every((s) => s === 'model')).toBe(true)
+    }
+    // 场景 E：关闭平台判定（platformCheck:false）恢复旧的「命中即模型」行为
+    {
+      const samples = mkSamples(5)
+      const model = samples.map((_, i) =>
+        i === 2 ? { height: 7.3, source: 'model' as const } : null
+      )
+      const terrain = samples.map(() => 0)
+      const res = resolveMixedSamples(
+        model,
+        terrain,
+        samples.map(() => 'auto' as const),
+        { platformCheck: false },
+        { samples, crossSectionPlatform: () => false }
+      )
+      expect(res.sources[2]).toBe('model')
+      expect(res.heights[2]).toBe(7.3)
+    }
+    // 场景 F：自定义回调 acceptModelSample —— false 丢弃、true 跳过内置判定、undefined 走内置
+    {
+      const samples = mkSamples(5)
+      const model = samples.map((_, i) =>
+        i === 2 ? { height: 7.3, source: 'model' as const } : null
+      )
+      const terrain = samples.map(() => 0)
+      const seen: Array<{ index?: number; diff?: number; lng?: number }> = []
+      const rejected = resolveMixedSamples(
+        model,
+        terrain,
+        samples.map(() => 'auto' as const),
+        {
+          acceptModelSample: (ctx) => {
+            seen.push({ index: ctx.index, diff: ctx.heightDiff, lng: ctx.lng })
+            return false
+          }
+        },
+        { samples }
+      )
+      expect(seen.length).toBe(1)
+      expect(seen[0].index).toBe(2)
+      expect(seen[0].diff).toBeCloseTo(7.3, 5)
+      expect(seen[0].lng).toBeCloseTo(samples[2].lng, 8)
+      expect(rejected.sources[2]).toBe('terrain')
+      const forced = resolveMixedSamples(
+        model,
+        terrain,
+        samples.map(() => 'auto' as const),
+        { acceptModelSample: () => true },
+        { samples, crossSectionPlatform: () => false }
+      )
+      expect(forced.sources[2]).toBe('model')
+      expect(forced.heights[2]).toBe(7.3)
+      const passthrough = resolveMixedSamples(
+        model,
+        terrain,
+        samples.map(() => 'auto' as const),
+        { acceptModelSample: () => undefined },
+        { samples, crossSectionPlatform: () => false }
+      )
+      expect(passthrough.sources[2]).toBe('terrain')
+    }
   })
 
   it('blendMixedSources：来源切换带内平滑过渡，超 maxBlendStep 保持硬切换', () => {
@@ -3131,6 +3290,35 @@ describe('Road Step7：混合采样、缓存、拾取与渲染', () => {
     const positions = road._positionsFromLngLat(road._centerlineLngLat(state), state)
     expect(positions[0].height).toBeCloseTo(51, 5)
     expect(positions[positions.length - 1].height).toBeCloseTo(11, 5)
+    road.destroy()
+  })
+
+  it('模型包围球粗筛按球心高程比较，不把千米高程地形上的模型误判为不命中', () => {
+    const Cesium: any = makeCesiumWith3d()
+    // 简化为平面米制坐标，保留 x/y/z，便于验证三维距离
+    Cesium.Cartesian3.fromDegrees = (lng: number, lat: number, height = 0) => ({
+      x: (lng - 104) * 111319.49,
+      y: (lat - 30) * 111319.49,
+      z: height
+    })
+    Cesium.Cartographic.fromCartesian = (c: any) => ({
+      longitude: 104 + c.x / 111319.49,
+      latitude: 30 + c.y / 111319.49,
+      height: c.z
+    })
+    const viewer = makeViewer()
+    ;(viewer.scene.globe as any).ellipsoid = {}
+    const road: any = new Road(viewer, Cesium)
+    const center = Cesium.Cartesian3.fromDegrees(104.005, 30, 1020)
+    const fakeModel = {
+      isModel: true,
+      _ready: true,
+      boundingSphere: { center, radius: 100 }
+    }
+    road._collectSceneSurfacePrimitives = () => ({ models: [fakeModel], tilesets: [] })
+    // 旧实现用 height=0 的椭球面点去比，1020m 高程的球心会永远落在包围球外
+    expect(road._modelMayHitAt(104.005, 30.0001)).toBe(true)
+    expect(road._modelMayHitAt(104.02, 30)).toBe(false)
     road.destroy()
   })
 
@@ -3394,6 +3582,83 @@ describe('Road Step7：混合采样、缓存、拾取与渲染', () => {
       }
     }
     expect(crossings).toBe(2)
+    road.destroy()
+  })
+
+  it('混合贴地：门楼屋顶（窄且远高于地面）不会被中心线与边线当成可通行路面', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 0)
+    road.applyState([
+      mixedRoad('roof', { width: 6, mixed: { blendMeters: 3 } }, [
+        { lng: 104.0, lat: 30 },
+        { lng: 104.01, lat: 30 }
+      ])
+    ])
+    const state = road.getRoad('roof')
+    const centerline: any[] = road._centerlineLngLat(state)
+    // 以中心线中间某站为中心放一座 8.6m × 2.6m 的门楼：屋顶高出地面 7.3m
+    const host = centerline[Math.floor(centerline.length / 2)]
+    const mPerDegLat = 111319.49079327358
+    const cosLat = Math.cos((host.lat * Math.PI) / 180)
+    const halfAlongLng = 1.3 / (mPerDegLat * cosLat)
+    const halfAcrossLat = 4.3 / mPerDegLat
+    const onRoof = (lng: number, lat: number) =>
+      Math.abs(lng - host.lng) <= halfAlongLng && Math.abs(lat - host.lat) <= halfAcrossLat
+    road.setModelHeightProvider({
+      sampleHeight: (lng: number, lat: number) => (onRoof(lng, lat) ? 7.3 : null),
+      sampleHeightWithSource: (lng: number, lat: number) =>
+        onRoof(lng, lat) ? { height: 7.3, source: 'model' } : null
+    })
+    const roofStations = centerline.filter((p: any) => onRoof(p.lng, p.lat)).length
+    expect(roofStations).toBeGreaterThan(0)
+
+    // 默认开启平台判定：屋顶上的中心线 / 边线命中都被拒绝，整条路贴地面 0
+    const samples = road.getClampSamples('roof')
+    expect(samples.every((s: any) => s.source === 'terrain' && Math.abs(s.height) < 1e-6)).toBe(true)
+    const band = road._buildRenderBand(road.getRoad('roof'), centerline, 6)
+    expect(band.base.points.every((p: any) => Math.abs(p.height) < 1e-6)).toBe(true)
+    expect(band.base.left.every((p: any) => Math.abs(p.height) < 1e-6)).toBe(true)
+    expect(band.base.right.every((p: any) => Math.abs(p.height) < 1e-6)).toBe(true)
+
+    // 关闭平台判定（旧行为）时才会爬上门楼屋顶：说明爬升正是被新过滤挡住的
+    road.setSurface('roof', { mixed: { blendMeters: 3, platformCheck: false } })
+    const legacy = road.getClampSamples('roof')
+    expect(legacy.some((s: any) => s.source === 'model' && Math.abs(s.height - 7.3) < 1e-6)).toBe(true)
+    road.destroy()
+  })
+
+  it('混合贴地：沿路很长的窄栏杆顶（横断面探针落空）同样不会被当成路面', () => {
+    const Cesium = makeCesiumWith3d()
+    const road: any = new Road(makeViewer(), Cesium)
+    road.setHeightProvider(() => 0)
+    // 沿整条道路中线延伸的窄栏杆：宽 0.3m、高 1.2m
+    const onRail = (lng: number, lat: number) =>
+      Math.abs(lat - 30) <= 0.15 / 111319.49079327358 && lng >= 104.0 && lng <= 104.01
+    road.setModelHeightProvider({
+      sampleHeight: (lng: number, lat: number) => (onRail(lng, lat) ? 1.2 : null),
+      sampleHeightWithSource: (lng: number, lat: number) =>
+        onRail(lng, lat) ? { height: 1.2, source: 'model' } : null
+    })
+    road.applyState([
+      mixedRoad('rail', { width: 8, mixed: { blendMeters: 3 } }, [
+        { lng: 104.0, lat: 30 },
+        { lng: 104.01, lat: 30 }
+      ])
+    ])
+    const samples = road.getClampSamples('rail')
+    expect(samples.length).toBeGreaterThan(5)
+    expect(samples.every((s: any) => s.source === 'terrain' && Math.abs(s.height) < 1e-6)).toBe(true)
+
+    // 自定义回调放行后（或关闭平台判定）仍可按模型 / 其它规则决定
+    road.setSurface('rail', {
+      mixed: {
+        blendMeters: 3,
+        acceptModelSample: (ctx: any) => ctx.source === 'center' && ctx.heightDiff > 1
+      }
+    })
+    const forced = road.getClampSamples('rail')
+    expect(forced.some((s: any) => s.source === 'model' && Math.abs(s.height - 1.2) < 1e-6)).toBe(true)
     road.destroy()
   })
 })
@@ -4218,6 +4483,297 @@ describe('道路采样跳过相交物体立面缝隙（90° 折弯修复）', ()
     road.setHeightProvider((lng: number) => ((lng - crackLng) * M_PER_DEG_LNG < 0 ? 20 : 4))
     current = { lng: crackLng + 0.00004, lat: lat0, height: 4 }
     expect(road._pickLngLat({ x: 1, y: 1 }, 'terrain')).not.toBeNull()
+    road.destroy()
+  })
+})
+
+describe('issue #119：Road 拖拽相机锁 / 混合采样 / 缝隙拾取 / beginInsertPoint', () => {
+  const makeController = () => ({
+    enableInputs: true,
+    enableRotate: true,
+    enableTranslate: true,
+    enableZoom: true,
+    enableTilt: true,
+    enableLook: true
+  })
+
+  const attachWindowMock = (viewer: any) => {
+    const docListeners = new Map<string, Set<any>>()
+    const winListeners = new Map<string, Set<any>>()
+    const makeTarget = (map: Map<string, Set<any>>) => ({
+      addEventListener: (type: string, fn: any) => {
+        if (!map.has(type)) map.set(type, new Set())
+        map.get(type)!.add(fn)
+      },
+      removeEventListener: (type: string, fn: any) => {
+        map.get(type)?.delete(fn)
+      }
+    })
+    const doc: any = makeTarget(docListeners)
+    doc.visibilityState = 'visible'
+    doc.hidden = false
+    const win: any = makeTarget(winListeners)
+    doc.defaultView = win
+    const canvas: any = viewer.scene.canvas
+    canvas.ownerDocument = doc
+    canvas.addEventListener = vi.fn()
+    canvas.removeEventListener = vi.fn()
+    const fire = (map: Map<string, Set<any>>, type: string, ev: any = {}) => {
+      map.get(type)?.forEach((fn) => fn(ev))
+    }
+    return { doc, win, docListeners, winListeners, fire }
+  }
+
+  const wait = (ms = 50) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  it('拖拽异常中断（blur / pointercancel）与公开 API 都会恢复相机输入并中止拖拽', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    const controller = makeController()
+    ;(viewer.scene as any).screenSpaceCameraController = controller
+    const { winListeners, fire } = attachWindowMock(viewer)
+    const road: any = new Road(viewer, Cesium)
+    road.applyState([VALID_ROAD])
+    const [state] = road.getAllRoads()
+    road.select(state.id)
+
+    const handleId = `__road-handle#${state.id}#0`
+    viewer.scene.pick = () => ({ id: handleId })
+    const handler = road._handleHandler
+    const { LEFT_DOWN, MOUSE_MOVE, LEFT_UP } = Cesium.ScreenSpaceEventType
+
+    // 窗口失焦：中止拖拽、还原控制点并恢复相机
+    handler.actions[LEFT_DOWN]({ position: { x: 104.06, y: 30.67 } })
+    expect(controller.enableInputs).toBe(false)
+    handler.actions[MOUSE_MOVE]({ endPosition: { x: 104.2, y: 30.8 } })
+    expect(road.getRoad(state.id).points[0].lng).toBeCloseTo(104.2, 5)
+    expect(typeof road._onWindowBlur).toBe('function')
+    expect(winListeners.get('blur')?.size).toBeGreaterThan(0)
+    fire(winListeners, 'blur')
+    expect(controller.enableInputs).toBe(true)
+    expect(road._drag).toBeNull()
+    expect(road.getRoad(state.id).points[0].lng).toBeCloseTo(104.06, 5)
+
+    // pointercancel：同样恢复相机并还原
+    handler.actions[LEFT_DOWN]({ position: { x: 104.06, y: 30.67 } })
+    expect(controller.enableInputs).toBe(false)
+    fire(winListeners, 'pointercancel')
+    expect(controller.enableInputs).toBe(true)
+    expect(road._drag).toBeNull()
+
+    // releaseCameraLock 只解锁相机；abortDrag 终止拖拽并还原几何
+    handler.actions[LEFT_DOWN]({ position: { x: 104.06, y: 30.67 } })
+    handler.actions[MOUSE_MOVE]({ endPosition: { x: 104.25, y: 30.9 } })
+    road.releaseCameraLock()
+    expect(controller.enableInputs).toBe(true)
+    expect(road._drag).not.toBeNull()
+    expect(road.abortDrag()).toBe(true)
+    expect(road._drag).toBeNull()
+    expect(controller.enableInputs).toBe(true)
+    expect(road.getRoad(state.id).points[0].lng).toBeCloseTo(104.06, 5)
+    // 幂等：无拖拽时 abortDrag 返回 false
+    expect(road.abortDrag()).toBe(false)
+
+    // 画布外 pointerup：正常结束并保留本次拖动结果
+    handler.actions[LEFT_DOWN]({ position: { x: 104.06, y: 30.67 } })
+    handler.actions[MOUSE_MOVE]({ endPosition: { x: 104.18, y: 30.78 } })
+    fire(winListeners, 'pointerup')
+    expect(controller.enableInputs).toBe(true)
+    expect(road._drag).toBeNull()
+    expect(road.getRoad(state.id).points[0].lng).toBeCloseTo(104.18, 5)
+    road.destroy()
+  })
+
+  it('拖拽 watchdog 超时自动中止并释放相机锁', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    const controller = makeController()
+    ;(viewer.scene as any).screenSpaceCameraController = controller
+    vi.useFakeTimers()
+    const road: any = new Road(viewer, Cesium)
+    try {
+      road.applyState([VALID_ROAD])
+      const [state] = road.getAllRoads()
+      road.select(state.id)
+      viewer.scene.pick = () => ({ id: `__road-handle#${state.id}#0` })
+      const handler = road._handleHandler
+      handler.actions[Cesium.ScreenSpaceEventType.LEFT_DOWN]({ position: { x: 104.06, y: 30.67 } })
+      expect(controller.enableInputs).toBe(false)
+      expect(road._drag).not.toBeNull()
+      vi.advanceTimersByTime(30000)
+      expect(road._drag).toBeNull()
+      expect(controller.enableInputs).toBe(true)
+      expect(road.getRoad(state.id).points[0].lng).toBeCloseTo(104.06, 5)
+    } finally {
+      road.destroy()
+      vi.useRealTimers()
+    }
+  })
+
+  it('mixed 拖拽期复用采样缓存：第二帧 provider 调用明显少于首帧，松手后全量重算', async () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    const road: any = new Road(viewer, Cesium)
+    const points = Array.from({ length: 12 }, (_, i) => ({
+      lng: 104 + i * 0.0015,
+      lat: 30 + Math.sin(i) * 0.0004
+    }))
+    const heightProvider = vi.fn(() => 10)
+    const modelProvider = vi.fn(() => null)
+    road.setHeightProvider(heightProvider)
+    road.setModelHeightProvider({ sampleHeightWithSource: modelProvider })
+    road.applyState([
+      {
+        id: 'drag-cache',
+        points,
+        surface: { width: 6, clamp: 'mixed', mixed: { blendMeters: 3 } },
+        createdAt: '2026-01-01T00:00:00.000Z'
+      }
+    ])
+    road.select('drag-cache')
+    const handler = road._handleHandler
+    const { LEFT_DOWN, MOUSE_MOVE, LEFT_UP } = Cesium.ScreenSpaceEventType
+    viewer.scene.pick = () => ({ id: `__road-handle#drag-cache#5` })
+
+    handler.actions[LEFT_DOWN]({ position: { x: points[5].lng, y: points[5].lat } })
+    modelProvider.mockClear()
+    heightProvider.mockClear()
+    handler.actions[MOUSE_MOVE]({ endPosition: { x: 104.008, y: 30.0005 } })
+    await wait()
+    const firstFrameModels = modelProvider.mock.calls.length
+    const firstFrameTerrain = heightProvider.mock.calls.length
+    expect(firstFrameModels).toBeGreaterThan(50)
+
+    modelProvider.mockClear()
+    heightProvider.mockClear()
+    handler.actions[MOUSE_MOVE]({ endPosition: { x: 104.0082, y: 30.0006 } })
+    await wait()
+    const secondFrameModels = modelProvider.mock.calls.length
+    const secondFrameTerrain = heightProvider.mock.calls.length
+    // 只有受影响的控制点相邻段会重新采样，未变动段落全部命中坐标缓存
+    expect(secondFrameModels).toBeLessThan(firstFrameModels * 0.5)
+    expect(secondFrameTerrain).toBeLessThan(firstFrameTerrain * 0.7)
+
+    modelProvider.mockClear()
+    heightProvider.mockClear()
+    handler.actions[LEFT_UP]()
+    // 松手时拖拽缓存已清空，按完整精度全量采样一次
+    expect(modelProvider.mock.calls.length).toBeGreaterThan(secondFrameModels * 1.4)
+    expect(road._dragSampleCache).toBeNull()
+    road.destroy()
+  })
+
+  it('mixed.dragPreview 降低拖拽预览采样频率，松手仍全质量重建', async () => {
+    const makeRoadWithDragFrame = async (mixedExtra: any) => {
+      const Cesium = makeCesium()
+      const viewer = makeViewer()
+      const road: any = new Road(viewer, Cesium)
+      const points = Array.from({ length: 12 }, (_, i) => ({
+        lng: 104 + i * 0.0015,
+        lat: 30 + Math.sin(i) * 0.0004
+      }))
+      const modelProvider = vi.fn(() => null)
+      const heightProvider = vi.fn(() => 10)
+      road.setHeightProvider(heightProvider)
+      road.setModelHeightProvider({ sampleHeightWithSource: modelProvider })
+      road.applyState([
+        {
+          id: 'drag-preview',
+          points,
+          surface: {
+            width: 6,
+            clamp: 'mixed',
+            mixed: { blendMeters: 3, ...mixedExtra }
+          },
+          createdAt: '2026-01-01T00:00:00.000Z'
+        }
+      ])
+      road.select('drag-preview')
+      const handler = road._handleHandler
+      const { LEFT_DOWN, MOUSE_MOVE, LEFT_UP } = Cesium.ScreenSpaceEventType
+      viewer.scene.pick = () => ({ id: `__road-handle#drag-preview#5` })
+      handler.actions[LEFT_DOWN]({ position: { x: points[5].lng, y: points[5].lat } })
+      modelProvider.mockClear()
+      heightProvider.mockClear()
+      handler.actions[MOUSE_MOVE]({ endPosition: { x: 104.008, y: 30.0005 } })
+      await wait()
+      return {
+        road,
+        handler,
+        modelCalls: modelProvider.mock.calls.length,
+        terrainCalls: heightProvider.mock.calls.length,
+        finalize: () => {
+          handler.actions[LEFT_UP]()
+          road.destroy()
+        }
+      }
+    }
+    const full = await makeRoadWithDragFrame({})
+    const preview = await makeRoadWithDragFrame({ dragPreview: true })
+    expect(preview.modelCalls).toBeLessThan(full.modelCalls * 0.75)
+    expect(preview.terrainCalls).toBeLessThan(full.terrainCalls * 0.75)
+    full.finalize()
+    preview.finalize()
+  })
+
+  it('mixed 拾取：高架模型平台不会被误判成缝隙底；gapFloorPick:false 可关闭过滤', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    const road: any = new Road(viewer, Cesium)
+    // 平坦地形 10m，模型 provider 返回整片 15m 高架平台；点在桥边地形上
+    road.setHeightProvider(() => 10)
+    road.setModelHeightProvider({
+      sampleHeight: () => 15,
+      sampleHeightWithSource: () => ({ height: 15, source: 'model' })
+    })
+    road.setSurfacePicker(() => ({ lng: 104.004, lat: 30, height: 10 }))
+    const hit = road._pickLngLat({ x: 1, y: 1 }, 'mixed', {})
+    expect(hit).not.toBeNull()
+    expect(hit?.height).toBeCloseTo(10, 5)
+
+    // 真正的近垂直地形缝隙（两侧台地 20m，缝底 4m）仍会被过滤
+    const M_PER_DEG = 111319.49079327358
+    const M_PER_DEG_LNG = M_PER_DEG * Math.cos((30 * Math.PI) / 180)
+    const crackLng = 104.004
+    const crackProvider = (lng: number) =>
+      Math.abs((lng - crackLng) * M_PER_DEG_LNG) < 0.45 ? 4 : 20
+    road.setHeightProvider(crackProvider)
+    road.setModelHeightProvider(null)
+    road.setSurfacePicker(() => ({ lng: crackLng, lat: 30, height: 4 }))
+    expect(road._pickLngLat({ x: 1, y: 1 }, 'mixed', {})).toBeNull()
+    expect(
+      road._pickLngLat({ x: 1, y: 1 }, 'mixed', { gapFloorPick: false })
+    ).not.toBeNull()
+    road.destroy()
+  })
+
+  it('beginInsertPoint 返回布尔值：缺失 / 融合锁定道路返回 false 且不注册点击监听', () => {
+    const Cesium = makeCesium()
+    const viewer = makeViewer()
+    const road: any = new Road(viewer, Cesium)
+    road.applyState([VALID_ROAD])
+    const [state] = road.getAllRoads()
+    expect(road.beginInsertPoint('missing')).toBe(false)
+    expect(road._insertHandler).toBeNull()
+
+    road.applyState([
+      {
+        id: 'locked-road',
+        points: [
+          { lng: 104.0, lat: 30 },
+          { lng: 104.01, lat: 30 }
+        ],
+        surface: { width: 6, clamp: 'terrain' },
+        mergeRef: { junctionId: 'j1', hostRoadId: 'host', end: 'start' },
+        createdAt: '2026-01-01T00:00:00.000Z'
+      }
+    ])
+    expect(road.beginInsertPoint('locked-road')).toBe(false)
+    expect(road._insertHandler).toBeNull()
+
+    expect(road.beginInsertPoint(state.id)).toBe(true)
+    expect(road._insertHandler).not.toBeNull()
+    road.cancelInsertPoint()
     road.destroy()
   })
 })

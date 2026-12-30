@@ -82,7 +82,14 @@ a white bar with a cross end and a direction arrow.
 - Drag the cross arms: changes that point's curvature `curve` (0 equals a sharp corner, 1 the
   default smooth), same as `kit.road.setPointCurve(id, index, 0.4)`;
 - To add a bend: `kit.road.beginInsertPoint(id)`, then click the ground to insert a point
-  in the nearest segment;
+  in the nearest segment; it returns a `boolean` — `false` (without registering a click
+  listener) when the road is missing or locked by road fusion, so the UI never enters a fake
+  "inserting" state;
+- Camera input is always restored after a handle drag. Abnormal interruptions (pointerup outside
+  the canvas, window `blur`, `pointercancel`, `visibilitychange` hidden, `Esc`, or a 30 s
+  no-pointer watchdog) abort the drag, restore the pre-drag control points and unlock the camera.
+  You can also call `kit.road.releaseCameraLock()` (camera only, idempotent) or
+  `kit.road.abortDrag()` (abort drag, restore geometry, returns whether a drag was active);
 - Control-point dots, cross arms, tangent tips and direction arrows are all aligned to the **final
   height of the rendered centreline**: when the road surface is raised by gap repair on terrain
   steps or vertical faces, the handles stay on the road elevation instead of floating on the face
@@ -92,6 +99,8 @@ a white bar with a cross end and a direction arrow.
 ```ts
 kit.road.setActivePoint(3)        // expand only the 4th point's tangent handle
 kit.road.setHandlesVisible(false) // hide control points, keep the finished surface
+kit.road.abortDrag()              // abnormal-interruption fallback: abort drag and restore
+kit.road.releaseCameraLock()      // abnormal-interruption fallback: only restore camera input
 ```
 
 ## Usage 3: width, material, texture and UV
@@ -386,7 +395,14 @@ kit.road.startDraw({
     modelId: 'foundation-test-model', // optional: only treat this model as the clamp target
     blendMeters: 3,         // model ↔ ground transition distance (m), 0 = hard switch
     maxBlendStep: 1.5,      // max height step allowed in the blend band (m), otherwise hard switch + warning
-    fallback: 'terrain'     // surface when no model is hit: 'terrain' | 'ground'
+    fallback: 'terrain',    // surface when no model is hit: 'terrain' | 'ground'
+    platformCheck: true,    // default on: only continuous gentle platforms count as drivable (filters roofs / railings / tree crowns / narrow parts)
+    minPlatformRun: 6,      // minimum along-road length of a platform run (m), 0 = no limit
+    maxPlatformSlope: 0.5,  // max slope of the platform surface (rise / run, 0.5 ≈ 26.6°)
+    maxModelHeightDiff: Infinity, // optional: max |model - ground| height diff (m); beyond it fall back to ground
+    acceptModelSample: (ctx) => undefined, // optional filter: false rejects / true accepts / undefined uses built-in checks
+    gapFloorPick: true,     // optional: gap-floor pick filter in mixed mode; false disables it
+    dragPreview: false      // optional: true or { sampleStride: 2 } downsamples while dragging; full rebuild on release
   }
 })
 
@@ -413,6 +429,18 @@ const samples = kit.road.getClampSamples(roadId)
   also raise `blendMeters` / `maxBlendStep`, or model a sloped edge on the asset itself;
 - Before async detailed model sampling finishes the surface falls back to the ground, then
   re-bakes automatically once results arrive;
+- **Traversability filtering (roofs / railings / tree crowns / narrow parts)**: `auto` samples no longer
+  take any model-provider hit as road surface. Model hits from the centerline and both edge lines must pass
+  built-in checks: (1) the `acceptModelSample` callback (`false` rejects, `true` skips built-in checks,
+  `undefined` falls through; context has `index / lng / lat / height / terrainHeight / heightDiff /
+  desired / source`); (2) the `maxModelHeightDiff` threshold (default `Infinity`, no hard cutoff);
+  (3) platform detection (`platformCheck`, on by default): four model probes at ±d around the hit
+  (d = road width / 4, clamped to 1.5 ~ 4 m) must hit the model at least 3 times with heights within
+  `maxPlatformSlope`, and the contiguous along-road run must be at least `minPlatformRun` long (default 6 m,
+  cross-sections of several stations are sampled and voted). Failing samples fall back to ground with a
+  warning. Gatehouse roofs, railing tops and tree crowns therefore no longer drag the road up a steep ramp;
+  control points explicitly tagged `clamp: 'model'` bypass this filter. Set `platformCheck: false` to
+  restore the legacy "any hit uses the model" behavior;
 - **Vertical gaps between intersecting objects**: where edited terrain meets a model, or two models
   intersect, a narrow seam can leave a near-vertical face at the bottom instead of a top surface.
   Road sampling / point picking detects a gap bottom whose opposite sides are both clearly higher and
@@ -424,7 +452,16 @@ const samples = kit.road.getClampSamples(roadId)
   on such a gap bottom is rejected as a failed pick. Near-vertical face hits are kept only for a
   **standalone model** (not intersecting other models or terrain); face hits on intersecting models
   are skipped during ray picking. A plain one-sided cliff / standalone model side wall still
-  follows the face as before;
+  follows the face as before. **In mixed clamping (`clamp: 'mixed'`) the gap probes only use
+  terrain / ground height**, so elevated model platforms such as bridge decks no longer make the
+  valid terrain beside or under the bridge look like a gap bottom; set `mixed.gapFloorPick: false`
+  if your host scene still needs the filter disabled;
+- **Mixed-clamp drag performance**: while dragging a control point, model / terrain provider results
+  are cached by coordinate, so only segments adjacent to the moved control point are resampled and
+  unchanged segments reuse cached values. Sampling stays at full station density during drag by
+  default to preserve clamping fidelity; set `mixed.dragPreview: true` (default stride 2) or
+  `{ sampleStride: n }` to downsample the drag preview. On pointerup the cache is cleared and a
+  full-quality rebuild runs once;
 - The `roadTerrain` demo exposes an `addFoundationModel()` test helper that drops
   `public/static/data/model/foundation.glb` at the center of the initial edit area so you can
   try model / mixed clamping right away.
@@ -454,7 +491,10 @@ const samples = kit.road.getClampSamples(roadId)
   clamping use `getClampSamples(roadId)` to see whether each point resolved to `model` or `terrain`.
 - **Mixed clamping still puts half the road on the ground**: with `mode: 'by-point'` check that control
   points are tagged `clamp: 'model'`; with `model-first` check that `mixed.modelId` matches the scene
-  model entity id and that the model is visible while sampling.
+  model entity id and that the model is visible while sampling. If a clearly raised model section still
+  resolves to ground, it likely failed the platform check (narrow / steep / too short run): inspect the
+  sources from `getClampSamples(roadId)`, then lower `minPlatformRun`, raise `maxPlatformSlope`, or
+  whitelist that area via `acceptModelSample` if it really should be clamped.
 
 ## Full example
 

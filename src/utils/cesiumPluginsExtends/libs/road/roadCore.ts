@@ -12,6 +12,9 @@ import type {
   RoadMergeKind,
   RoadMixedClampConfig,
   RoadMixedClampMode,
+  RoadModelSampleFilter,
+  RoadModelSampleFilterContext,
+  RoadPlatformRunFilterResult,
   RoadPointClamp,
   RoadRouteLeg,
   RoadState,
@@ -1512,6 +1515,12 @@ export function validateRoadState(
 export const ROAD_MIXED_DEFAULT_BLEND_METERS = 3
 /** 混合贴地默认允许过渡的最大高差（米） */
 export const ROAD_MIXED_DEFAULT_MAX_BLEND_STEP = 1.5
+/** auto 采样点模型与地面高差不超过该值（米）时视为贴地表面，无需平台判定 */
+export const ROAD_MIXED_DEFAULT_FLAT_TOLERANCE = 0.25
+/** 平台连续段默认最小沿路长度（米） */
+export const ROAD_MIXED_DEFAULT_MIN_PLATFORM_RUN = 6
+/** 平台表面默认允许最大坡度（高差 / 水平距离；0.5 ≈ 26.6°） */
+export const ROAD_MIXED_DEFAULT_MAX_PLATFORM_SLOPE = 0.5
 
 /** 归一化后的混合贴地配置（缺省值已补齐） */
 export interface NormalizedRoadMixedClampConfig {
@@ -1520,6 +1529,26 @@ export interface NormalizedRoadMixedClampConfig {
   blendMeters: number
   maxBlendStep: number
   fallback: 'terrain' | 'ground'
+  maxModelHeightDiff: number
+  platformCheck: boolean
+  minPlatformRun: number
+  maxPlatformSlope: number
+  acceptModelSample?: RoadModelSampleFilter
+}
+
+/** 回调身份编号缓存：同一函数返回同一编号，用于渲染缓存 key */
+const mixedFilterCallbackIds = new WeakMap<Function, number>()
+let nextMixedFilterCallbackId = 1
+
+/** 取混合过滤回调的身份编号（无回调为 0），供渲染缓存 key 区分不同回调 */
+export function getMixedFilterCallbackId(filter?: RoadModelSampleFilter | null): number {
+  if (typeof filter !== 'function') return 0
+  let id = mixedFilterCallbackIds.get(filter)
+  if (!id) {
+    id = nextMixedFilterCallbackId++
+    mixedFilterCallbackIds.set(filter, id)
+  }
+  return id
 }
 
 /** 补齐混合贴地默认值，非法数值回退默认；不修改入参 */
@@ -1528,6 +1557,9 @@ export function resolveMixedClampConfig(
 ): NormalizedRoadMixedClampConfig {
   const blend = config?.blendMeters
   const step = config?.maxBlendStep
+  const diff = config?.maxModelHeightDiff
+  const run = config?.minPlatformRun
+  const slope = config?.maxPlatformSlope
   const normalized: NormalizedRoadMixedClampConfig = {
     mode: config?.mode === 'by-point' ? 'by-point' : 'model-first',
     modelId: typeof config?.modelId === 'string' && config.modelId ? config.modelId : undefined,
@@ -1535,9 +1567,30 @@ export function resolveMixedClampConfig(
       isFiniteNumber(blend) && blend >= 0 ? blend : ROAD_MIXED_DEFAULT_BLEND_METERS,
     maxBlendStep:
       isFiniteNumber(step) && step >= 0 ? step : ROAD_MIXED_DEFAULT_MAX_BLEND_STEP,
-    fallback: config?.fallback === 'ground' ? 'ground' : 'terrain'
+    fallback: config?.fallback === 'ground' ? 'ground' : 'terrain',
+    maxModelHeightDiff: isFiniteNumber(diff) && diff > 0 ? diff : Infinity,
+    platformCheck: config?.platformCheck !== false,
+    minPlatformRun:
+      isFiniteNumber(run) && run >= 0 ? run : ROAD_MIXED_DEFAULT_MIN_PLATFORM_RUN,
+    maxPlatformSlope:
+      isFiniteNumber(slope) && slope > 0 ? slope : ROAD_MIXED_DEFAULT_MAX_PLATFORM_SLOPE,
+    acceptModelSample:
+      typeof config?.acceptModelSample === 'function' ? config.acceptModelSample : undefined
   }
   return normalized
+}
+
+/** 判断是否为已补齐默认值的配置（避免重复归一化丢失 Infinity / 回调） */
+function isNormalizedMixedConfig(
+  config: RoadMixedClampConfig | NormalizedRoadMixedClampConfig
+): config is NormalizedRoadMixedClampConfig {
+  const c = config as NormalizedRoadMixedClampConfig
+  return (
+    typeof c.platformCheck === 'boolean' &&
+    typeof c.maxPlatformSlope === 'number' &&
+    typeof c.minPlatformRun === 'number' &&
+    typeof c.maxModelHeightDiff === 'number'
+  )
 }
 
 /** 判断两条道路的混合贴地配置是否一致（缺省值按默认语义比较） */
@@ -1552,7 +1605,13 @@ export function isMixedClampConfigEqual(
     x.modelId === y.modelId &&
     x.blendMeters === y.blendMeters &&
     x.maxBlendStep === y.maxBlendStep &&
-    x.fallback === y.fallback
+    x.fallback === y.fallback &&
+    x.maxModelHeightDiff === y.maxModelHeightDiff &&
+    x.platformCheck === y.platformCheck &&
+    x.minPlatformRun === y.minPlatformRun &&
+    x.maxPlatformSlope === y.maxPlatformSlope &&
+    getMixedFilterCallbackId(x.acceptModelSample) ===
+      getMixedFilterCallbackId(y.acceptModelSample)
   )
 }
 
@@ -1661,17 +1720,124 @@ export interface RoadMixedResolution {
   warnings: string[]
 }
 
+/** resolveMixedSamples 的可选空间上下文：提供后启用模型平台连续性判定 */
+export interface RoadMixedSampleContext {
+  /** 采样点序列（与 modelSamples 下标对齐），用于沿路长度 / 坡度判定与回调坐标 */
+  samples?: RoadLngLat[]
+  /** 道路宽度（米） */
+  width?: number
+  /**
+   * 横断面平台探针（由调用方实现模型采样）：返回该站位的模型表面是否在横断面上
+   * 连续覆盖路面。每个连续段抽检若干站位，多数通过才整段采用模型高程。
+   */
+  crossSectionPlatform?: (index: number, height: number, sample?: RoadLngLat) => boolean
+  /** 判定来源标记，透传给 acceptModelSample 回调 */
+  source?: 'center' | 'edge' | 'section'
+}
+
+/**
+ * 平台连续段判定：把候选模型命中按「沿路连续 + 高度缓变」切成若干段，
+ * 只有沿路长度不少于 `minPlatformRun` 且横断面抽检多数通过的段才保留。
+ *
+ * 用于过滤屋顶、栏杆、树冠、窄构件等「看着像命中模型、实际不可通行」的表面：
+ * 孤立短段（如门楼屋顶）长度不够直接丢弃；沿路很长但横断面探针大多落空的
+ * （如沿着栏杆顶走）抽检不过也整段丢弃。
+ */
+export function filterModelPlatformRuns(
+  samples: RoadLngLat[] | undefined,
+  isCandidate: Array<boolean | undefined>,
+  heights: Array<number | undefined>,
+  config?: RoadMixedClampConfig | NormalizedRoadMixedClampConfig,
+  probeCrossSection?: (index: number, height: number) => boolean
+): RoadPlatformRunFilterResult {
+  const normalized = config
+    ? isNormalizedMixedConfig(config)
+      ? config
+      : resolveMixedClampConfig(config)
+    : resolveMixedClampConfig()
+  const n = Math.max(isCandidate?.length ?? 0, heights?.length ?? 0)
+  const accepted = new Array<boolean>(n).fill(false)
+  const rejectedRuns: Array<{ start: number; end: number; length: number }> = []
+  const hasSamples = Array.isArray(samples) && samples.length >= n
+  const minRun = normalized.minPlatformRun
+  const maxSlope = normalized.maxPlatformSlope
+  const flatTol = ROAD_MIXED_DEFAULT_FLAT_TOLERANCE
+
+  const run: number[] = []
+  const flush = (): void => {
+    if (!run.length) return
+    const start = run[0]
+    const end = run[run.length - 1]
+    const length = hasSamples
+      ? haversineDistance(samples![start], samples![end])
+      : 0
+    let pass = minRun <= 0 || length + 1e-6 >= minRun
+    if (pass && probeCrossSection) {
+      const probed: number[] = []
+      if (run.length <= 5) {
+        probed.push(...run)
+      } else {
+        for (let k = 0; k < 5; k++) {
+          probed.push(run[Math.round((k * (run.length - 1)) / 4)])
+        }
+      }
+      let ok = 0
+      for (const idx of probed) {
+        let res = false
+        try {
+          res = probeCrossSection(idx, heights[idx] as number) === true
+        } catch {
+          res = false
+        }
+        if (res) ok++
+      }
+      pass = ok >= Math.max(1, Math.ceil(probed.length * 0.5))
+    }
+    if (pass) {
+      for (const idx of run) accepted[idx] = true
+    } else {
+      rejectedRuns.push({ start, end, length })
+    }
+    run.length = 0
+  }
+
+  for (let i = 0; i < n; i++) {
+    const h = heights?.[i]
+    if (!isCandidate?.[i] || !isFiniteNumber(h)) {
+      flush()
+      continue
+    }
+    if (run.length) {
+      const prev = run[run.length - 1]
+      const ph = heights[prev] as number
+      const dist = hasSamples ? haversineDistance(samples![prev], samples![i]) : 0
+      const allowed = Math.max(flatTol, maxSlope * dist)
+      if (i !== prev + 1 || Math.abs(h - ph) > allowed + 1e-9) flush()
+    }
+    run.push(i)
+  }
+  flush()
+  return { accepted, rejectedRuns }
+}
+
 /**
  * 根据显式标记 / 自动结果，从「模型样本 + 地形样本」中为每个采样点选高程与来源。
  * - `model`：模型命中用它；未命中回退地形并产生告警；
  * - `terrain`：只用地形高程；
- * - `auto`：模型命中用模型，否则用地形。
+ * - `auto`：模型命中且通过过滤后用模型，否则用地形。
+ *
+ * auto 模型命中的过滤（按顺序）：
+ * 1. `config.acceptModelSample` 自定义回调：`false` 丢弃、`true` 直接采用、`undefined` 走后续内置判定；
+ * 2. `maxModelHeightDiff` 高差阈值：模型与地面高差超过上限按地面处理；
+ * 3. `platformCheck` 平台判定（需要传入 `context.samples`）：按沿路连续段长度 +
+ *    `context.crossSectionPlatform` 横断面探针多数表决，过滤屋顶 / 栏杆 / 树冠 / 窄构件。
  */
 export function resolveMixedSamples(
   modelSamples: Array<RoadSurfaceSample | null | undefined>,
   terrainSamples: Array<number | null | undefined>,
   desiredSources: RoadPointClamp[],
-  config?: RoadMixedClampConfig
+  config?: RoadMixedClampConfig,
+  context?: RoadMixedSampleContext
 ): RoadMixedResolution {
   const n = Math.max(
     Array.isArray(modelSamples) ? modelSamples.length : 0,
@@ -1683,6 +1849,10 @@ export function resolveMixedSamples(
   const warnings: string[] = []
   const normalized = resolveMixedClampConfig(config)
   const fallbackLabel = normalized.fallback === 'ground' ? '地面' : '地形'
+  const samples = Array.isArray(context?.samples) ? context!.samples : undefined
+  /** 待平台连续性判定的 auto 模型命中：下标 -> 模型高程 */
+  const pendingModel: Array<number | undefined> = new Array(n)
+  let hasPending = false
   for (let i = 0; i < n; i++) {
     const desired = resolveMixedDesiredSource(desiredSources?.[i], normalized.mode)
     const model = modelSamples?.[i]
@@ -1714,15 +1884,112 @@ export function resolveMixedSamples(
       }
       continue
     }
-    // auto：模型优先，未命中走地形
-    if (modelHit && model) {
-      heights[i] = model.height
+    // auto：模型优先，但必须先过可通行过滤
+    if (!(modelHit && model)) {
+      if (terrainH !== undefined) {
+        heights[i] = terrainH
+        sources[i] = 'terrain'
+      } else {
+        warnings.push(`第 ${i} 个采样点未命中模型且无${fallbackLabel}高程`)
+      }
+      continue
+    }
+    const hm = model.height
+    const heightDiff = terrainH !== undefined ? Math.abs(hm - terrainH) : undefined
+    let decision: boolean | undefined
+    if (normalized.acceptModelSample) {
+      const ctx: RoadModelSampleFilterContext = {
+        index: i,
+        lng: samples?.[i]?.lng,
+        lat: samples?.[i]?.lat,
+        height: hm,
+        terrainHeight: terrainH,
+        heightDiff,
+        desired,
+        source: context?.source
+      }
+      try {
+        const res = normalized.acceptModelSample(ctx)
+        if (res === true || res === false) decision = res
+      } catch {
+        decision = undefined
+      }
+    }
+    if (decision === true) {
+      heights[i] = hm
       sources[i] = 'model'
-    } else if (terrainH !== undefined) {
-      heights[i] = terrainH
-      sources[i] = 'terrain'
-    } else {
-      warnings.push(`第 ${i} 个采样点未命中模型且无${fallbackLabel}高程`)
+      continue
+    }
+    if (decision === false) {
+      if (terrainH !== undefined) {
+        heights[i] = terrainH
+        sources[i] = 'terrain'
+      } else {
+        warnings.push(`第 ${i} 个采样点模型表面被自定义规则过滤且无${fallbackLabel}高程`)
+      }
+      continue
+    }
+    // 贴近地面（高差可忽略）直接采用模型，无需平台判定
+    if (heightDiff === undefined || heightDiff <= ROAD_MIXED_DEFAULT_FLAT_TOLERANCE) {
+      heights[i] = hm
+      sources[i] = 'model'
+      continue
+    }
+    if (heightDiff > normalized.maxModelHeightDiff) {
+      if (terrainH !== undefined) {
+        heights[i] = terrainH
+        sources[i] = 'terrain'
+        warnings.push(
+          `第 ${i} 个采样点模型表面与地面高差 ${heightDiff.toFixed(2)}m 超过上限 ${normalized.maxModelHeightDiff}m，已按${fallbackLabel}处理`
+        )
+      } else {
+        warnings.push(
+          `第 ${i} 个采样点模型表面与地面高差 ${heightDiff.toFixed(2)}m 超过上限且无${fallbackLabel}高程`
+        )
+      }
+      continue
+    }
+    // 内置平台判定需要采样点坐标；纯函数调用（无坐标）无从判断空间连续性，直接采用模型
+    if (normalized.platformCheck && samples) {
+      pendingModel[i] = hm
+      hasPending = true
+      continue
+    }
+    heights[i] = hm
+    sources[i] = 'model'
+  }
+  if (hasPending) {
+    const isCandidate = pendingModel.map((h) => isFiniteNumber(h))
+    const { accepted, rejectedRuns } = filterModelPlatformRuns(
+      samples,
+      isCandidate,
+      pendingModel,
+      normalized,
+      context?.crossSectionPlatform
+        ? (idx, h) => context.crossSectionPlatform!(idx, h, samples?.[idx])
+        : undefined
+    )
+    for (let i = 0; i < n; i++) {
+      if (!isFiniteNumber(pendingModel[i])) continue
+      if (accepted[i]) {
+        heights[i] = pendingModel[i]
+        sources[i] = 'model'
+        continue
+      }
+      const tRaw = terrainSamples?.[i]
+      if (isFiniteNumber(tRaw)) {
+        heights[i] = tRaw
+        sources[i] = 'terrain'
+      } else {
+        warnings.push(
+          `第 ${i} 个采样点模型表面不满足平台条件且无${fallbackLabel}高程`
+        )
+      }
+    }
+    for (const r of rejectedRuns) {
+      warnings.push(
+        `第 ${r.start}~${r.end} 个采样点模型表面不满足可通行平台条件（沿路连续长度 ${r.length.toFixed(1)}m），已按${fallbackLabel}处理`
+      )
     }
   }
   return { heights, sources, warnings }

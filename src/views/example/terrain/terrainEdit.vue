@@ -10,7 +10,7 @@
       </div>
 
       <div class="row">
-        <button class="btn primary" :class="{ active: painting }" :disabled="!ready" @click="toggleBrush">
+        <button class="btn primary" :class="{ active: painting }" :disabled="!ready || loading" @click="toggleBrush">
           {{ painting ? '笔刷已开启' : '开启笔刷' }}
         </button>
         <button class="btn" :disabled="!ready || loading" @click="resetArea">重建区域</button>
@@ -134,9 +134,9 @@
       </div>
 
       <div class="slider">
-        <label>材质平铺尺寸 <b>{{ materialTileSize }} m</b></label>
-        <input type="range" min="4" max="200" step="2" v-model.number="materialTileSize" @change="reapplyMaterials" />
-        <span class="hint">一块贴图覆盖多少米。2.4km 的场地建议 30m 以上；数值太小时远景会糊成一片小格子</span>
+        <label>材质平铺尺寸 <b>{{ materialTileSize > 0 ? materialTileSize + ' m' : '整体铺满（不重复）' }}</b></label>
+        <input type="range" min="0" max="200" step="2" v-model.number="materialTileSize" @change="reapplyMaterials" />
+        <span class="hint">一块贴图覆盖多少米；拉到 0 = 整张图直接铺满整个区域、不重复拼接。2.4km 的场地建议 30m 以上；数值太小时远景会糊成一片小格子</span>
       </div>
 
       <div class="group-title">模型拖拽测试</div>
@@ -200,7 +200,17 @@ import { provide } from 'vue'
 let customLoader = null
 /** 默认观察位置：泰山一带，地形起伏明显，适合演示开挖 */
 const DEFAULT_CENTER = [117.1, 36.25]
+/**
+ * 地形基准面还没采到真值时的兜底高程（米）。
+ *
+ * 泰山一带约 1200m：采样超时 / 粗基准兜底时 `getStats()` 可能是 0 或一片平面，
+ * 直接按 0 高程架相机会贴着山体（只高几百米），整屏都是被放大的糊贴图。
+ */
+const DEFAULT_FALLBACK_HEIGHT = 1200
 
+// 天地图 tk（公共演示额度）。它会被天地图服务端临时限流：限流期间瓦片全部返回
+// 429「该tk已限流」，底图一张都过不去，页面只剩缓存里的低级别糊瓦片。
+// 所以页面里配了天地图失败自动兜底（见 installTdtBasemapFallback），不依赖这个 tk 一直可用。
 const TDT_KEY = '65a5f62a964c1d5b23fa81bc34147973'
 const TDT_SUBDOMAINS = ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7']
 
@@ -324,6 +334,11 @@ export default {
       imgLayer.saturation = 1.08
       const ciaLayer = this.viewer.imageryLayers.addImageryProvider(createTdtProvider('cia'))
       ciaLayer.show = true
+      // 天地图底图兜底：tk 被限流（429）或网络不通时，天地图瓦片一张都下不来，
+      // 页面会一直停在浏览器缓存里的低级别糊瓦片（甚至只剩底色），编辑区的影像贴图也烘焙不出来。
+      // 监听影像请求错误，短时间内连续失败就自动在天地图下面垫一层 Cesium 官方世界影像，
+      // 保证底图仍然清晰可用（天地图恢复后它自己的瓦片会照常盖在上面）。
+      this.installTdtBasemapFallback([imgLayer, ciaLayer])
       // 关闭 canvas MSAA 才能把地形深度搬给 three，边缘锯齿交给 FXAA 补
       const stages = this.viewer.scene.postProcessStages
       if (stages && stages.fxaa) stages.fxaa.enabled = true
@@ -344,9 +359,14 @@ export default {
       // 单帧循环交给 three 统一驱动：先渲染 cesium，再用同一帧的相机矩阵渲染 three
       threeJs.loop(() => this.scene.update())
 
+      // 先把镜头拉到默认编辑区，不等世界地形就绪 / 600 段高度场采样完。
+      // 以前 focusArea 只在 setArea 完成后才调用：网络慢时页面会长时间停在远景地球，
+      // 看起来像「半天没有定位过去」。
+      this.focusArea()
       await this.addTerrain()
       this.ready = true
       await this.buildArea({ lng: DEFAULT_CENTER[0], lat: DEFAULT_CENTER[1] })
+      // 建区后按真实地形高程再对准一次
       this.focusArea()
       // 涂抹过程中统计不需要每帧刷新，按固定间隔采样即可
       this.statsTimer = setInterval(() => this.updateStats(), 700)
@@ -364,11 +384,87 @@ export default {
         console.log(pos)
       }, Cesium.ScreenSpaceEventType.LEFT_CLICK)
     },
+    /** 当前渲染地表的高程（米）；瓦片还没加载出来时返回 null */
+    sampleRenderedHeight (lng, lat) {
+      try {
+        const globe = this.viewer && this.viewer.scene && this.viewer.scene.globe
+        if (!globe || typeof globe.getHeight !== 'function') return null
+        const h = globe.getHeight(Cesium.Cartographic.fromDegrees(lng, lat))
+        return typeof h === 'number' && Number.isFinite(h) && h > -1000 && h < 9000 ? h : null
+      } catch (err) {
+        return null
+      }
+    },
+    /**
+     * 天地图底图失败时自动兜底到 Cesium Ion 世界影像。
+     *
+     * 公共天地图 tk 很容易被限流：瓦片请求返回 429 后会一直在重试、底图永远出不来，
+     * 看起来就是「地形加载有问题」（背景只剩浏览器缓存里的糊瓦片，甚至一片底色）。
+     * 这里监听天地图影像的请求错误，10 秒内累计失败 3 次就挂一层 Cesium 官方世界影像
+     * 垫在最底下（天地图恢复后它自己的瓦片仍会盖在上面），只加一次。
+     */
+    installTdtBasemapFallback (tdtLayers) {
+      if (!Array.isArray(tdtLayers) || !tdtLayers.length) return
+      let failures = 0
+      let windowStart = 0
+      let state = 'idle' // idle → loading → done
+      const onError = () => {
+        if (state !== 'idle') return
+        const now = Date.now()
+        if (!windowStart || now - windowStart > 10000) {
+          windowStart = now
+          failures = 0
+        }
+        failures++
+        if (failures < 3) return
+        state = 'loading'
+        const IonImagery = Cesium.IonImageryProvider
+        if (!IonImagery || typeof IonImagery.fromAssetId !== 'function') {
+          state = 'done'
+          return
+        }
+        Promise.resolve(IonImagery.fromAssetId(2))
+          .then((provider) => {
+            state = 'done'
+            const viewer = this.viewer
+            if (!viewer || viewer.isDestroyed()) return
+            // 插到最底层：天地图还能出图时照旧盖在它上面
+            const layer = viewer.imageryLayers.addImageryProvider(provider, 0)
+            layer.show = true
+            // 天地图已经确认打不开：先收起来，既不再对 429 疯狂重试，
+            // 也让编辑区贴图烘焙直接取兜底影像（否则烘焙取到的是天地图的空瓦片）
+            for (const tdt of tdtLayers) {
+              if (tdt) tdt.show = false
+            }
+            console.warn('[terrain] 天地图底图瓦片加载失败，已自动挂上 Cesium 官方世界影像兜底')
+          })
+          .catch((err) => {
+            state = 'idle'
+            windowStart = 0
+            failures = 0
+            console.warn('[terrain] 天地图底图不可用，Cesium 官方影像兜底也失败了', err)
+          })
+      }
+      for (const layer of tdtLayers) {
+        const provider = layer && layer.imageryProvider
+        const evt = provider && provider.errorEvent
+        if (evt && typeof evt.addEventListener === 'function') evt.addEventListener(onError)
+      }
+    },
     /** 把镜头对准编辑区：用包围球 + 俯角偏移，避免只朝某个方向看而没框住区域 */
     focusArea () {
       const stats = this.terrainEdit.getStats()
       const center = this.areaCenter || { lng: DEFAULT_CENTER[0], lat: DEFAULT_CENTER[1] }
-      const height = stats ? (stats.minHeight + stats.maxHeight) / 2 : 0
+      // 基准面还没采到真值（采样超时 / 粗基准兜底成 0 或平面）时，别按 0 高程架相机：
+      // 那样镜头只比山体高几百米，画面全是放大的糊贴图，看着像卡死在一个纯色界面。
+      // 这种时候用当前渲染地表的高程兜底，拿不到再用保守默认值。
+      let height = 0
+      if (stats && stats.maxHeight - stats.minHeight >= 1) {
+        height = (stats.minHeight + stats.maxHeight) / 2
+      } else {
+        const rendered = this.sampleRenderedHeight(center.lng, center.lat)
+        height = rendered == null ? DEFAULT_FALLBACK_HEIGHT : rendered
+      }
       const cartesian = Cesium.Cartesian3.fromDegrees(center.lng, center.lat, height)
       // 半径取区域对角线的一半，range 约 1.1 倍边长：
       // 太远的话 2400m 的地块只占屏幕一角，笔刷圈小得像个点，完全看不出在刷什么
@@ -460,6 +556,7 @@ export default {
       this.focusArea()
     },
     toggleBrush () {
+      if (!this.ready || this.loading || !this.terrainEdit) return
       this.painting = !this.painting
       // 笔刷要拿回左键：和盒子拖拽二选一
       if (this.painting && this.boxDragMode) this.setBoxDragMode(false)
@@ -599,7 +696,7 @@ export default {
         if (this.floorFile) await this.terrainEdit.setFloorMaterial(this.floorFile, options)
         if (this.wallFile) await this.terrainEdit.setWallMaterial(this.wallFile, options)
         this.error = ''
-        this.tip = `材质平铺改为 ${this.materialTileSize} m`
+        this.tip = this.materialTileSize > 0 ? `材质平铺改为 ${this.materialTileSize} m` : '材质改为整体区域铺满（不重复）'
       } catch (err) {
         this.error = '更新平铺尺寸失败：' + (err && err.message ? err.message : err)
       }

@@ -36,6 +36,11 @@ import { buildImageryTexture, slopeDrapeOffset } from './terrain/terrainTexture'
 import { buildEditMask } from './terrain/terrainEditMask'
 import { rayMarchStep } from './terrain/terrainPick'
 import { createRenderedHeightSampler } from './terrain/renderedTerrainHeight'
+import {
+  canSampleTerrainFast,
+  sampleTerrainFast
+} from './terrain/fastTerrainSampler'
+import type { FastTerrainSampleResult } from './terrain/fastTerrainSampler'
 import { packHeights, unpackHeights } from './terrain/terrainData'
 import type { TerrainHeightsPayload } from './terrain/terrainData'
 import { applyTerrainTemplate } from './terrain/terrainTemplates'
@@ -1725,13 +1730,16 @@ export interface TerrainEditInstance {
    * 远处会自动淡到这张图的平均色，所以不会出现摩尔纹织成的网格。
    *
    * @param source - 贴图：URL / `Blob` / `File` / `HTMLImageElement` / `Canvas` / `THREE.Texture`；传 `null` 复原
-   * @param options - `tileSize`（米/次，默认 8）、`strength`、`projection`、`respectPatches`
+   * @param options - `tileSize`（米/次，默认 8；传 0 表示整张图铺满整个区域、不重复拼接）、`strength`、`projection`、`respectPatches`
+   * @param regionId - 目标区域 id；缺省为当前活动区域（多区域下各区域材质相互隔离）
    * @example
    * await terrainEdit.setFloorMaterial('/textures/grass.jpg', { tileSize: 30 })
+   * await terrainEdit.setFloorMaterial('/textures/grass.jpg', { tileSize: 30 }, 'region-2')
    */
   setFloorMaterial(
     source: TerrainTextureSource | null,
-    options?: TerrainMaterialOptions
+    options?: TerrainMaterialOptions,
+    regionId?: string
   ): Promise<TerrainEditInstance>
 
   /**
@@ -1739,17 +1747,20 @@ export interface TerrainEditInstance {
    *
    * 默认走三向投影（triplanar），贴到竖直面上不会拉成条纹。
    * @param source - 贴图来源；传 `null` 复原
-   * @param options - `tileSize` 默认 8，`projection` 默认 `triplanar`
+   * @param options - `tileSize` 默认 8（传 0 表示整张图铺满整个区域、不重复拼接），`projection` 默认 `triplanar`
+   * @param regionId - 目标区域 id；缺省为当前活动区域
    * @example
    * await terrainEdit.setWallMaterial('/textures/rock.jpg', { tileSize: 12 })
+   * await terrainEdit.setWallMaterial('/textures/rock.jpg', { tileSize: 12 }, 'region-2')
    */
   setWallMaterial(
     source: TerrainTextureSource | null,
-    options?: TerrainMaterialOptions
+    options?: TerrainMaterialOptions,
+    regionId?: string
   ): Promise<TerrainEditInstance>
 
   /** 清空底部 / 边坑材质，回到内置表现（程序化岩土 / 影像贴图） */
-  clearSurfaceMaterials(): TerrainEditInstance
+  clearSurfaceMaterials(regionId?: string): TerrainEditInstance
 
   /**
    * 手绘一块区域并铺上材质（画布烘焙进地表贴图，可叠加多块）。
@@ -1757,21 +1768,26 @@ export interface TerrainEditInstance {
    * 配合 `beginDraw({ purpose: 'patch' })` 使用：绘制回调拿到的多边形直接传进来即可。
    * 区域内外是硬边，需要过渡时把 `tileSize` 调大、或自己再叠一块半透明的。
    *
+   * @param options - 手绘区域参数
+   * @param regionId - 目标区域 id；缺省为当前活动区域
    * @example
    * terrainEdit.beginDraw({ purpose: 'patch' }, (polygon) => {
    *   terrainEdit.addSurfacePatch({ positions: polygon, map: '/textures/gravel.jpg', tileSize: 4 })
    * })
    */
-  addSurfacePatch(options: TerrainSurfacePatchOptions): Promise<TerrainEditInstance>
+  addSurfacePatch(
+    options: TerrainSurfacePatchOptions,
+    regionId?: string
+  ): Promise<TerrainEditInstance>
 
-  /** 移除第 index 块手绘区域（按加入顺序，从 0 开始） */
-  removeSurfacePatch(index: number): TerrainEditInstance
+  /** 移除第 index 块手绘区域（按加入顺序，从 0 开始）；`regionId` 缺省为当前活动区域 */
+  removeSurfacePatch(index: number, regionId?: string): TerrainEditInstance
 
-  /** 清空全部手绘区域（回到原始影像） */
-  clearSurfacePatches(): TerrainEditInstance
+  /** 清空全部手绘区域（回到原始影像）；`regionId` 缺省为当前活动区域 */
+  clearSurfacePatches(regionId?: string): TerrainEditInstance
 
-  /** 取手绘区域列表（只读副本，不含贴图对象） */
-  getSurfacePatches(): Array<{
+  /** 取手绘区域列表（只读副本，不含贴图对象）；`regionId` 缺省为当前活动区域 */
+  getSurfacePatches(regionId?: string): Array<{
     positions: TerrainLngLat[]
     tileSize: number
     opacity: number
@@ -2035,11 +2051,24 @@ export function createTerrainEditModule() {
   const STITCH_SPREAD_PASSES = 10
   /** 每向内扩散一圈的衰减 */
   const STITCH_DECAY = 0.7
+  /**
+   * 量化网格快采样的总时限（毫秒）。
+   *
+   * 比原生 `sampleTerrain*` 的 8s 宽松一些：瓦片要现下载（还要跟渲染队列一起排 RequestScheduler），
+   * 但快采样是分片异步的，等待期间页面照常可交互；超时后同样走渲染高度兜底 + 后台重采。
+   */
+  const FAST_SAMPLE_DEADLINE_MS = 15000
 
   const nowMs = () =>
     typeof performance !== 'undefined' && performance.now
       ? performance.now()
       : Date.now()
+
+  /** 让出一次主线程（宏任务），给输入 / 渲染留出响应时间 */
+  const yieldToMain = (): Promise<void> =>
+    new Promise((resolve) => {
+      setTimeout(resolve, 0)
+    })
 
   /**
    * 渲染上下文（多区域落地后由 N 个区域共享的那部分状态）。
@@ -2269,6 +2298,8 @@ export function createTerrainEditModule() {
     this._baseCoarse = false
     this._baseRetry = false
     this._baseTries = 0
+    // 快采样协作式取消令牌：每次 `_sampleHeights` 自增，旧采样发现令牌变了就尽快退出
+    this._sampleToken = 0
     // 编辑区域掩膜：只有真正被刷动过的格网附近才显示 three 网格，
     // 其余部分保持透明，让 Cesium 的真实地球露出来（见 _refreshEditRegion）。
     this._editAlpha = null
@@ -2322,12 +2353,24 @@ export function createTerrainEditModule() {
     this._materials = { floor: null, wall: null }
     // 手绘材质区域：按加入顺序叠加，后画的压住先画的
     this._patches = []
+    // 多区域材质隔离：每个区域各自一份 { materials, patches }。活动区域的
+    // `_materials` / `_patches` 始终是这里对应条目的同一对象引用，切区只换引用。
+    this._regionMaterials = new Map()
+    // 材质 / 手绘异步加载的令牌：按 `regionId:role` 编号，切区 / 删区 / 清空 / 重复设置
+    // 都会把旧令牌作废，晚到的贴图结果直接丢弃，避免覆盖到别的区域或已清空的状态。
+    this._materialTokens = new Map()
+    this._materialTokenSeq = 0
+    // 批量恢复材质期间暂缓只读视图重建（最后一次刷新）
+    this._materialBatchDepth = 0
+    this._materialDirtyRegions = new Set()
     this._patchMaskCanvas = null
     this._patchMaskTexture = null
     // 未绘制的原始影像副本：手绘区域每次重画都从它开始，避免层层叠加
     this._pristineCanvas = null
     this._pristineSource = null
     this._whiteTexture = null
+    // 最近一次活动区域贴图请求（导入多区域后等它落地再恢复手绘）
+    this._textureRequestPromise = null
 
     attachDestroy(this)
     registerCleanup(this, () => this.dispose())
@@ -2549,11 +2592,14 @@ export function createTerrainEditModule() {
       this._regions.setActive(record.id)
       this._regionId = record.id
       this._resetWorkingState()
+      // 新区域从空材质开始：工作态绑定到它自己的隔离状态
+      this._bindRegionMaterials(record.id)
       try {
         await build()
       } catch (err) {
         // 建区失败（地形采样不到等）：把这条记录丢掉，恢复到上一块，别留下空壳
         this._regions.remove(record.id)
+        this._dropRegionMaterialState(record.id)
         this._regionId = prevId
         const prev = this._regions.get(prevId)
         if (prev) this._applyRegionRecord(prev)
@@ -2577,12 +2623,15 @@ export function createTerrainEditModule() {
       if (wasActive) {
         const next = this._regions.active()
         if (next) {
+          this._dropRegionMaterialState(id)
           this._applyRegionRecord(next)
         } else {
           this._regionId = null
           this.clear()
           return this
         }
+      } else {
+        this._dropRegionMaterialState(id)
       }
       this._emitSurfaceChange('region-remove', {
         bounds: record.grid && record.grid.bounds ? { ...record.grid.bounds } : null,
@@ -2742,6 +2791,11 @@ export function createTerrainEditModule() {
       })
       this._regionId = id
       if (this._regions.activeId !== id) this._regions.setActive(id)
+      // 工作态的材质 / 手绘对象收进该区域的隔离槽：之后所有修改都落在同一份引用上，
+      // 切区、导出、删区清理都能按 regionId 找回
+      if (this._regionMaterials) {
+        this._regionMaterials.set(id, { materials: this._materials, patches: this._patches })
+      }
       return record
     },
 
@@ -2783,6 +2837,7 @@ export function createTerrainEditModule() {
         this._textureRefitTimer = null
       }
       this._disposeSurfaceTextures()
+      this._resetActivePatchView()
       this._textureToken++
       // 切区作废了上一块区域所有在途的贴图 / 升级请求：把“还没就绪”标记一起清掉，
       // 否则旧请求不会再来复位它，新区域会一直背着「贴图未就绪」的状态
@@ -2794,12 +2849,14 @@ export function createTerrainEditModule() {
       this._strokeTarget = null
       this._strokeStates = new Map()
       this._targetAuto = false
+      // 切到目标区域的材质 / 手绘状态（各自 isolate，互不串扰）；渲染相关 uniform 由 _rebuild 写入
+      this._bindRegionMaterials(record.id)
       if (!this._grid) return this
       this._rebuild()
       this._renderBoundary()
       if (this._areaMode) this._refreshEditRegion(this._surface && this._surface.geometry)
       else this._clearTerrainClip()
-      if (this._useTexture) this._requestTexture()
+      if (this._useTexture) this._textureRequestPromise = this._requestTexture()
       // 切过来的这块现在是活动区域，原来那块要降级成只读视图留在画面上
       this._syncStaticViews()
       return this
@@ -2823,6 +2880,7 @@ export function createTerrainEditModule() {
         this._textureRefitTimer = null
       }
       this._disposeSurfaceTextures()
+      this._resetActivePatchView()
       this._textureToken++
       this._texturePending = false
       this._pendingToken = 0
@@ -2832,6 +2890,10 @@ export function createTerrainEditModule() {
       this._strokeTarget = null
       this._strokeStates = new Map()
       this._targetAuto = false
+      // 工作态材质 / 手绘清成空的一份；调用方随后 `_bindRegionMaterials(新区域)` 接上隔离槽
+      this._materials = { floor: null, wall: null }
+      this._patches = []
+      this._textureRequestPromise = null
       return this
     },
 
@@ -2864,7 +2926,9 @@ export function createTerrainEditModule() {
           contourInterval: Number(record.view.contourInterval) || 0,
           texture: record.view.texture !== false,
           cutSurface: record.view.cutSurface === true
-        }
+        },
+        // 每块区域自己的材质 / 手绘区域（只记 URL，贴图源重放由 importData 负责）
+        materials: this._exportMaterialsForRegion(record.id)
       }
     },
 
@@ -2896,6 +2960,9 @@ export function createTerrainEditModule() {
       this._regions.clear()
       this._regionId = null
       this._resetWorkingState()
+      // 旧的区域材质状态 / 在途令牌整体作废，下面按 entry.materials 重新装
+      this._resetAllRegionMaterialStates()
+      const restoreList: Array<{ id: string; materials: TerrainMaterialSnapshot }> = []
       let first: TerrainRegion | null = null
       let active: TerrainRegion | null = null
       for (const entry of entries) {
@@ -2942,10 +3009,17 @@ export function createTerrainEditModule() {
         })
         if (!first) first = record
         if (entry.id && entry.id === data.activeId) active = record
+        if (entry.materials && typeof entry.materials === 'object') {
+          restoreList.push({ id: record.id, materials: entry.materials })
+        }
       }
       const target = active || first
       if (!target) throw invalid('多区域数据还原失败')
       this._applyRegionRecord(target)
+      // 材质 / 手绘按区域异步恢复（内部逐项 token 防护，晚到 / 已删区结果会被丢弃）
+      if (restoreList.length) {
+        void this._restoreImportedMaterials(restoreList)
+      }
       this._emitSurfaceChange('import', { bounds: null })
       return this
     },
@@ -4148,12 +4222,12 @@ export function createTerrainEditModule() {
           /* 等不到就照常往下走，后面还有逐级兜底 */
         }
       }
-      const cartographics: any[] = []
+      const points: Array<{ lng: number; lat: number }> = []
       const indices: number[] = []
       for (let i = 0; i < grid.vertexCount; i++) {
         if (!sampleMask[i]) continue
         const { lng, lat } = gridLngLat(grid, i)
-        cartographics.push(Cesium.Cartographic.fromDegrees(lng, lat))
+        points.push({ lng, lat })
         indices.push(i)
       }
 
@@ -4164,25 +4238,122 @@ export function createTerrainEditModule() {
       const hasHeight = (list: number[] | null) =>
         !!list && list.some((v) => Number.isFinite(v))
 
+      // 地形采样必须有总时限：`sampleTerrainMostDetailed` / `sampleTerrain` 会等待
+      // 瓦片请求，网络慢或服务不可达时 Promise 可能很久都不 settle，`setArea()`
+      // 会一直卡在 await 上（页面停在远景地球，半天不定位到编辑区、按钮全灰）。
+      // 超过总时限就放弃这次精确采样，走下面的渲染高度兜底让区域先建出来，
+      // 之后由 `_retryCoarseBase` 在后台补采。
+      const sampleDeadline = Date.now() + 8000
+      const withDeadline = (promise: any) =>
+        new Promise<any>((resolve) => {
+          const remaining = sampleDeadline - Date.now()
+          if (remaining <= 0) {
+            resolve(null)
+            return
+          }
+          let settled = false
+          const timer = setTimeout(() => {
+            if (settled) return
+            settled = true
+            resolve(null)
+          }, remaining)
+          Promise.resolve(promise).then(
+            (value) => {
+              if (settled) return
+              settled = true
+              clearTimeout(timer)
+              resolve(value)
+            },
+            () => {
+              if (settled) return
+              settled = true
+              clearTimeout(timer)
+              resolve(null)
+            }
+          )
+        })
+
       let heights: number[] | null = null
       if (isEllipsoid) {
         // 没有真实地形（椭球）：整块按 0 高程铺平，和地图上的平地一致
-        heights = new Array(cartographics.length).fill(0)
+        heights = new Array(points.length).fill(0)
       } else {
-        try {
-          heights = readHeights(await Cesium.sampleTerrainMostDetailed(provider, cartographics))
-        } catch (err) {
-          heights = null
-        }
-        // availability 往往只加载到一部分层级：固定拿「最高可用级」采样会整块失败，
-        // 逐级往下降几级再试，比直接退到渲染高度准得多。
-        if (!hasHeight(heights)) {
-          const start = this._terrainSampleLevel(provider)
-          for (let level = start; level >= Math.max(0, start - 3) && !hasHeight(heights); level--) {
+        // 快路径（量化网格 provider）：直接按最高可用级请求瓦片 + 自建空间桶索引，
+        // 逐点 O(1) 插值。Cesium 1.122 的 `sampleTerrainMostDetailed` / `sampleTerrain`
+        // 是在主线程上**逐点线性扫描整块瓦片的三角形**（`QuantizedMeshTerrainData.interpolateHeight`
+        // 单点约 0.15ms）：600 段 = 36 万点要连续卡死主线程 50 秒以上，而且 Promise 没法取消，
+        // 超时放弃后这串扫描还会继续跑，浏览器直接弹「页面无响应」。
+        // 只有 provider 缺 `requestTileGeometry` / 瓦片不是量化网格时才退回 Cesium 原生采样。
+        let useLegacy = true
+        if (canSampleTerrainFast(provider)) {
+          this._sampleToken = (this._sampleToken || 0) + 1
+          const token = this._sampleToken
+          let fast: FastTerrainSampleResult | null = null
+          try {
+            fast = await sampleTerrainFast(Cesium, provider, points, {
+              deadline: Date.now() + FAST_SAMPLE_DEADLINE_MS,
+              isCancelled: () => this._disposed || this._sampleToken !== token
+            })
+          } catch (err) {
+            fast = null
+          }
+          if (fast && !fast.unsupported) {
+            useLegacy = false
+            heights = new Array(points.length)
+            for (let k = 0; k < points.length; k++) {
+              const value = fast.heights[k]
+              heights[k] = Number.isFinite(value) ? value : NaN
+            }
+            // availability 是随瓦片 metadata 逐步「长高」的：快采样虽然会按新层级重采到稳定，
+            // 但若被总时限截断、或采样之后才知道更深层级可用，这一版基准就还是粗的。
+            // 记下来交给 `_retryCoarseBase` 在后台用成熟后的 availability 重采。
+            let knownMax = fast.level
             try {
-              heights = readHeights(await Cesium.sampleTerrain(provider, level, cartographics))
+              const av = provider.availability
+              if (av && typeof av.computeMaximumLevelAtPosition === 'function') {
+                for (const probeIndex of [0, points.length >> 1, points.length - 1]) {
+                  const probe = points[probeIndex]
+                  if (!probe) continue
+                  const lv = av.computeMaximumLevelAtPosition(
+                    Cesium.Cartographic.fromDegrees(probe.lng, probe.lat)
+                  )
+                  if (lv > knownMax) knownMax = lv
+                }
+              }
             } catch (err) {
-              heights = null
+              /* 查不到就算了，下面还有「整块被拍平」的通用判据 */
+            }
+            if (knownMax > fast.level) this._baseCoarse = true
+          } else if (fast && fast.unsupported) {
+            // 瓦片数据长得不像量化网格（例如高度图地形）：退回 Cesium 原生采样
+            useLegacy = true
+          }
+          // fast === null：provider 缺 availability 等条件，同样退回原生采样
+        }
+        if (useLegacy) {
+          const cartographics = points.map((p) => Cesium.Cartographic.fromDegrees(p.lng, p.lat))
+          try {
+            const sampled = await withDeadline(
+              Cesium.sampleTerrainMostDetailed(provider, cartographics)
+            )
+            heights = sampled ? readHeights(sampled) : null
+          } catch (err) {
+            heights = null
+          }
+          // availability 往往只加载到一部分层级：固定拿「最高可用级」采样会整块失败，
+          // 逐级往下降几级再试，比直接退到渲染高度准得多（仍受总时限约束）。
+          if (!hasHeight(heights)) {
+            const start = this._terrainSampleLevel(provider)
+            for (let level = start; level >= Math.max(0, start - 3) && !hasHeight(heights); level--) {
+              if (Date.now() >= sampleDeadline) break
+              try {
+                const sampled = await withDeadline(
+                  Cesium.sampleTerrain(provider, level, cartographics)
+                )
+                heights = sampled ? readHeights(sampled) : null
+              } catch (err) {
+                heights = null
+              }
             }
           }
         }
@@ -4212,8 +4383,12 @@ export function createTerrainEditModule() {
         // 逐点取 `globe.getHeight()` 很贵（600 段的格网就是 36 万次，实测七十多秒），
         // 但这条路径只用来给块一个「大致落在地形上」的基准面，本来就会被重采覆盖
         // （见 `_retryCoarseBase`），所以隔 4 个顶点取一次再铺满邻域。
+        // 另外瓦片还没渲染网格时每次 `_sampleRenderedHeight` 会回退原生 `globe.getHeight`
+        // （单次 ~0.15ms 以上），所以每 8 行让出一次主线程，别让兜底把页面卡住。
         const step = 4
+        let rowsSinceYield = 0
         for (let row = 0; row <= grid.segments; row += step) {
+          if (this._disposed) break
           for (let col = 0; col <= grid.segments; col += step) {
             const i = row * grid.stride + col
             if (!grid.inside[i]) continue
@@ -4228,6 +4403,10 @@ export function createTerrainEditModule() {
                 if (grid.inside[j]) grid.base[j] = live
               }
             }
+          }
+          if (++rowsSinceYield >= 8 && row + step <= grid.segments) {
+            rowsSinceYield = 0
+            await yieldToMain()
           }
         }
       }
@@ -4292,6 +4471,12 @@ export function createTerrainEditModule() {
       if (!this._baseCoarse || this._baseRetry) return
       const grid: TerrainGrid | null = this._grid
       if (!grid) return
+      // 已有编辑历史 / 掩膜处于编辑态时绝不换基准：哪怕高度恰好被撤销回原始值，
+      // 也不该在后台把整块格网的 base/current 重写一遍。
+      if (this._editActive || (Array.isArray(this._history) && this._history.length > 0)) {
+        this._baseCoarse = false
+        return
+      }
       for (let i = 0; i < grid.vertexCount; i++) {
         if (Math.abs(grid.current[i] - grid.base[i]) > EDIT_EPS) {
           // 用户已经动过手：基准不能悄悄换掉，交给重建区域
@@ -4304,8 +4489,47 @@ export function createTerrainEditModule() {
       this._baseTries++
       try {
         const before = Float32Array.from(grid.base)
-        await this._sampleHeights(grid)
-        // `_sampleHeights` 会重置 current；这里没有编辑，重置是等价的
+        const currentBefore = Float32Array.from(grid.current)
+        const historyBefore = Array.isArray(this._history) ? this._history.length : 0
+        // 重采在**副本**上进行：`_sampleHeights` 开头会把 `base` 标成 NaN、结尾会把
+        // `current` 整块重置成新 `base`。如果直接传存活格网，用户在这段异步采样期间
+        // 涂抹出来的地形会被整块抹回原始地形（表现为「平滑/任意一笔后整个区域突然
+        // 变回未编辑地面」）。副本采样期间，存活格网可以照常编辑。
+        const probe: TerrainGrid = {
+          ...grid,
+          base: new Float32Array(grid.base),
+          current: new Float32Array(grid.current)
+        }
+        await this._sampleHeights(probe)
+        if (this._disposed || this._grid !== grid) return
+        // 采样是异步的（36 万点可能几秒到几十秒）：期间用户可能已经动笔 / 正在拖动 /
+        // 撤销了。只要高度场或历史被发现改过，就丢弃这次重采结果，保留用户编辑
+        // （与开头「已经动过手就不再自动换基准」一致，改用「重建区域」重采）。
+        let edited = !!(this._stroking || this._dirty || this._surfaceDirty || this._editActive)
+        if (!edited) {
+          const n = Math.min(grid.vertexCount, currentBefore.length)
+          for (let i = 0; i < n; i++) {
+            const now = grid.current[i]
+            if (
+              !Number.isFinite(now) ||
+              Math.abs(now - currentBefore[i]) > EDIT_EPS ||
+              grid.base[i] !== before[i]
+            ) {
+              edited = true
+              break
+            }
+          }
+        }
+        if (!edited && Array.isArray(this._history) && this._history.length !== historyBefore) {
+          edited = true
+        }
+        if (edited) {
+          this._baseCoarse = false
+          return
+        }
+        // 没有编辑：把副本结果落回存活格网（不替换数组引用，格网仍指向原缓冲）。
+        grid.base.set(probe.base)
+        grid.current.set(probe.current)
         let moved = 0
         for (let i = 0; i < grid.vertexCount; i++) {
           if (Math.abs(grid.base[i] - before[i]) > 1) moved++
@@ -4358,6 +4582,7 @@ export function createTerrainEditModule() {
     ) {
       const { stride, segments, inside, base } = grid
       const region = mask || inside
+      const rowCount = segments + 1
       // 1) 绝对范围：地球陆地高度基本落在这个区间内
       for (let i = 0; i < grid.vertexCount; i++) {
         if (!region[i]) continue
@@ -4365,35 +4590,46 @@ export function createTerrainEditModule() {
         if (!Number.isFinite(h) || h > HEIGHT_ABS_MAX || h < HEIGHT_ABS_MIN) base[i] = NaN
       }
 
-      // 2) 孤立尖峰：与 8 邻域中位数的差超过阈值，且邻居大多互相一致
+      // 2) 孤立尖峰：与 8 邻域中位数的差超过阈值，且邻居大多互相一致。
+      // 600 段 = 36 万顶点，这条循环在建区路径上；按行列下标直接走、邻居用固定缓冲
+      // 做插入排序（不分配数组、不调用 sort 比较器），把小一秒的主线程卡顿压到百毫秒级。
       const SPIKE = 800
-      const neighbors: number[] = []
+      const sorted = new Float64Array(8)
       for (let pass = 0; pass < 2; pass++) {
         const spikes: number[] = []
-        for (let i = 0; i < grid.vertexCount; i++) {
-          if (!region[i]) continue
-          const h = base[i]
-          if (!Number.isFinite(h)) continue
-          const row = Math.floor(i / stride)
-          const col = i % stride
-          neighbors.length = 0
-          for (let dr = -1; dr <= 1; dr++) {
-            const r = row + dr
-            if (r < 0 || r > segments) continue
-            for (let dc = -1; dc <= 1; dc++) {
-              if (!dr && !dc) continue
-              const c = col + dc
-              if (c < 0 || c > segments) continue
-              const j = r * stride + c
-              if (!region[j]) continue
-              const v = base[j]
-              if (Number.isFinite(v)) neighbors.push(v)
+        for (let row = 0; row < rowCount; row++) {
+          const rowBase = row * stride
+          for (let col = 0; col < rowCount; col++) {
+            const i = rowBase + col
+            if (!region[i]) continue
+            const h = base[i]
+            if (!Number.isFinite(h)) continue
+            let count = 0
+            for (let dr = -1; dr <= 1; dr++) {
+              const r = row + dr
+              if (r < 0 || r > segments) continue
+              const rBase = r * stride
+              for (let dc = -1; dc <= 1; dc++) {
+                if (!dr && !dc) continue
+                const c = col + dc
+                if (c < 0 || c > segments) continue
+                const j = rBase + c
+                if (!region[j]) continue
+                const v = base[j]
+                if (!Number.isFinite(v)) continue
+                // 插入排序：count 最多 8 个
+                let k = count++
+                while (k > 0 && sorted[k - 1] > v) {
+                  sorted[k] = sorted[k - 1]
+                  k--
+                }
+                sorted[k] = v
+              }
             }
+            if (count < 5) continue
+            const median = sorted[count >> 1]
+            if (Math.abs(h - median) > SPIKE) spikes.push(i)
           }
-          if (neighbors.length < 5) continue
-          neighbors.sort((a, b) => a - b)
-          const median = neighbors[neighbors.length >> 1]
-          if (Math.abs(h - median) > SPIKE) spikes.push(i)
         }
         if (!spikes.length) break
         for (let k = 0; k < spikes.length; k++) base[spikes[k]] = NaN
@@ -5369,7 +5605,14 @@ export function createTerrainEditModule() {
         material: null,
         texturePending: false,
         // 顶点 alpha 掩膜（= 顶点色里的 alpha，采样 / 拾取判「这块透不透明」用）
-        alpha: mask.alpha as Float32Array
+        alpha: mask.alpha as Float32Array,
+        // 这块区域自己的「东 / 上 / 北」正交基：材质 / 手绘要用它做平面投影，
+        // 不能用活动区域的 `_east/_north`（多区域下不同块的位置 / 朝向不同）
+        frame: this._staticViewFrame(record, up),
+        // 这块只读视图自己的手绘画布与遮罩（不与其他区域共用）
+        patchCanvas: null,
+        patchMaskCanvas: null,
+        patchMaskTexture: null
       }
       this._views.set(record.id, view)
       // 顶点色只是「贴图还没到」的临时底：影像烘好后换成真贴图，
@@ -5377,6 +5620,16 @@ export function createTerrainEditModule() {
       // 这块的影像以前烘过（例如收笔后重建只读视图），直接套用旧结果 —— 别每收一笔就重拉一遍瓦片。
       const bakeKey = this._staticBakeKey(grid)
       const baked: any = this._viewBakes.get(record.id)
+      const hasSurface = this._staticViewHasSurface(view)
+      if (hasSurface) {
+        // 有区域材质 / 手绘的区域先挂独立材质（无贴图版）：材质与影像无关，
+        // 顶点色模式下也要能看见；影像到了 `_applyStaticViewTexture` 会换成带图材质
+        const mat = this._makeStaticViewSurfaceMaterial(view, null)
+        if (mat) {
+          mesh.material = mat
+          view.material = mat
+        }
+      }
       if (this._useTexture && this._staticViewTexture) {
         if (baked && baked.key === bakeKey) {
           this._applyStaticViewTexture(view, baked.result)
@@ -5384,6 +5637,179 @@ export function createTerrainEditModule() {
           this._queueStaticViewTexture(record.id)
         }
       }
+      return this
+    },
+
+    /** 只读视图的「东 / 上 / 北」正交基（按该区域自己的中心与格网范围求） @private */
+    _staticViewFrame(this: TerrainEditInstance & Record<string, any>, record: TerrainRegion, up: any) {
+      const center = polygonCenter(record.polygon)
+      let east: any = null
+      let north: any = null
+      try {
+        const ref = this._toLocal(center.lng, center.lat, 0)
+        const dLng = 0.001 / Math.max(0.05, Math.cos((center.lat * Math.PI) / 180))
+        const e = this._toLocal(center.lng + dLng, center.lat, 0).clone().sub(ref)
+        const n = this._toLocal(center.lng, center.lat + 0.001, 0).clone().sub(ref)
+        if (e.lengthSq() > 1e-12) east = e.normalize()
+        if (n.lengthSq() > 1e-12) north = n.normalize()
+      } catch (err) {
+        east = null
+        north = null
+      }
+      if (!east) east = this._east ? this._east.clone() : new THREE.Vector3(1, 0, 0)
+      if (!north) north = this._north ? this._north.clone() : new THREE.Vector3(0, 0, 1)
+      return {
+        up: up ? up.clone() : new THREE.Vector3(0, 1, 0),
+        east,
+        north
+      }
+    },
+
+    /** 这块只读视图对应的区域是否配置了材质或手绘区域 @private */
+    _staticViewHasSurface(this: TerrainEditInstance & Record<string, any>, view: any): boolean {
+      const st = view && this._regionMaterials ? this._regionMaterials.get(view.id) : null
+      if (!st) return false
+      const m = st.materials || {}
+      return !!(m.floor || m.wall || (st.patches && st.patches.length))
+    },
+
+    /**
+     * 给只读视图建一份专用材质：在普通顶点色 / 影像材质上注入
+     * `FLOOR_APPLY_GLSL` / `WALL_APPLY_GLSL`，法线按逐像素面法线求得（静态网格没有
+     * aSteep / aMoved 属性），并用该视图自己的 `uPatchMask` 压掉手绘覆盖处。
+     * @private
+     */
+    _makeStaticViewSurfaceMaterial(this: TerrainEditInstance & Record<string, any>, view: any, mapTex: any) {
+      if (!THREE || !view) return null
+      const hasMap = !!mapTex
+      const material: any = new THREE.MeshBasicMaterial({
+        map: mapTex || null,
+        vertexColors: true,
+        side: THREE.DoubleSide,
+        forceSinglePass: true,
+        transparent: true,
+        alphaTest: TERRAIN_MASK_ALPHA_TEST,
+        depthWrite: true,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1
+      })
+      material.userData.__terrainStaticSurface = true
+      material.userData.__terrainStaticTex = hasMap
+      this._staticMatSeq = (this._staticMatSeq || 0) + 1
+      const programKey = 'terrain-static-surface-' + this._staticMatSeq
+      material.customProgramCacheKey = () => programKey
+      material.onBeforeCompile = (shader: any) => {
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            '#include <common>',
+            '#include <common>\nvarying vec3 vLocalPos;\nvarying vec3 vNormalL;'
+          )
+          .replace(
+            '#include <begin_vertex>',
+            '#include <begin_vertex>\nvLocalPos = position;\nvNormalL = vec3(0.0, 1.0, 0.0);'
+          )
+        const fragHead = '\nvarying vec3 vLocalPos;\n' + TERRAIN_MATERIAL_COMMON_GLSL
+        const fragBody =
+          '\n' +
+          (hasMap
+            ? 'if (diffuseColor.a < 0.02) { diffuseColor.rgb = vec3(0.42, 0.39, 0.34); diffuseColor.a = opacity; }\nfloat teMaskV = texture2D(uPatchMask, vMapUv).r * uPatchStrength;'
+            : 'float teMaskV = 0.0;') +
+          '\nvec3 teNormalSmooth = normalize(vNormalL);' +
+          '\nvec3 teFaceRaw = cross(dFdx(vLocalPos), dFdy(vLocalPos));' +
+          '\nfloat teFaceLen = length(teFaceRaw);' +
+          '\nvec3 teNrm = teFaceLen > 1e-8 ? teFaceRaw / teFaceLen : teNormalSmooth;' +
+          '\nif (dot(teNrm, uUp) < 0.0) teNrm = -teNrm;' +
+          '\nfloat teUpDot = abs(dot(teNrm, uUp));' +
+          '\nfloat vSteep = sqrt(max(0.0, 1.0 - teUpDot * teUpDot)) / max(teUpDot, 0.05);' +
+          // 整块只读视图都算「参与材质」：没有逐顶点的挖填量属性，天然陡面也照常套材质
+          '\nfloat vMoved = 1.0;' +
+          '\nfloat teAa = fwidth(vSteep) * 1.5;' +
+          FLOOR_APPLY_GLSL +
+          WALL_APPLY_GLSL
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <common>', '#include <common>' + fragHead)
+          .replace('#include <map_fragment>', '#include <map_fragment>' + fragBody)
+        shader.uniforms.uUp = { value: new THREE.Vector3(0, 1, 0) }
+        shader.uniforms.uEast = { value: new THREE.Vector3(1, 0, 0) }
+        shader.uniforms.uNorth = { value: new THREE.Vector3(0, 0, 1) }
+        shader.uniforms.uFloorMap = { value: null }
+        shader.uniforms.uFloorScale = { value: new THREE.Vector2(0.125, 0.125) }
+        shader.uniforms.uFloorOrigin = { value: new THREE.Vector2(0, 0) }
+        shader.uniforms.uFloorStrength = { value: 0 }
+        shader.uniforms.uFloorPlanar = { value: 1 }
+        shader.uniforms.uFloorAvg = { value: new THREE.Color(0.4, 0.4, 0.4) }
+        shader.uniforms.uWallMap = { value: null }
+        shader.uniforms.uWallScale = { value: new THREE.Vector2(0.125, 0.125) }
+        shader.uniforms.uWallOrigin = { value: new THREE.Vector2(0, 0) }
+        shader.uniforms.uWallStrength = { value: 0 }
+        shader.uniforms.uWallPlanar = { value: 0 }
+        shader.uniforms.uWallAvg = { value: new THREE.Color(0.4, 0.4, 0.4) }
+        shader.uniforms.uPatchMask = { value: null }
+        shader.uniforms.uPatchStrength = { value: 0 }
+        shader.uniforms.uFloorPatch = { value: 1 }
+        shader.uniforms.uWallPatch = { value: 1 }
+        material.userData.terrainUniforms = shader.uniforms
+        this._fillStaticViewMaterialUniforms(view, shader.uniforms)
+      }
+      material.needsUpdate = true
+      return material
+    },
+
+    /** 把这块只读视图对应区域的材质状态写进它自己的 shader uniforms @private */
+    _fillStaticViewMaterialUniforms(this: TerrainEditInstance & Record<string, any>, view: any, uniforms: any) {
+      if (!uniforms) return this
+      const white = this._placeholderTexture()
+      const frame = view.frame || {}
+      const up = frame.up || this._up
+      const east = frame.east || this._east
+      const north = frame.north || this._north
+      if (uniforms.uUp && up && uniforms.uUp.value.copy) uniforms.uUp.value.copy(up)
+      if (uniforms.uEast && east && uniforms.uEast.value.copy) uniforms.uEast.value.copy(east)
+      if (uniforms.uNorth && north && uniforms.uNorth.value.copy) uniforms.uNorth.value.copy(north)
+      const grid = view.grid
+      const st: any = this._regionMaterials ? this._regionMaterials.get(view.id) : null
+      const materials = (st && st.materials) || { floor: null, wall: null }
+      const patches: any[] = (st && st.patches) || []
+      const region = this._regionMeters(grid)
+      const origin = this._regionPlaneOrigin(grid, east, north)
+      const fill = (entry: any, prefix: 'uFloor' | 'uWall') => {
+        const mapU = uniforms[prefix + 'Map']
+        if (!mapU) return
+        mapU.value = entry && entry.texture ? entry.texture : white
+        const scaleU = uniforms[prefix + 'Scale']
+        if (scaleU) {
+          const tile = entry ? Number(entry.tileSize) || 0 : 0
+          if (tile > 0) scaleU.value.set(1 / tile, 1 / tile)
+          else scaleU.value.set(1 / region.width, 1 / region.depth)
+        }
+        const planar = entry ? entry.projection === 'planar' : false
+        const originU = uniforms[prefix + 'Origin']
+        if (originU) originU.value.set(planar ? origin.x : 0, planar ? origin.z : 0)
+        const strengthU = uniforms[prefix + 'Strength']
+        if (strengthU) strengthU.value = entry ? entry.strength : 0
+        const planarU = uniforms[prefix + 'Planar']
+        if (planarU) planarU.value = planar ? 1 : 0
+        const patchU = uniforms[prefix === 'uFloor' ? 'uFloorPatch' : 'uWallPatch']
+        if (patchU) patchU.value = entry && entry.respectPatches === false ? 0 : 1
+        const avgU = uniforms[prefix + 'Avg']
+        if (avgU && entry && entry.avg && avgU.value.copy) avgU.value.copy(entry.avg)
+      }
+      fill(materials.floor, 'uFloor')
+      fill(materials.wall, 'uWall')
+      if (uniforms.uPatchMask) uniforms.uPatchMask.value = view.patchMaskTexture || white
+      if (uniforms.uPatchStrength) {
+        uniforms.uPatchStrength.value = patches.length && view.patchMaskTexture ? 1 : 0
+      }
+      return this
+    },
+
+    /** 非活动区域材质 / 手绘变了：按最新状态重做它的只读视图材质（走 `_refreshStaticView` 重建） @private */
+    _syncStaticViewMaterialUniforms(this: TerrainEditInstance & Record<string, any>, view: any) {
+      const mat = view && view.material
+      const uniforms = mat && mat.userData && mat.userData.terrainUniforms
+      if (!uniforms) return this
+      this._fillStaticViewMaterialUniforms(view, uniforms)
       return this
     },
 
@@ -5757,6 +6183,8 @@ export function createTerrainEditModule() {
     _applyStaticViewTexture(this: TerrainEditInstance & Record<string, any>, view: any, result: any) {
       // 影像贴图开关关闭后，任何迟到的只读视图贴图结果都不允许往网格上挂
       if (!this._useTexture || !this._staticViewTexture) return this
+      // 这块区域配了材质 / 手绘：走带区域材质的专用材质分支（材质、手绘与影像叠加）
+      if (this._staticViewHasSurface(view)) return this._applyStaticSurfaceViewTexture(view, result)
       const mesh = view.mesh
       const geometry = mesh && mesh.geometry
       if (!geometry || !result || !result.canvas) return this
@@ -5871,6 +6299,221 @@ export function createTerrainEditModule() {
       if (old && old !== this._staticMat) old.dispose()
       if (oldMap && oldMap !== tex && oldMap.dispose) oldMap.dispose()
       return this
+    },
+
+    /**
+     * 带区域材质 / 手绘的只读视图贴图落地：填 UV、把该区手绘多边画画进一份
+     * 该视图专属的画布副本，再建一份带材质注入的独立材质。
+     * @private
+     */
+    _applyStaticSurfaceViewTexture(this: TerrainEditInstance & Record<string, any>, view: any, result: any) {
+      const mesh = view.mesh
+      const geometry = mesh && mesh.geometry
+      if (!geometry || !result || !result.canvas) return this
+      const grid = view.grid
+      const uvAttr = geometry.getAttribute('uv')
+      if (uvAttr && grid) {
+        const arr = uvAttr.array as Float32Array
+        for (let i = 0; i < grid.vertexCount; i++) {
+          const { lng, lat } = gridLngLat(grid, i)
+          const pair = result.uv(lng, lat)
+          arr[i * 2] = pair[0]
+          arr[i * 2 + 1] = pair[1]
+        }
+        uvAttr.needsUpdate = true
+      }
+      // 有贴图后顶点色只留 alpha：RGB 刷成白色，否则影像会被地形色板再染一遍
+      const color = geometry.getAttribute('color')
+      if (color && (color.itemSize === 4 || color.itemSize === 3)) {
+        const arr = color.array as Float32Array
+        for (let i = 0; i < color.count; i++) {
+          arr[i * color.itemSize] = 1
+          arr[i * color.itemSize + 1] = 1
+          arr[i * color.itemSize + 2] = 1
+        }
+        color.needsUpdate = true
+      }
+      const st: any = this._regionMaterials ? this._regionMaterials.get(view.id) : null
+      const patches: any[] = (st && st.patches) || []
+      let canvas = result.canvas
+      if (patches.length) {
+        const bakedCanvas = this._bakeStaticViewPatches(view, result, patches)
+        if (bakedCanvas) canvas = bakedCanvas
+      } else if (view.patchMaskTexture) {
+        if (view.patchMaskTexture.dispose) view.patchMaskTexture.dispose()
+        view.patchMaskTexture = null
+        view.patchCanvas = null
+      }
+      const prevSize = view.textureSize || 0
+      const nextSize = (result.width || 0) * (result.height || 0)
+      const old = view.material
+      // 升档复用：已经带贴图的专用材质不重建、不换程序（换 program 在融合渲染器上容易搅乱状态）；
+      // 只换 / 更新 map 并同步一次 uniforms（遮罩可能也变了）
+      if (
+        old &&
+        old.userData &&
+        old.userData.__terrainStaticSurface &&
+        old.userData.__terrainStaticTex &&
+        old.map
+      ) {
+        const oldTex = old.map
+        const oldImg = oldTex.image
+        const sameSize = !!(oldImg && oldImg.width === canvas.width && oldImg.height === canvas.height)
+        let tex = oldTex
+        if (!sameSize) {
+          tex = new THREE.CanvasTexture(canvas)
+          if ('colorSpace' in tex && THREE.SRGBColorSpace !== undefined) {
+            tex.colorSpace = THREE.SRGBColorSpace
+          } else if (THREE.sRGBEncoding != null) {
+            tex.encoding = THREE.sRGBEncoding
+          }
+          old.map = tex
+          if (oldTex.dispose) oldTex.dispose()
+        } else {
+          oldTex.image = canvas
+        }
+        tex.anisotropy = this._maxAnisotropy()
+        tex.needsUpdate = true
+        view.textureSize = nextSize
+        this._syncTerrainClip()
+        this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result })
+        this._texturedPixels = Math.max(0, (this._texturedPixels || 0) - prevSize) + nextSize
+        this._syncStaticViewMaterialUniforms(view)
+        return this
+      }
+      const tex = new THREE.CanvasTexture(canvas)
+      if ('colorSpace' in tex && THREE.SRGBColorSpace !== undefined) {
+        tex.colorSpace = THREE.SRGBColorSpace
+      } else if (THREE.sRGBEncoding != null) {
+        tex.encoding = THREE.sRGBEncoding
+      }
+      tex.anisotropy = this._maxAnisotropy()
+      tex.needsUpdate = true
+      const material = this._makeStaticViewSurfaceMaterial(view, tex)
+      if (!material) {
+        if (tex.dispose) tex.dispose()
+        return this
+      }
+      const oldMap = old && old.map
+      mesh.material = material
+      view.material = material
+      view.textureSize = nextSize
+      // 裁剪环的准入只看「网格在场且可见」，贴图落地后照旧重算一次
+      this._syncTerrainClip()
+      this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result })
+      this._texturedPixels = Math.max(0, (this._texturedPixels || 0) - prevSize) + nextSize
+      if (old && old !== this._staticMat) old.dispose()
+      if (oldMap && oldMap !== tex && oldMap.dispose) oldMap.dispose()
+      return this
+    },
+
+    /**
+     * 把该区的手绘区域画到一份只读视图专属的画布副本上，并重建这块视图的手绘遮罩。
+     * 不直接改 `result.canvas`：它可能同时是活动区或其他视图共享的缓存画布。
+     * @private
+     */
+    _bakeStaticViewPatches(
+      this: TerrainEditInstance & Record<string, any>,
+      view: any,
+      result: any,
+      patches: any[]
+    ) {
+      if (typeof document === 'undefined') return null
+      const src = result && result.canvas
+      if (!src || typeof src.getContext !== 'function') return null
+      try {
+        const canvas = document.createElement('canvas')
+        canvas.width = src.width
+        canvas.height = src.height
+        const ctx = canvas.getContext('2d')
+        if (!ctx) return null
+        ctx.drawImage(src, 0, 0)
+        const meters = this._regionMeters(view.grid)
+        for (let i = 0; i < patches.length; i++) {
+          this._drawPatchOnCanvas(ctx, canvas, patches[i], result, {
+            grid: view.grid,
+            regionMeters: meters
+          })
+        }
+        // 跨域贴图污染画布就退回纯影像，并清掉该区手绘，避免每次重建都再污染一次
+        let tainted = false
+        try {
+          ctx.getImageData(0, 0, 1, 1)
+        } catch (e) {
+          tainted = true
+        }
+        if (tainted) {
+          patches.length = 0
+          if (view.patchMaskTexture && view.patchMaskTexture.dispose) view.patchMaskTexture.dispose()
+          view.patchMaskTexture = null
+          reportError(
+            new CesiumDevKitError(
+              'INVALID_ARGUMENT',
+              '材质贴图跨域被污染，无法绘制到手绘区域；请改用本地文件或同源 URL'
+            ),
+            { scope: 'TerrainEdit.addSurfacePatch' }
+          )
+          return null
+        }
+        this._buildStaticViewPatchMask(view, result, patches)
+        view.patchCanvas = canvas
+        return canvas
+      } catch (err) {
+        return null
+      }
+    },
+
+    /** 重建只读视图自己的手绘遮罩贴图（白 = 有手绘材质） @private */
+    _buildStaticViewPatchMask(
+      this: TerrainEditInstance & Record<string, any>,
+      view: any,
+      texture: any,
+      patches: any[]
+    ) {
+      if (!THREE || !texture || typeof texture.uv !== 'function') return
+      const size = 1024
+      let canvas = view.patchMaskCanvas
+      if (!canvas) {
+        if (typeof document === 'undefined') return
+        canvas = document.createElement('canvas')
+        canvas.width = size
+        canvas.height = size
+        view.patchMaskCanvas = canvas
+      }
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      ctx.clearRect(0, 0, size, size)
+      if (patches && patches.length) {
+        ctx.fillStyle = '#ffffff'
+        for (let i = 0; i < patches.length; i++) {
+          const patch = patches[i]
+          if (!patch.positions || patch.positions.length < 3) continue
+          ctx.beginPath()
+          for (let k = 0; k < patch.positions.length; k++) {
+            const p = patch.positions[k]
+            const pair = texture.uv(p.lng, p.lat)
+            const x = pair[0] * size
+            const y = (1 - pair[1]) * size
+            if (k === 0) ctx.moveTo(x, y)
+            else ctx.lineTo(x, y)
+          }
+          ctx.closePath()
+          ctx.globalAlpha = Math.max(0, Math.min(1, Number(patch.opacity) || 0))
+          ctx.fill()
+        }
+        ctx.globalAlpha = 1
+      }
+      if (!view.patchMaskTexture) {
+        const tex = new THREE.CanvasTexture(canvas)
+        tex.wrapS = THREE.ClampToEdgeWrapping
+        tex.wrapT = THREE.ClampToEdgeWrapping
+        tex.minFilter = THREE.LinearFilter
+        tex.magFilter = THREE.LinearFilter
+        tex.generateMipmaps = false
+        view.patchMaskTexture = tex
+      }
+      view.patchMaskTexture.needsUpdate = true
     },
 
     /** 只读视图的边界侧壁（土色，兜住相邻块的三角面缝隙） @private */
@@ -6001,6 +6644,11 @@ export function createTerrainEditModule() {
         material.dispose()
         if (map && map.dispose) map.dispose()
       }
+      // 这块视图自己的手绘遮罩贴图
+      if (view.patchMaskTexture && view.patchMaskTexture.dispose) view.patchMaskTexture.dispose()
+      view.patchMaskTexture = null
+      view.patchMaskCanvas = null
+      view.patchCanvas = null
       if (view.textureSize) {
         this._texturedPixels = Math.max(0, (this._texturedPixels || 0) - view.textureSize)
       }
@@ -7695,8 +8343,8 @@ export function createTerrainEditModule() {
      * 当前范围的东西向 / 南北向尺寸（米），用于把「米/次」换算成 UV 重复次数。
      * @private
      */
-    _regionMeters(this: TerrainEditInstance & Record<string, any>) {
-      const grid = this._grid
+    _regionMeters(this: TerrainEditInstance & Record<string, any>, gridArg?: any) {
+      const grid = gridArg || this._grid
       if (!grid) return { width: 1, depth: 1 }
       const b = grid.bounds
       const centerLat = (b.minLat + b.maxLat) / 2
@@ -7713,10 +8361,15 @@ export function createTerrainEditModule() {
      * 同一条点积链算出来，否则「一张图铺满整块区域」会整体偏出去一截。
      * @private
      */
-    _regionPlaneOrigin(this: TerrainEditInstance & Record<string, any>) {
-      const grid = this._grid
-      const east = this._east
-      const north = this._north
+    _regionPlaneOrigin(
+      this: TerrainEditInstance & Record<string, any>,
+      gridArg?: any,
+      eastArg?: any,
+      northArg?: any
+    ) {
+      const grid = gridArg || this._grid
+      const east = eastArg || this._east
+      const north = northArg || this._north
       if (!grid || !east || !north) return { x: 0, z: 0 }
       try {
         const local = this._toLocal(grid.bounds.minLng, grid.bounds.minLat, 0)
@@ -7835,7 +8488,8 @@ export function createTerrainEditModule() {
       }
       if (tainted) {
         restore()
-        this._patches = []
+        // 原地清空：`_patches` 与区域隔离槽共用同一数组引用
+        this._patches.length = 0
         reportError(
           new CesiumDevKitError(
             'INVALID_ARGUMENT',
@@ -7852,6 +8506,8 @@ export function createTerrainEditModule() {
 
     /**
      * 把单条手绘区域按多边形裁剪画到地表画布上。
+     *
+     * `opts` 用于只读视图：它的格网 / 尺寸不是当前活动区域的 `_grid` / `_regionMeters()`。
      * @private
      */
     _drawPatchOnCanvas(
@@ -7859,9 +8515,10 @@ export function createTerrainEditModule() {
       ctx: any,
       canvas: any,
       patch: TerrainSurfacePatch,
-      texture: any
+      texture: any,
+      opts?: { grid?: any; regionMeters?: { width: number; depth: number } }
     ) {
-      const grid = this._grid
+      const grid = (opts && opts.grid) || this._grid
       if (!grid || !texture || typeof texture.uv !== 'function') return
       if (!patch || !patch.positions || patch.positions.length < 3) return
       const image: any = patch.texture && patch.texture.image ? patch.texture.image : patch.texture
@@ -7892,7 +8549,7 @@ export function createTerrainEditModule() {
       ctx.globalAlpha = Math.max(0, Math.min(1, Number(patch.opacity) || 0))
       const bw = Math.max(1, maxX - minX)
       const bh = Math.max(1, maxY - minY)
-      const region = this._regionMeters()
+      const region = (opts && opts.regionMeters) || this._regionMeters()
       const tile = Number(patch.tileSize) || 0
       if (tile > 0) {
         // 「米/次」换算成画布像素，用 pattern 平铺；不支持 setTransform 的环境退回拉伸
@@ -8199,9 +8856,20 @@ export function createTerrainEditModule() {
      */
     _cacheActiveTexture(this: TerrainEditInstance & Record<string, any>) {
       if (!this._texture || !this._grid || !this._regionId || !this._viewBakes) return this
+      // 活动画布上的手绘已经烘进去了：缓存给只读视图 / 切回活动区用的必须是「未画手绘」
+      // 的原始影像副本，否则手绘会被当成影像底再叠画一次（半透明会叠深、清掉也还在）
+      let result: any = this._texture
+      if (
+        this._patches &&
+        this._patches.length &&
+        this._pristineCanvas &&
+        this._pristineSource === this._texture.canvas
+      ) {
+        result = Object.assign({}, this._texture, { canvas: this._pristineCanvas })
+      }
       this._viewBakes.set(this._regionId, {
         key: this._staticBakeKey(this._grid),
-        result: this._texture
+        result
       })
       return this
     },
@@ -9397,6 +10065,8 @@ export function createTerrainEditModule() {
       this._texture = null
       this._textureBounds = null
       this._textureRefitKey = null
+      // 关闭影像后活动区在途的手绘材质加载作废（无画布可画）
+      if (!next) this._bumpMaterialRoleEpoch(this._activeMaterialKey(), 'patch')
       if (this._textureRefitTimer) {
         if (typeof window !== 'undefined') window.clearTimeout(this._textureRefitTimer)
         this._textureRefitTimer = null
@@ -9444,60 +10114,234 @@ export function createTerrainEditModule() {
 
     /**
      * 给坑底 / 平台这类近水平面换材质
-     * @function
+     *
+     * 多区域下默认只作用于当前活动区域；传 `regionId` 可以指定任意一块区域 ——
+     * 非活动区域的材质会画在它的只读视图上，不影响当前正在编辑的那块。
+     * @param source - 贴图来源（URL / Blob / File / 图片 / 画布 / THREE.Texture），传 null 清除
+     * @param options - 平铺尺度 / 强度 / 投影方式 / 是否给手绘让位
+     * @param regionId - 目标区域 id，缺省为当前活动区域
+     * @example
+     * await terrainEdit.setFloorMaterial('/textures/gravel.jpg', { tileSize: 6 })
+     * await terrainEdit.setFloorMaterial('/textures/gravel.jpg', { tileSize: 6 }, 'region-2')
      */
     async setFloorMaterial(
       this: TerrainEditInstance & Record<string, any>,
       source: TerrainTextureSource,
-      options: TerrainMaterialOptions = {}
+      options: TerrainMaterialOptions = {},
+      regionId?: string
     ) {
-      return this._setSurfaceMaterial('floor', source, options)
+      return this._setSurfaceMaterial('floor', source, options, regionId)
     },
 
     /**
      * 给坑壁 / 台阶立面这类陡面换材质
-     * @function
+     *
+     * 默认只作用于当前活动区域；传 `regionId` 可指定其他区域。
+     * @param source - 贴图来源，传 null 清除
+     * @param options - 平铺尺度 / 强度 / 投影方式 / 是否给手绘让位
+     * @param regionId - 目标区域 id，缺省为当前活动区域
+     * @example
+     * await terrainEdit.setWallMaterial('/textures/rock.jpg', { tileSize: 4 })
+     * await terrainEdit.setWallMaterial('/textures/rock.jpg', { tileSize: 4 }, 'region-2')
      */
     async setWallMaterial(
       this: TerrainEditInstance & Record<string, any>,
       source: TerrainTextureSource,
-      options: TerrainMaterialOptions = {}
+      options: TerrainMaterialOptions = {},
+      regionId?: string
     ) {
-      return this._setSurfaceMaterial('wall', source, options)
+      return this._setSurfaceMaterial('wall', source, options, regionId)
     },
 
     /**
      * 清除底部 / 边坑材质（只清材质，不动手绘区域与高度场）
-     * @function
+     * @param regionId - 目标区域 id，缺省为当前活动区域
+     * @example
+     * terrainEdit.clearSurfaceMaterials()
+     * terrainEdit.clearSurfaceMaterials('region-2')
      */
-    clearSurfaceMaterials(this: TerrainEditInstance & Record<string, any>) {
+    clearSurfaceMaterials(this: TerrainEditInstance & Record<string, any>, regionId?: string) {
       if (this._disposed) return this
-      this._materials = { floor: null, wall: null }
-      this._syncMaterialUniforms()
+      const targetId = this._resolveRegionTarget(regionId)
+      this._bumpMaterialRoleEpoch(targetId, 'floor')
+      this._bumpMaterialRoleEpoch(targetId, 'wall')
+      const st = this._materialStateFor(targetId)
+      st.materials.floor = null
+      st.materials.wall = null
+      this._onRegionMaterialChanged(targetId)
+      return this
+    },
+
+    /** 取某区域对应的材质隔离槽（活动区域的 `_materials` / `_patches` 始终是它的同一引用） @private */
+    _materialStateFor(this: TerrainEditInstance & Record<string, any>, regionId: string) {
+      const activeKey = this._activeMaterialKey()
+      let st = this._regionMaterials.get(regionId)
+      if (!st) {
+        st =
+          regionId === activeKey
+            ? { materials: this._materials, patches: this._patches }
+            : { materials: { floor: null, wall: null }, patches: [] }
+        this._regionMaterials.set(regionId, st)
+      }
+      if (regionId === activeKey) {
+        this._materials = st.materials
+        this._patches = st.patches
+      }
+      return st
+    },
+
+    /** 把活动区域工作态指向 `regionId` 自己的隔离槽 @private */
+    _bindRegionMaterials(this: TerrainEditInstance & Record<string, any>, regionId: string) {
+      let st = this._regionMaterials.get(regionId)
+      if (!st) {
+        st = { materials: { floor: null, wall: null }, patches: [] }
+        this._regionMaterials.set(regionId, st)
+      }
+      this._materials = st.materials
+      this._patches = st.patches
+      return st
+    },
+
+    /** 清掉某区域的材质隔离槽并作废它所有在途材质加载 @private */
+    _dropRegionMaterialState(this: TerrainEditInstance & Record<string, any>, regionId: string) {
+      this._bumpMaterialRoleEpoch(regionId, 'floor')
+      this._bumpMaterialRoleEpoch(regionId, 'wall')
+      this._bumpMaterialRoleEpoch(regionId, 'patch')
+      this._regionMaterials.delete(regionId)
+      this._materialDirtyRegions.delete(regionId)
+      return this
+    },
+
+    /** 全量清空区域材质状态（clear / 导入重置 / dispose 时用） @private */
+    _resetAllRegionMaterialStates(this: TerrainEditInstance & Record<string, any>) {
+      this._materialTokenSeq = (this._materialTokenSeq || 0) + 1
+      this._materialTokens.clear()
+      this._regionMaterials.clear()
+      this._materialDirtyRegions.clear()
+      this._materialBatchDepth = 0
+      return this
+    },
+
+    /** 活动区的材质键：未 capture 前沿用 `region-1` @private */
+    _activeMaterialKey(this: TerrainEditInstance & Record<string, any>): string {
+      return this._regionId || DEFAULT_REGION_ID
+    },
+
+    /** 材质 API 的目标区域解析：显式 id 必须是已知或当前活动区域 @private */
+    _resolveRegionTarget(this: TerrainEditInstance & Record<string, any>, regionId?: string | null): string {
+      if (regionId != null && regionId !== '') {
+        if (!this._regions.has(regionId) && regionId !== this._activeMaterialKey()) {
+          throw new CesiumDevKitError('INVALID_ARGUMENT', `材质操作找不到区域：${regionId}`)
+        }
+        return regionId
+      }
+      return this._activeMaterialKey()
+    },
+
+    /** 目标区域是否还活着（未被删除 / clear） @private */
+    _regionTargetAlive(this: TerrainEditInstance & Record<string, any>, regionId: string): boolean {
+      return this._regions.has(regionId) || regionId === this._activeMaterialKey()
+    },
+
+    _materialEpochKey(this: TerrainEditInstance & Record<string, any>, regionId: string, role: string) {
+      return regionId + ':' + role
+    },
+
+    /** 取某区域某材质角色的当前代次（首次访问即分配一个真实令牌，避免默认 0 与清空后的缺失值混淆） @private */
+    _materialRoleEpoch(this: TerrainEditInstance & Record<string, any>, regionId: string, role: string): number {
+      const key = this._materialEpochKey(regionId, role)
+      let token = this._materialTokens.get(key)
+      if (token == null) {
+        token = ++this._materialTokenSeq
+        this._materialTokens.set(key, token)
+      }
+      return token
+    },
+
+    /** 作废旧代次并返回新代次（重复设置 / 清除 / 删区 / 清空时调用） @private */
+    _bumpMaterialRoleEpoch(this: TerrainEditInstance & Record<string, any>, regionId: string, role: string): number {
+      const token = ++this._materialTokenSeq
+      this._materialTokens.set(this._materialEpochKey(regionId, role), token)
+      return token
+    },
+
+    _isMaterialEpochCurrent(this: TerrainEditInstance & Record<string, any>, regionId: string, role: string, token: number): boolean {
+      return this._materialTokens.get(this._materialEpochKey(regionId, role)) === token
+    },
+
+    /** 重置活动区的影像手绘画布 / 遮罩缓存（切区时不能把上一区的遮罩带过去） @private */
+    _resetActivePatchView(this: TerrainEditInstance & Record<string, any>) {
+      this._pristineCanvas = null
+      this._pristineSource = null
+      if (this._patchMaskTexture && this._patchMaskTexture.dispose) {
+        this._patchMaskTexture.dispose()
+      }
+      this._patchMaskTexture = null
+      this._patchMaskCanvas = null
+      return this
+    },
+
+    /** 材质 / 手绘变更后刷新对应呈现：活动区同步 uniform，非活动区重建只读视图 @private */
+    _onRegionMaterialChanged(this: TerrainEditInstance & Record<string, any>, targetId: string) {
+      if (this._disposed) return this
+      if (targetId === this._activeMaterialKey() && this._grid) {
+        this._syncMaterialUniforms()
+        return this
+      }
+      if (this._materialBatchDepth > 0) {
+        this._materialDirtyRegions.add(targetId)
+        return this
+      }
+      this._refreshStaticView(targetId)
+      return this
+    },
+
+    /** 非活动区域材质 / 手绘变了：销毁旧只读视图并按新状态重建（贴图走缓存，不重拉瓦片） @private */
+    _refreshStaticView(this: TerrainEditInstance & Record<string, any>, regionId: string) {
+      if (!this._views || !this._views.has(regionId)) {
+        if (this._regions && this._regions.has(regionId)) this._syncStaticViews()
+        return this
+      }
+      this._disposeStaticView(regionId)
+      this._syncStaticViews()
       return this
     },
 
     /**
      * 区域材质的实际装载逻辑（`setFloorMaterial` / `setWallMaterial` 共用）
+     *
+     * 加载前后各校验一次代次令牌：加载期间同角色被重新设置 / 清除，或区域被删除 /
+     * 清空 / 导入重置，迟到的结果会被直接丢弃，不会写进别的区域。
      * @private
      */
     async _setSurfaceMaterial(
       this: TerrainEditInstance & Record<string, any>,
       role: TerrainMaterialRole,
       source: TerrainTextureSource,
-      options: TerrainMaterialOptions = {}
+      options: TerrainMaterialOptions = {},
+      regionId?: string
     ) {
       if (this._disposed) return this
+      const targetId = this._resolveRegionTarget(regionId)
       if (source == null) {
-        this._materials[role] = null
-        this._syncMaterialUniforms()
+        this._bumpMaterialRoleEpoch(targetId, role)
+        const st = this._materialStateFor(targetId)
+        st.materials[role] = null
+        this._onRegionMaterialChanged(targetId)
         return this
       }
+      const token = this._bumpMaterialRoleEpoch(targetId, role)
       const texture = await this._loadSurfaceTexture(source)
+      const stale = !this._isMaterialEpochCurrent(targetId, role, token)
+      if (stale || this._disposed || !this._regionTargetAlive(targetId)) {
+        if (!(source && (source as any).isTexture) && texture && texture.dispose) texture.dispose()
+        return this
+      }
       const opts = options || {}
       const strength =
         opts.strength == null ? 1 : Math.min(1, Math.max(0, Number(opts.strength) || 0))
-      this._materials[role] = {
+      const st = this._materialStateFor(targetId)
+      st.materials[role] = {
         texture,
         // 远景淡出用的平均色
         avg: this._averageColor(texture && texture.image),
@@ -9508,26 +10352,44 @@ export function createTerrainEditModule() {
         respectPatches: opts.respectPatches !== false,
         source: typeof source === 'string' ? source : null
       }
-      this._syncMaterialUniforms()
+      this._onRegionMaterialChanged(targetId)
       return this
     },
 
     /**
      * 手绘一块材质区域：把贴图按多边形画进地表贴图
-     * @function
+     *
+     * 默认画在当前活动区域；传 `regionId` 可画到其他区域（只读视图上同样生效）。
+     * @param options - 手绘区域参数（`positions` 多边形 + `map` 贴图 + 可选平铺/透明度）
+     * @param regionId - 目标区域 id，缺省为当前活动区域
+     * @example
+     * await terrainEdit.addSurfacePatch({ positions: poly, map: '/textures/concrete.jpg', tileSize: 6 })
+     * await terrainEdit.addSurfacePatch({ positions: poly, map: '/textures/concrete.jpg' }, 'region-2')
      */
     async addSurfacePatch(
       this: TerrainEditInstance & Record<string, any>,
-      options: TerrainSurfacePatchOptions
+      options: TerrainSurfacePatchOptions,
+      regionId?: string
     ) {
       if (this._disposed) return this
-      if (!this._grid) {
+      const targetId = this._resolveRegionTarget(regionId)
+      const activeKey = this._activeMaterialKey()
+      const record = this._regions.get(targetId)
+      const grid = targetId === activeKey ? this._grid || (record && record.grid) : record && record.grid
+      if (!grid) {
         throw new CesiumDevKitError('INVALID_ARGUMENT', '请先圈定编辑范围，再添加手绘材质区域')
       }
-      if (!this._texture || !this._texture.canvas) {
+      if (targetId === activeKey) {
+        if (!this._texture || !this._texture.canvas) {
+          throw new CesiumDevKitError(
+            'INVALID_ARGUMENT',
+            '当前没有影像贴图（顶点着色模式），手绘材质需要先 setTextureEnabled(true)'
+          )
+        }
+      } else if (record && record.view && record.view.texture === false) {
         throw new CesiumDevKitError(
           'INVALID_ARGUMENT',
-          '当前没有影像贴图（顶点着色模式），手绘材质需要先 setTextureEnabled(true)'
+          '该区域已关闭影像贴图（顶点着色模式），手绘材质需要先打开贴图'
         )
       }
       if (!options || !options.positions) {
@@ -9542,57 +10404,93 @@ export function createTerrainEditModule() {
       if (positions.length < 3) {
         throw new CesiumDevKitError('INVALID_ARGUMENT', '手绘材质区域至少需要 3 个顶点')
       }
+      // 手绘新增用「当前代次」校验：并行新增多条互不作废，只有清除 / 删区等作废旧代次
+      const token = this._materialRoleEpoch(targetId, 'patch')
       const texture = await this._loadSurfaceTexture(options.map)
-      this._patches.push({
+      const stale = !this._isMaterialEpochCurrent(targetId, 'patch', token)
+      if (stale || this._disposed || !this._regionTargetAlive(targetId)) {
+        const src: any = options.map
+        if (!(src && src.isTexture) && texture && texture.dispose) texture.dispose()
+        return this
+      }
+      const st = this._materialStateFor(targetId)
+      st.patches.push({
         positions,
         texture,
         tileSize: Math.max(0, Number(options.tileSize) || 0),
         opacity: options.opacity == null ? 1 : Math.min(1, Math.max(0, Number(options.opacity))),
         source: typeof options.map === 'string' ? options.map : null
       })
-      this._bakeSurfacePatches()
+      if (targetId === this._activeMaterialKey()) this._bakeSurfacePatches()
+      else this._onRegionMaterialChanged(targetId)
       return this
     },
 
     /**
      * 移除第 index 块手绘材质区域（按加入顺序，从 0 开始）
-     * @function
+     * @param index - 手绘区域下标
+     * @param regionId - 目标区域 id，缺省为当前活动区域
+     * @example
+     * terrainEdit.removeSurfacePatch(0)
+     * terrainEdit.removeSurfacePatch(0, 'region-2')
      */
-    removeSurfacePatch(this: TerrainEditInstance & Record<string, any>, index: number) {
+    removeSurfacePatch(
+      this: TerrainEditInstance & Record<string, any>,
+      index: number,
+      regionId?: string
+    ) {
       if (this._disposed) return this
+      const targetId = this._resolveRegionTarget(regionId)
+      const st = this._materialStateFor(targetId)
       const i = Math.floor(Number(index))
-      if (!Number.isFinite(i) || i < 0 || i >= this._patches.length) return this
-      this._patches.splice(i, 1)
-      this._bakeSurfacePatches()
+      if (!Number.isFinite(i) || i < 0 || i >= st.patches.length) return this
+      st.patches.splice(i, 1)
+      this._bumpMaterialRoleEpoch(targetId, 'patch')
+      if (targetId === this._activeMaterialKey()) this._bakeSurfacePatches()
+      else this._onRegionMaterialChanged(targetId)
       return this
     },
 
     /**
      * 清空所有手绘材质区域（地表回到影像原样）
-     * @function
+     * @param regionId - 目标区域 id，缺省为当前活动区域
+     * @example
+     * terrainEdit.clearSurfacePatches()
+     * terrainEdit.clearSurfacePatches('region-2')
      */
-    clearSurfacePatches(this: TerrainEditInstance & Record<string, any>) {
+    clearSurfacePatches(this: TerrainEditInstance & Record<string, any>, regionId?: string) {
       if (this._disposed) return this
-      if (!this._patches.length) return this
-      this._patches = []
-      this._bakeSurfacePatches()
+      const targetId = this._resolveRegionTarget(regionId)
+      const st = this._materialStateFor(targetId)
+      this._bumpMaterialRoleEpoch(targetId, 'patch')
+      if (!st.patches.length) return this
+      // 原地清空：`_patches` 与隔离槽必须始终是同一个数组引用
+      st.patches.length = 0
+      if (targetId === this._activeMaterialKey()) this._bakeSurfacePatches()
+      else this._onRegionMaterialChanged(targetId)
       return this
     },
 
     /**
-     * 取当前手绘材质区域列表（只读副本）
-     * @function
+     * 取某块区域的手绘材质区域列表（只读副本）
+     * @param regionId - 目标区域 id，缺省为当前活动区域
+     * @example
+     * const patches = terrainEdit.getSurfacePatches('region-2')
      */
-    getSurfacePatches(this: TerrainEditInstance & Record<string, any>) {
-      return this._patches.map((patch: TerrainSurfacePatch) => ({
+    getSurfacePatches(this: TerrainEditInstance & Record<string, any>, regionId?: string) {
+      const targetId = this._resolveRegionTarget(regionId)
+      const st = this._materialStateFor(targetId)
+      return st.patches.map((patch: TerrainSurfacePatch) => ({
         positions: patch.positions.map((p: TerrainLngLat) => ({ lng: p.lng, lat: p.lat })),
         tileSize: patch.tileSize,
         opacity: patch.opacity
       }))
     },
 
-    /** 导出材质状态（贴图只记 URL，避免快照膨胀）@private */
-    _exportMaterials(this: TerrainEditInstance & Record<string, any>): TerrainMaterialSnapshot {
+    /** 按状态对象导出材质（只记 URL，避免快照膨胀） @private */
+    _exportMaterialsFromState(this: TerrainEditInstance & Record<string, any>, st: any): TerrainMaterialSnapshot {
+      const materials = (st && st.materials) || { floor: null, wall: null }
+      const patches: TerrainSurfacePatch[] = (st && st.patches) || []
       const pack = (entry: any): TerrainMaterialStateSnapshot | null =>
         entry
           ? {
@@ -9604,9 +10502,9 @@ export function createTerrainEditModule() {
             }
           : null
       return {
-        floor: pack(this._materials.floor),
-        wall: pack(this._materials.wall),
-        patches: this._patches.map((patch: any) => ({
+        floor: pack(materials.floor),
+        wall: pack(materials.wall),
+        patches: patches.map((patch: any) => ({
           positions: patch.positions.map((p: TerrainLngLat) => ({ lng: p.lng, lat: p.lat })),
           tileSize: patch.tileSize,
           opacity: patch.opacity,
@@ -9615,39 +10513,102 @@ export function createTerrainEditModule() {
       }
     },
 
-    /** 载入快照后恢复材质 @private */
-    async _restoreMaterials(this: TerrainEditInstance & Record<string, any>, data: any) {
-      this._materials = { floor: null, wall: null }
-      this._patches = []
+    /** 导出当前活动区域材质状态 @private */
+    _exportMaterials(this: TerrainEditInstance & Record<string, any>): TerrainMaterialSnapshot {
+      return this._exportMaterialsFromState({ materials: this._materials, patches: this._patches })
+    },
+
+    /** 导出指定区域的材质状态（活动区取工作态，其他区取隔离槽） @private */
+    _exportMaterialsForRegion(this: TerrainEditInstance & Record<string, any>, regionId: string): TerrainMaterialSnapshot {
+      if (regionId === this._activeMaterialKey() && this._grid) return this._exportMaterials()
+      return this._exportMaterialsFromState(this._regionMaterials.get(regionId))
+    },
+
+    /**
+     * 载入快照后恢复某块区域的材质 / 手绘
+     * @param data - 材质快照
+     * @param regionId - 目标区域，缺省为当前活动区域
+     * @private
+     */
+    async _restoreMaterials(this: TerrainEditInstance & Record<string, any>, data: any, regionId?: string) {
+      const targetId = this._resolveRegionTarget(regionId)
+      this._bumpMaterialRoleEpoch(targetId, 'floor')
+      this._bumpMaterialRoleEpoch(targetId, 'wall')
+      this._bumpMaterialRoleEpoch(targetId, 'patch')
+      const st = this._materialStateFor(targetId)
+      st.materials.floor = null
+      st.materials.wall = null
+      st.patches.length = 0
+      // 导入后活动区贴图在途：先等它落地，手绘才有画布可画
+      if (targetId === this._activeMaterialKey() && this._useTexture && this._textureRequestPromise) {
+        try {
+          await this._textureRequestPromise
+        } catch (err) {
+          /* 贴图失败时继续恢复材质，只是手绘可能因无画布而跳过 */
+        }
+      }
+      if (this._disposed || !this._regionTargetAlive(targetId)) return this
       if (!data) {
-        this._syncMaterialUniforms()
+        this._onRegionMaterialChanged(targetId)
         return this
       }
-      const roles: TerrainMaterialRole[] = ['floor', 'wall']
-      for (const role of roles) {
-        const state = data[role]
-        // File / 画布来源没有可重放的地址，跳过而不是抛错：地形数据本身仍然可用
-        if (!state || !state.source) continue
-        try {
-          await this._setSurfaceMaterial(role, state.source, state)
-        } catch (err: any) {
-          reportError(err, { scope: 'TerrainEdit.importData', role })
+      this._materialBatchDepth = (this._materialBatchDepth || 0) + 1
+      try {
+        const roles: TerrainMaterialRole[] = ['floor', 'wall']
+        for (const role of roles) {
+          const state = data[role]
+          // File / 画布来源没有可重放的地址，跳过而不是抛错：地形数据本身仍然可用
+          if (!state || !state.source) continue
+          try {
+            await this._setSurfaceMaterial(role, state.source, state, targetId)
+          } catch (err: any) {
+            reportError(err, { scope: 'TerrainEdit.importData', role })
+          }
+        }
+        for (const patch of Array.isArray(data.patches) ? data.patches : []) {
+          if (!patch || !patch.source || !Array.isArray(patch.positions)) continue
+          try {
+            await this.addSurfacePatch(
+              {
+                positions: patch.positions,
+                map: patch.source,
+                tileSize: patch.tileSize,
+                opacity: patch.opacity
+              },
+              targetId
+            )
+          } catch (err: any) {
+            reportError(err, { scope: 'TerrainEdit.importData', role: 'patch' })
+          }
+        }
+      } finally {
+        this._materialBatchDepth = Math.max(0, (this._materialBatchDepth || 0) - 1)
+        if (this._materialBatchDepth === 0) {
+          const dirty = Array.from(this._materialDirtyRegions)
+          this._materialDirtyRegions.clear()
+          for (const id of dirty) {
+            if (id !== this._activeMaterialKey()) this._refreshStaticView(id)
+          }
         }
       }
-      for (const patch of Array.isArray(data.patches) ? data.patches : []) {
-        if (!patch || !patch.source || !Array.isArray(patch.positions)) continue
+      // 活动区的 uniform 在批量期间已即时同步；这里兜一次空状态（data 为空 / 全部跳过）
+      if (targetId === this._activeMaterialKey()) this._syncMaterialUniforms()
+      return this
+    },
+
+    /** v2 多区域导入后逐区恢复材质（区域已删则跳过） @private */
+    async _restoreImportedMaterials(
+      this: TerrainEditInstance & Record<string, any>,
+      list: Array<{ id: string; materials: TerrainMaterialSnapshot }>
+    ) {
+      for (const item of list) {
+        if (!item || !item.id || !this._regions.has(item.id)) continue
         try {
-          await this.addSurfacePatch({
-            positions: patch.positions,
-            map: patch.source,
-            tileSize: patch.tileSize,
-            opacity: patch.opacity
-          })
+          await this._restoreMaterials(item.materials, item.id)
         } catch (err: any) {
-          reportError(err, { scope: 'TerrainEdit.importData', role: 'patch' })
+          reportError(err, { scope: 'TerrainEdit.importData', regionId: item.id })
         }
       }
-      this._syncMaterialUniforms()
       return this
     },
 
@@ -9913,6 +10874,19 @@ export function createTerrainEditModule() {
         : (lng: number, lat: number) => sampleGridHeight(grid, lng, lat)
       const hit = this._marchRaySurface(ray, tStart, tEnd, grid.cellSize, heightAt, acceptPoint)
       if (!hit) return null
+      const hitLngDeg = Cesium.Math.toDegrees(hit.longitude)
+      const hitLatDeg = Cesium.Math.toDegrees(hit.latitude)
+      // `acceptPoint` / 切平面外扩留了 2 格容差，而 `_heightAt` 在格网外会把边缘高度
+      // 钳制住继续向外延伸。不拦住的话，贴着块边界的射线会在**格网外的虚拟边缘面**
+      // 上得到交点，落点落到 bounds 外，光标被画成红圈（看起来像编辑区判断错了）。
+      if (
+        hitLngDeg < bounds.minLng ||
+        hitLngDeg > bounds.maxLng ||
+        hitLatDeg < bounds.minLat ||
+        hitLatDeg > bounds.maxLat
+      ) {
+        return null
+      }
 
       if (active) {
         // 命中的是「透明的块面」：那一带屏幕上看到的是 Cesium 的地形，块只是
@@ -9922,8 +10896,7 @@ export function createTerrainEditModule() {
         if (
           this._followVisible &&
           this._areaMode &&
-          this._shownAt(Cesium.Math.toDegrees(hit.longitude), Cesium.Math.toDegrees(hit.latitude)) <
-            PICK_SHOWN_MIN
+          this._shownAt(hitLngDeg, hitLatDeg) < PICK_SHOWN_MIN
         ) {
           const rendered = this._marchRaySurface(
             ray,
@@ -9942,8 +10915,8 @@ export function createTerrainEditModule() {
       }
 
       // 非活动区域：透明的地方（没刷过 / 让位给上层）不算命中，交给更远的候选 / 真实地形
-      const hitLng = Cesium.Math.toDegrees(hit.longitude)
-      const hitLat = Cesium.Math.toDegrees(hit.latitude)
+      const hitLng = hitLngDeg
+      const hitLat = hitLatDeg
       const alpha: Float32Array | null = view && view.alpha ? view.alpha : null
       if (alpha && this._gridAlphaAt(grid, alpha, hitLng, hitLat) < PICK_SHOWN_MIN) return null
       // 被更高 zIndex 的可见区域盖住的地方，屏幕上看不到这一块
@@ -10222,6 +11195,21 @@ export function createTerrainEditModule() {
         this._removeBrushCursor()
         return this
       }
+      const grid = this._grid
+      // 落点已经离开当前编辑块的范围（鼠标移到远处的自然地形上）：直接收起光标。
+      // 以前这种点也会被 `globe.pick` 命中，然后按「不可刷」画成红圈 —— 于是编辑区
+      // 外的整片自然地表到处都是红圈，看起来像编辑范围判断错了。红圈只应该出现在
+      // 「在编辑块里、但刷不动」（多边形外角 / 羽化带）的位置。
+      const bounds = grid.bounds
+      if (
+        hit.lng < bounds.minLng ||
+        hit.lng > bounds.maxLng ||
+        hit.lat < bounds.minLat ||
+        hit.lat > bounds.maxLat
+      ) {
+        this._removeBrushCursor()
+        return this
+      }
       const group = this._ensureBrushCursor()
       if (!group) return this
       const radius = this._brush.radius
@@ -10263,13 +11251,15 @@ export function createTerrainEditModule() {
       // 同一个经纬度在低处投影到屏幕会整体错位，看起来就是鼠标在圈外、笔刷跑到别处。
       // 改成「以当前命中点的高度作为水平面」后，圆心与鼠标像素位置严格重合；
       // 圆盘保持水平，只随鼠标整体升降，不再贴地弯折。
-      const isFlatCursor = this._brush.mode === 'level' || this._brush.mode === 'lower'
-      const grid = this._grid
+      // 所有笔刷模式都把光标画成过鼠标落点的水平圆：以前平滑 / 抬升等模式让圆环逐点
+      // 贴着高度场采样，落点一旦贴在陡壁 / 深坑边上，圆环另一侧会顺着壁面掉下去几十米，
+      // 在屏幕上被拉成一两条竖线甚至多边形，看起来就是笔刷「漂移」、采样不稳。
+      // 水平圆盘只取落点这一个高度，圆心严格压在鼠标命中的地表点上。
       const hitCol = (hit.lng - grid.bounds.minLng) / grid.dLng
       const hitRow = (hit.lat - grid.bounds.minLat) / grid.dLat
       const hitInside =
         hitCol >= 0 && hitCol <= grid.segments && hitRow >= 0 && hitRow <= grid.segments
-      const hitSample = isFlatCursor && hitInside ? this._sampleGrid(hitRow, hitCol) : null
+      const hitSample = hitInside ? this._sampleGrid(hitRow, hitCol) : null
       const flatH = hitSample ? hitSample.h : null
 
       const put = (attr: any, index: number, angle: number, scale = 1) => {
@@ -10286,6 +11276,12 @@ export function createTerrainEditModule() {
           x = s.x + up.x * dh
           y = s.y + up.y * dh
           z = s.z + up.z * dh
+        } else if (flatH != null) {
+          // 圆环伸到编辑块外：同样落在圆心的水平面上，不能取边界钳制高度把圆拉歪
+          const local = this._toLocal(lng, lat, flatH)
+          x = local.x
+          y = local.y
+          z = local.z
         } else if (inside) {
           const s = this._sampleGrid(row, col)
           x = s.x
@@ -10607,15 +11603,12 @@ export function createTerrainEditModule() {
         this._targetAuto = false
       }
       this._textureToken++
-      // 材质与手绘区域都挂在这块地形上，清掉范围后一起复位
+      // 材质与手绘区域都挂在这块地形上，清掉范围后一起复位（含各区域的隔离槽与在途令牌）
       this._materials = { floor: null, wall: null }
       this._patches = []
-      this._pristineCanvas = null
-      this._pristineSource = null
-      if (this._patchMaskTexture && this._patchMaskTexture.dispose) {
-        this._patchMaskTexture.dispose()
-      }
-      this._patchMaskTexture = null
+      this._resetAllRegionMaterialStates()
+      this._resetActivePatchView()
+      this._textureRequestPromise = null
       // 编辑块没了，贴地对象退回真实地形高度，别留在坑底半空中
       this._bindingsDirty = true
       if (this._surfaceBindings && this._surfaceBindings.size) this._refreshSurfaceBindings()
@@ -11418,12 +12411,9 @@ export function createTerrainEditModule() {
       // 材质 / 手绘区域：只放掉本模块自己建的纹理，用户传进来的纹理归调用方
       this._materials = { floor: null, wall: null }
       this._patches = []
-      this._pristineCanvas = null
-      this._pristineSource = null
-      if (this._patchMaskTexture && this._patchMaskTexture.dispose) {
-        this._patchMaskTexture.dispose()
-      }
-      this._patchMaskTexture = null
+      this._resetAllRegionMaterialStates()
+      this._resetActivePatchView()
+      this._textureRequestPromise = null
       if (this._whiteTexture && this._whiteTexture.dispose) this._whiteTexture.dispose()
       this._whiteTexture = null
       // 绑定记录归本模块，对象本身归调用方：只断开引用，不销毁模型

@@ -189,11 +189,11 @@ export class RoadThreeLayer {
   /** 根节点（绕过 ThreeScene.add 的 ENU 分组，直接用 ECEF−原点 坐标） */
   private root: any
   private roads = new Map<string, any>()
-  /** 每帧渲染前把当前绘制缓冲高度写进路面着色器（算最小屏幕宽度用） */
+  /** 每帧渲染前把当前绘制缓冲高度、相机 near 写进路面着色器 */
   private _syncRoadUniforms = (
     renderer: any,
     _scene?: any,
-    _camera?: any,
+    camera?: any,
     _geometry?: any,
     material?: any
   ): void => {
@@ -206,6 +206,16 @@ export class RoadThreeLayer {
       if (uniforms && uniforms.uViewHW && w > 0 && h > 0) {
         uniforms.uViewHW.value.x = w
         uniforms.uViewHW.value.y = h
+      }
+      if (
+        uniforms &&
+        uniforms.uCameraNear &&
+        camera &&
+        typeof camera.near === 'number' &&
+        Number.isFinite(camera.near) &&
+        camera.near >= 0
+      ) {
+        uniforms.uCameraNear.value = camera.near
       }
     } catch (e) {
       /* 只为最小宽度兜底，读不到就保持默认值 */
@@ -483,6 +493,13 @@ export class RoadThreeLayer {
         // 对数深度下 polygonOffset 无效，凹谷处地形网格的弦高会把路面埋掉
         // （斜视断续虚线的第二根源）。在 logdepthbuf 里把路面片元深度往相机方向压。
         // 注入点紧跟 logdepthbuf_vertex，此刻 vFragDepth = 1.0 + gl_Position.w。
+        //   uCameraNear   —— Cesium 对数深度公式是 log2(w - near + 1)，
+        //                    而 three 默认写的是 log2(w + 1)。ThreeScene 已把
+        //                    camera.near/far 同步成 Cesium 视锥，但 three 的顶点
+        //                    着色器公式里没有 near；Cesium 默认 near=1m，相当于
+        //                    Cesium 模型在同一世界点总比 three 物体「近」约 1m。
+        //                    这里从 vFragDepth 里减掉 near，让两边刻度完全一致，
+        //                    否则模型顶面上抬 0.3m 的路面会被模型深度整片盖住。
         //   uDepthBias    —— 相对量，实际压掉 uDepthBias·(1+w) 视空间米：
         //                    40m 处 ~0.02m、200m 处 ~0.1m、2km 处 1m、8km 处 4m，
         //                    跟它要对抗的地形 LOD 弦高 + 对数量化同量级增长。
@@ -493,6 +510,7 @@ export class RoadThreeLayer {
         // 「车有一半陷在路里」。路面材质 transparent + depthWrite，排在不透明队列
         // （模型）之后绘制，深度一赢就直接把车画没了。
         // 被盖掉的模型高度 ≈ bias·sin(俯角)：旧 4m / 30° 是 2m，新 0.3m / 30° 是 0.15m。
+        uCameraNear: { value: 1 },
         uDepthBias: { value: 0.0005 },
         uDepthBiasMin: { value: 0.3 },
         // 岔路口层级兜底：支路额外压近 0.05m（普通道路 / 主干为 0，与原逻辑一致）
@@ -501,17 +519,18 @@ export class RoadThreeLayer {
       material.onBeforeCompile = (shader: any) => {
         shader.uniforms.uViewHW = roadUniforms.uViewHW
         shader.uniforms.uMinHalfPx = roadUniforms.uMinHalfPx
+        shader.uniforms.uCameraNear = roadUniforms.uCameraNear
         shader.uniforms.uDepthBias = roadUniforms.uDepthBias
         shader.uniforms.uDepthBiasMin = roadUniforms.uDepthBiasMin
         shader.uniforms.uLayerBias = roadUniforms.uLayerBias
         shader.vertexShader = shader.vertexShader
           .replace(
             '#include <common>',
-            '#include <common>\nattribute vec3 aCenter;\nuniform vec2 uViewHW;\nuniform float uMinHalfPx;\nuniform float uDepthBias;\nuniform float uDepthBiasMin;\nuniform float uLayerBias;'
+            '#include <common>\nattribute vec3 aCenter;\nuniform vec2 uViewHW;\nuniform float uMinHalfPx;\nuniform float uCameraNear;\nuniform float uDepthBias;\nuniform float uDepthBiasMin;\nuniform float uLayerBias;'
           )
           .replace(
             '#include <logdepthbuf_vertex>',
-            '#include <logdepthbuf_vertex>\n#ifdef USE_LOGDEPTHBUF\n\tvFragDepth = max( vFragDepth - max( uDepthBiasMin, uDepthBias * vFragDepth ) - uLayerBias, 1e-6 );\n#endif'
+            '#include <logdepthbuf_vertex>\n#ifdef USE_LOGDEPTHBUF\n\tvFragDepth = max( vFragDepth - uCameraNear - max( uDepthBiasMin, uDepthBias * max( vFragDepth - uCameraNear, 0.0 ) ) - uLayerBias, 1e-6 );\n#endif'
           )
           .replace(
             '#include <project_vertex>',

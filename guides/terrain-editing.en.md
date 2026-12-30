@@ -227,8 +227,9 @@ grid of speckles. Give it 30m or more to actually see the texture. The long-rang
 automatic — once a pixel covers less than ~2 tiles the colour eases into the texture's average,
 so moiré never knits a "net" over the surface while nearby detail stays sharp.
 
-`tileSize: 0` stretches one image across the bounding box of the area — handy for draping a
-single aerial photo over the whole excavation. Hand-drawn patches are baked into the surface
+`tileSize: 0` means **no repetition**: one image is stretched across the bounding box of the whole
+region — handy for draping a single aerial photo over the whole excavation without the small repeated
+tiling pattern. Hand-drawn patches are baked into the surface
 texture with hard edges; overlap a semi-transparent patch (`opacity: 0.5`) on the border if you
 need a blend.
 
@@ -242,6 +243,23 @@ imagery, reuses existing caches for other regions and restores textures for regi
 was off; patches survive
 further sculpting (they are re-baked after the imagery is re-sampled) but `clear()` wipes them;
 snapshots only keep URL sources, so `File`-based textures must be re-uploaded after `importData()`.
+
+With multiple regions, materials and patches are **isolated per region**: `setFloorMaterial`,
+`setWallMaterial`, `addSurfacePatch`, `removeSurfacePatch`, `clearSurfacePatches`,
+`getSurfacePatches` and `clearSurfaceMaterials` all take an optional trailing `regionId`
+(defaults to the active region). Materials / patches of an inactive region are rendered on its own
+read-only view and never bleed into the active region. `exportAll()` stores each region's `materials`
+(URL sources only) and `importData()` restores them region by region; legacy v1 snapshots and old v2
+snapshots without `materials` keep working unchanged. Async material texture loads are guarded by
+per-region tokens: rapid re-sets, region switches, region removal or `clear()` discard late results
+instead of overwriting another region.
+
+```ts
+// target an inactive region without touching the one being edited
+await kit.terrainEdit.setFloorMaterial('/textures/gravel.jpg', { tileSize: 8 }, 'region-1')
+await kit.terrainEdit.addSurfacePatch({ positions: polygon, map: '/textures/sand.jpg' }, 'region-1')
+const patches = kit.terrainEdit.getSurfacePatches('region-1')
+```
 
 ## Size reference
 

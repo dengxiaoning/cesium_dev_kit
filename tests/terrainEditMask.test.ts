@@ -190,6 +190,35 @@ describe('buildEditMask', () => {
     }
   })
 
+  it('环形笔触把中间未刷区域一起并入编辑区，不留穿孔', () => {
+    const seg = 48
+    const grid = flatGrid(seg)
+    const touched = new Uint8Array(grid.stride * grid.stride)
+    for (let r = 12; r < 36; r++) {
+      for (let c = 12; c < 36; c++) {
+        // 中间 16×16 不刷，只刷外圈 4 格宽，形成一个闭合环
+        if (r >= 16 && r < 32 && c >= 16 && c < 32) continue
+        touched[r * grid.stride + c] = 1
+        touched[r * grid.stride + c + 1] = 1
+        touched[(r + 1) * grid.stride + c] = 1
+        touched[(r + 1) * grid.stride + c + 1] = 1
+      }
+    }
+    for (let i = 0; i < touched.length; i++) {
+      if (touched[i]) grid.current[i] -= 20
+    }
+    const mask = buildEditMask({ ...grid, padCells: 2, fadeCells: 2, clipInsetCells: 1 })
+    expect(mask.active).toBe(true)
+    const innerCell = 20 * seg + 20
+    const innerVertex = 20 * grid.stride + 20
+    // 中间没刷过的区域也必须参与渲染、且被裁掉原地形，块面才是完整的
+    expect(mask.cells[innerCell]).toBe(1)
+    expect(mask.alpha[innerVertex]).toBe(1)
+    expect(mask.clipCells[innerCell]).toBe(1)
+    // 实心掩膜只留下一个外环，不能再把内环当成独立裁剪多边形（那会把内部实心裁空）
+    expect(mask.rings.length).toBe(1)
+  })
+
   it('块边界羽化带内不显示、也不挖洞（marginCells）', () => {
     const grid = flatGrid(32)
     // 贴着左上角刷，落进 margin 带 -> 一个洞都不挖

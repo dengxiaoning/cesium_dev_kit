@@ -549,6 +549,146 @@ describe('区域外沿真实地形采样（自然过渡封口，不挂土色裙�
     expect(rimChecked).toBeGreaterThan(0)
   })
 
+  it('地形采样长时间不返回时会超时退到渲染高度兜底，不会让 setArea 无限卡住', async () => {
+    vi.useFakeTimers()
+    try {
+      const cesiumMock = {
+        EllipsoidTerrainProvider: class EllipsoidTerrainProvider {},
+        Cartographic: { fromDegrees: (lng: number, lat: number) => ({ lng, lat }) },
+        sampleTerrainMostDetailed: () => new Promise(() => {}),
+        sampleTerrain: () => new Promise(() => {})
+      }
+      const Ctor = createTerrainEditModule() as any
+      const inst: any = new Ctor({ terrainProvider: { ready: true } }, cesiumMock, null, null, {})
+      inst._sampleRenderedHeight = () => 500
+      const grid = buildTerrainGrid(POLY_A, { segments: 8 })
+      const pending = inst._sampleHeights(grid)
+      await vi.advanceTimersByTimeAsync(8100)
+      const result = await pending
+      expect(result).toBe(grid)
+      expect(inst._baseCoarse).toBe(true)
+      let finite = 0
+      for (let i = 0; i < grid.vertexCount; i++) {
+        if (Number.isFinite(grid.base[i])) finite++
+      }
+      expect(finite).toBeGreaterThan(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('异步重采基准期间用户已经编辑：丢弃重采结果，不能把整块编辑区抹回原始地形', async () => {
+    let release: (() => void) | null = null
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let started = false
+    const cesiumMock = {
+      EllipsoidTerrainProvider: class EllipsoidTerrainProvider {},
+      Cartographic: { fromDegrees: (lng: number, lat: number) => ({ lng, lat }) },
+      sampleTerrainMostDetailed: async (_provider: any, carts: any[]) => {
+        started = true
+        await gate
+        return carts.map((c: any) => ({
+          height: 500 + (c.lng - 117.1) * 10000 + (c.lat - 36.25) * 10000
+        }))
+      }
+    }
+    const Ctor = createTerrainEditModule() as any
+    const inst: any = new Ctor({ terrainProvider: { ready: true } }, cesiumMock, null, null, {})
+    inst._sampleRenderedHeight = () => null
+    const grid = buildTerrainGrid(POLY_A, { segments: 8 })
+    grid.base.fill(100)
+    grid.current.fill(100)
+    inst._grid = grid
+    inst._history = []
+    inst._baseCoarse = true
+    const updateSurface = vi.fn(() => inst)
+    inst._updateSurface = updateSurface
+
+    const retry = inst._retryCoarseBase()
+    // 等采样真正挂起：存活格网的 base 不能被写成 NaN（采样在副本上跑）
+    await Promise.resolve()
+    expect(started).toBe(true)
+    expect(Array.from(grid.base).every((h) => Number.isFinite(h))).toBe(true)
+
+    // 采样进行中用户落笔：模拟一笔改了格网高度并留下撤销快照
+    let editedIdx = -1
+    for (let i = 0; i < grid.vertexCount; i++) {
+      if (grid.inside[i]) {
+        editedIdx = i
+        break
+      }
+    }
+    expect(editedIdx).toBeGreaterThanOrEqual(0)
+    grid.current[editedIdx] = 130
+    inst._history.push(new Float32Array(grid.current))
+
+    release!()
+    await retry
+
+    // 编辑必须原样保留，旧的粗基准也不被异步结果覆盖
+    expect(grid.current[editedIdx]).toBeCloseTo(130, 5)
+    expect(grid.base[editedIdx]).toBeCloseTo(100, 5)
+    expect(updateSurface).not.toHaveBeenCalled()
+    expect(inst._baseRetry).toBe(false)
+    expect(inst._baseCoarse).toBe(false)
+  })
+
+  it('已经有编辑掩膜 / 撤销历史时不再后台重采基准', async () => {
+    const sample = vi.fn()
+    const cesiumMock = {
+      EllipsoidTerrainProvider: class EllipsoidTerrainProvider {},
+      Cartographic: { fromDegrees: (lng: number, lat: number) => ({ lng, lat }) },
+      sampleTerrainMostDetailed: sample
+    }
+    const Ctor = createTerrainEditModule() as any
+    const inst: any = new Ctor({ terrainProvider: { ready: true } }, cesiumMock, null, null, {})
+    const grid = buildTerrainGrid(POLY_A, { segments: 8 })
+    grid.base.fill(100)
+    grid.current.fill(100)
+    inst._grid = grid
+    inst._history = [new Float32Array(grid.current)]
+    inst._editActive = true
+    inst._baseCoarse = true
+
+    await inst._retryCoarseBase()
+
+    expect(sample).not.toHaveBeenCalled()
+    expect(grid.base[0]).toBe(100)
+    expect(inst._baseCoarse).toBe(false)
+    expect(inst._baseRetry).toBe(false)
+  })
+
+  it('异步重采基准期间没有编辑：结果正常落回格网并刷新地表', async () => {
+    const cesiumMock = {
+      EllipsoidTerrainProvider: class EllipsoidTerrainProvider {},
+      Cartographic: { fromDegrees: (lng: number, lat: number) => ({ lng, lat }) },
+      sampleTerrainMostDetailed: async (_provider: any, carts: any[]) =>
+        carts.map((c: any) => ({
+          height: 500 + (c.lng - 117.1) * 10000 + (c.lat - 36.25) * 10000
+        }))
+    }
+    const Ctor = createTerrainEditModule() as any
+    const inst: any = new Ctor({ terrainProvider: { ready: true } }, cesiumMock, null, null, {})
+    inst._sampleRenderedHeight = () => null
+    const grid = buildTerrainGrid(POLY_A, { segments: 8 })
+    grid.base.fill(100)
+    grid.current.fill(100)
+    inst._grid = grid
+    inst._history = []
+    inst._baseCoarse = true
+    const updateSurface = vi.fn(() => inst)
+    inst._updateSurface = updateSurface
+
+    await inst._retryCoarseBase()
+
+    expect(grid.base[0]).toBeGreaterThan(400)
+    expect(grid.current[0]).toBeCloseTo(grid.base[0], 5)
+    expect(updateSurface).toHaveBeenCalledTimes(1)
+    expect(inst._baseRetry).toBe(false)
+  })
+
   it('编辑掩膜 alpha 会延伸到外沿一圈，外沿不再是透明缺口', () => {
     const inst = makeTerrain()
     const grid = buildTerrainGrid(POLY_A, { segments: 8 })
@@ -855,5 +995,93 @@ describe('影像贴图开关关闭后不会又被在途贴图贴回来', () => {
     expect(inst._useTexture).toBe(true)
     expect(inst._regions.get('region-1').view.texture).toBe(true)
     expect(inst._texturePending).toBe(false)
+  })
+})
+
+describe('笔刷光标：范围外收起、所有模式保持水平圆', () => {
+  const makeCursorGroup = () => {
+    const mkAttr = (count: number) => ({
+      count,
+      array: new Float32Array(count * 3),
+      needsUpdate: false
+    })
+    const ringAttr = mkAttr(4)
+    const discAttr = mkAttr(5)
+    const ringMat: any = { color: { value: 0, setHex(v: number) { this.value = v } }, opacity: 0 }
+    const discMat: any = { color: { value: 0, setHex(v: number) { this.value = v } }, opacity: 0 }
+    const ring: any = {
+      material: ringMat,
+      geometry: { getAttribute: () => ringAttr, computeBoundingSphere: () => {} }
+    }
+    const disc: any = {
+      material: discMat,
+      geometry: { getAttribute: () => discAttr, computeBoundingSphere: () => {} },
+      visible: true
+    }
+    return { group: { children: [disc, ring], visible: false }, ring, disc, ringAttr, discAttr, ringMat, discMat }
+  }
+
+  const setupCursor = () => {
+    const inst: any = makeTerrain()
+    inst._brushEnabled = true
+    inst._grid = makeGrid(POLY_A)
+    inst._brush = { radius: 10, mode: 'smooth', edgeFollow: true }
+    inst._sinkDepth = 0
+    inst._stitch = null
+    inst._up = { x: 0, y: 0, z: 1 }
+    const made = makeCursorGroup()
+    let ensured = 0
+    let removed = 0
+    inst._ensureBrushCursor = () => {
+      ensured++
+      return made.group
+    }
+    inst._removeBrushCursor = () => {
+      removed++
+      inst._brushCursor = null
+      return inst
+    }
+    // 与真实 `_sampleGrid` 一致：z 已含高度（x/y 水平与高度无关），且不同格高度差很大
+    inst._sampleGrid = (row: number, col: number) => {
+      const h = 100 + row * 5 + col * 7
+      return { x: 0, y: 0, z: h, h }
+    }
+    inst._toLocal = (_lng: number, _lat: number, height: number) => ({ x: 0, y: 0, z: height })
+    return { inst, made, counts: () => ({ ensured, removed }) }
+  }
+
+  it('落点在编辑块范围外时收起光标，不再画成红圈', () => {
+    const { inst, counts } = setupCursor()
+    inst._updateBrushCursor({ lng: 117.5, lat: 36.6 })
+    expect(counts().ensured).toBe(0)
+    expect(counts().removed).toBe(1)
+  })
+
+  it('块内但不可刷的位置仍显示红圈', () => {
+    const { inst, made } = setupCursor()
+    const b = inst._grid.bounds
+    // bounds 含 padRatio 外扩带：取外扩带里的点，在 bounds 内但不在多边形 inside 内
+    inst._updateBrushCursor({ lng: b.maxLng - 1e-5, lat: 36.26 })
+    expect(inst._isBrushablePoint(b.maxLng - 1e-5, 36.26)).toBe(false)
+    expect(made.ringMat.color.value).toBe(0xff6b6b)
+    expect(made.disc.visible).toBe(false)
+  })
+
+  it('平滑模式的圆环也强制落在同一水平面，不被陡壁高度差拉成竖线', () => {
+    const { inst, made } = setupCursor()
+    inst._updateBrushCursor({ lng: 117.11, lat: 36.26 })
+    const segments = made.ringAttr.count
+    expect(made.ringMat.color.value).toBe(0xffffff)
+    expect(made.disc.visible).toBe(true)
+    const h = inst._sampleGrid(
+      (36.26 - inst._grid.bounds.minLat) / inst._grid.dLat,
+      (117.11 - inst._grid.bounds.minLng) / inst._grid.dLng
+    ).h
+    for (let i = 0; i < segments; i++) {
+      expect(made.ringAttr.array[i * 3 + 2]).toBeCloseTo(h + 1.2, 3)
+    }
+    for (let i = 0; i < segments + 1; i++) {
+      expect(made.discAttr.array[i * 3 + 2]).toBeCloseTo(h + 1.2, 3)
+    }
   })
 })

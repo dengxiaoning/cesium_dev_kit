@@ -39,6 +39,8 @@ export {
   resolveSampleSegmentIndex,
   resolveMixedDesiredSources,
   resolveMixedSamples,
+  filterModelPlatformRuns,
+  getMixedFilterCallbackId,
   blendMixedSources
 } from '../libs/Road'
 export type {
@@ -55,7 +57,12 @@ export type {
   RoadSurfaceMaterial,
   RoadSurfaceSample,
   RoadMixedClampConfig,
+  RoadMixedDragPreviewConfig,
   RoadMixedClampMode,
+  RoadModelSampleFilter,
+  RoadModelSampleFilterContext,
+  RoadPlatformRunFilterResult,
+  RoadMixedSampleContext,
   RoadPointClamp,
   RoadClampSampleInfo,
   VehicleBindConfig,

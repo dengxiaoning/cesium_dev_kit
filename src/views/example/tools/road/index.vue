@@ -1747,7 +1747,12 @@ export default defineComponent({
         this.inserting = false
         return
       }
-      this.kit.road.beginInsertPoint(this.selected.id)
+      const started = this.kit.road.beginInsertPoint(this.selected.id)
+      if (!started) {
+        this.inserting = false
+        this.tip = '融合后的道路不能插入控制点，请先解除融合'
+        return
+      }
       this.inserting = true
       this.tip = '点击地图地面插入控制点，右键取消'
     },

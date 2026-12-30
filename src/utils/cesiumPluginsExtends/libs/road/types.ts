@@ -88,6 +88,54 @@ export interface RoadSurfaceSample {
   source: 'model' | 'terrain'
 }
 
+/** 模型表面过滤回调的上下文（`mixed.acceptModelSample`） */
+export interface RoadModelSampleFilterContext {
+  /** 采样点序号（中心线站位下标；边线探针为对应站位下标） */
+  index: number
+  /** 经度（度）；纯函数无坐标场景下缺省 */
+  lng?: number
+  /** 纬度（度）；纯函数无坐标场景下缺省 */
+  lat?: number
+  /** 模型命中高程（米，不含 heightOffset） */
+  height: number
+  /** 同点位地面高程（米）；地面未取到时缺省 */
+  terrainHeight?: number
+  /** 模型与地面的高差绝对值（米）；地面未取到时缺省 */
+  heightDiff?: number
+  /** 该点期望来源（auto / model / terrain） */
+  desired: RoadPointClamp
+  /** 判定来源：中心线采样 / 边线探针 / 边界段细分点 */
+  source?: 'center' | 'edge' | 'section'
+}
+
+/**
+ * 自定义模型表面过滤规则（`mixed.acceptModelSample`）。
+ *
+ * - 返回 `false`：丢弃这次模型命中，该点按地面处理；
+ * - 返回 `true`：跳过内置高差阈值与平台判定，直接采用模型高程；
+ * - 返回 `undefined` / 不返回：走内置判定。
+ */
+export type RoadModelSampleFilter = (
+  context: RoadModelSampleFilterContext
+) => boolean | void | undefined
+
+/** 平台连续段判定结果 */
+export interface RoadPlatformRunFilterResult {
+  /** 与输入下标对齐：该候选站位是否通过平台判定 */
+  accepted: boolean[]
+  /** 未通过的连续段（下标闭区间 + 沿路长度），用于告警 */
+  rejectedRuns: Array<{ start: number; end: number; length: number }>
+}
+
+/** 混合贴地控制点拖拽期间的预览降采样配置（`mixed.dragPreview`） */
+export interface RoadMixedDragPreviewConfig {
+  /**
+   * 拖拽预览时每隔多少个中心线站点才重新采样模型 / 地形，默认 2；
+   * 传 1 表示不降采样（等同完整精度）。松手后仍会按完整精度重算一次。
+   */
+  sampleStride?: number
+}
+
 /** 混合贴地配置（`clamp === 'mixed'` 时生效） */
 export interface RoadMixedClampConfig {
   /**
@@ -104,6 +152,39 @@ export interface RoadMixedClampConfig {
   maxBlendStep?: number
   /** 未命中模型 / 无模型结果时的兜底表面，默认 'terrain' */
   fallback?: 'terrain' | 'ground'
+  /**
+   * auto 采样点模型命中与地面的最大允许高差（米）：超过时视为屋顶 / 高台等不可通行表面，
+   * 该点回退地面。默认 `Infinity`（不按高差一刀切，由平台判定过滤）；`0` 或负数等同关闭。
+   */
+  maxModelHeightDiff?: number
+  /**
+   * 是否启用模型平台判定（默认 `true`）：只有当模型表面在命中点附近构成连续、平缓、
+   * 横断面覆盖道路且沿路有足够长度的平台时才采用模型高程；屋顶、栏杆、树冠、窄构件
+   * 等会被判定为不可通行并回退地面。
+   */
+  platformCheck?: boolean
+  /** 平台连续段的最小沿路长度（米），默认 6；`0` 表示不限制长度 */
+  minPlatformRun?: number
+  /** 平台表面允许的最大坡度（高差 / 水平距离），默认 0.5（约 26.6°） */
+  maxPlatformSlope?: number
+  /**
+   * 自定义模型表面过滤规则（auto 采样点生效）：返回 `false` 丢弃该模型命中并按地面处理，
+   * 返回 `true` 跳过内置判定直接采用，返回 `undefined` / 不返回值则走内置判定。
+   */
+  acceptModelSample?: RoadModelSampleFilter
+  /**
+   * 控制点拖拽期间的混合贴地预览策略（仅 `clamp: 'mixed'`）：
+   * - `false` / 缺省：拖拽期仍按完整站点采样，但会复用拖拽期采样缓存，只重采受影响段；
+   * - `true`：拖拽期按默认步长 2 降采样重建预览，松手后按完整精度重算一次；
+   * - 对象：可配置 `sampleStride`。
+   */
+  dragPreview?: boolean | RoadMixedDragPreviewConfig
+  /**
+   * 拾取落点是否启用「立面缝隙底部」过滤（默认 `true`）。
+   * 混合贴地（`clamp: 'mixed'`）下缝隙探针只使用地面 / 地形高程，不会把高架模型平台
+   * 误判成缝底；如宿主场景仍有误判，可显式设为 `false` 关闭。
+   */
+  gapFloorPick?: boolean
 }
 
 /** 混合贴地逐点采样诊断信息（`getClampSamples` 返回） */
