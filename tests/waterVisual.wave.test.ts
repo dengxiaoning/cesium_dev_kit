@@ -233,6 +233,15 @@ describe('水域视觉与动画（盆地遮罩 / 水流动画 / logdepth）', ()
     expect(WATER_FRAGMENT_SHADER).toContain('waterFbm')
   })
 
+  it('岸线与坑堤融合：裙边不叠加深色湿岸缘（无黑边），仅保持水色连续透明渐隐', () => {
+    // 贴地裙边不再混浅水亮色，也不再压成深色湿岸缘（深色残留会在四周显示成一圈黑边）
+    expect(WATER_FRAGMENT_SHADER).not.toContain('mix(col, uShallowColor, smoothstep(0.05, 0.9, st)')
+    expect(WATER_FRAGMENT_SHADER).not.toContain('wetBand')
+    expect(WATER_FRAGMENT_SHADER).not.toContain('vec3 wetColor')
+    expect(WATER_FRAGMENT_SHADER).toContain('alpha *= 1.0 - smoothstep(0.0, 1.0, st)')
+    expect(WATER_FRAGMENT_SHADER).toContain('max(uShoreWidth, 0.45)')
+  })
+
   it('湖泊带 seed：盆地 mask 只保留与落点连通的坑，水位拖拽不重算 mask', () => {
     const THREE = createFakeTHREE()
     const scene = createFakeScene()

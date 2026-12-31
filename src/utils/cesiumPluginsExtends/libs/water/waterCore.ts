@@ -36,11 +36,13 @@ const MAX_MITER_SCALE = 2.0
 /** 水体类型：静态水平面（lake/pond/legacy）与沿程水面带（stream/river）；waterfall 留二期 */
 export type WaterBodyType = 'lake' | 'pond' | 'stream' | 'river' | 'waterfall' | 'legacy'
 
-/** 河流/溪流中心线节点：每节点携带沿程水位高程（m） */
+/** 河流/溪流中心线节点：每节点携带沿程水位高程（m）与可选的本地河宽（m） */
 export interface WaterPathNode {
   lng: number
   lat: number
   level: number
+  /** 可选：该节点处的河宽（m），缺省继承 `WaterBody.width`；用于「宽窄不一」的自然河道 */
+  width?: number
 }
 
 /** 单个水体（纯数据，可 JSON 化） */
@@ -54,11 +56,17 @@ export interface WaterBody {
   seed?: { lng: number; lat: number }
   /** 可选手绘边界 */
   area?: TerrainLngLat[]
+  /**
+   * 多边形湖泊边界是否自动沿手绘直边等距插值加密，并沿外法线向外探测当前水位等高线让水面边缘贴合山体 / 坑堤轮廓（不做径向放大；探测点不参与水位取点），默认 `true`：
+   * - `true`：沿直边插值加密（保留直边与拐点，不磨圆），并探测周边水位等高线贴边；
+   * - `false`：严格按用户绘制的顶点作为水域边界（不自动加密 / 不探测贴合）。
+   */
+  autoBoundary?: boolean
   /** 湖泊 / 池塘平面半径（m）：平缓地形（无天然坑）时按圆形水面渲染 */
   radius?: number
-  /** stream/river 专用：中心线节点（≥2 个），level 沿路径非递增 */
+  /** stream/river 专用：中心线节点（≥2 个），level 沿路径非递增；节点可带本地 `width` */
   path?: WaterPathNode[]
-  /** stream/river 专用：水面带宽（m） */
+  /** stream/river 专用：默认水面带宽（m）；节点带 `width` 时该节点以节点宽度为准 */
   width?: number
   /** 单水体视觉覆盖项（优先级最高） */
   params?: Record<string, number | string | boolean>
@@ -304,6 +312,8 @@ export interface WaterEditOptions {
   defaultSegments?: number
   /** 按类型覆盖的默认参数（视觉项可写进 params 或直接平铺） */
   defaultsByType?: Partial<Record<WaterBodyType, Partial<WaterBody> & Partial<WaterVisualOptions>>>
+  /** 多边形湖泊是否默认自动沿手绘直边插值加密并沿外法线探测周边水位等高线贴合山体 / 坑堤轮廓（默认 true；addWater 可单独覆盖） */
+  autoBoundary?: boolean
   /** 是否累计性能统计，默认 true */
   telemetry?: boolean
   /** 渲染层使用的 THREE 命名空间（测试/单路径注入；默认取全局或 null） */
@@ -323,10 +333,12 @@ export interface TerrainWaterBodySnapshot {
   level: number
   seed?: [number, number]
   area?: Array<[number, number]>
+  /** 多边形湖泊是否自动沿手绘直边插值加密并沿外法线探测周边水位等高线贴合山体 / 坑堤轮廓（缺省 true） */
+  autoBoundary?: boolean
   /** 湖泊 / 池塘平面半径（m） */
   radius?: number
-  /** stream/river：[[lng, lat, level], ...] */
-  path?: Array<[number, number, number]>
+  /** stream/river：[[lng, lat, level], ...]；节点带本地河宽时为 [lng, lat, level, width] */
+  path?: Array<[number, number, number] | [number, number, number, number]>
   width?: number
   params?: Record<string, number | string | boolean>
   /** 导入时未知 type 的原值（前向兼容回写） */
@@ -401,6 +413,114 @@ export function normalizePolygon(input: unknown, label = '多边形'): TerrainLn
   if (!Array.isArray(input)) invalid(`${label}非法：需要顶点数组`)
   if (input.length < 3) invalid(`${label}顶点少于 3 个`)
   return input.map((p: unknown, i: number) => normalizeLngLat(p, `${label}[${i}]`))
+}
+
+export interface RefineWaterPolygonOptions {
+  /** 每条边的线性细分次数，默认 2（每条边细分为 4 段，n 个点 → 4n 个点；不切角，保留手绘直边与拐点） */
+  iterations?: number
+  /** 显式指定整体径向扩展距离（米）；不传或 ≤0 时严格按手绘边界只做插值加密，不向外放大 */
+  expandMeters?: number
+}
+
+/**
+ * 把手绘多边形自动整理成水域边界：
+ * 1. 沿每条手绘边做等距线性加密（不切角、不磨圆拐点，保持用户绘制的直边与多边形形状）；
+ * 2. 默认不向外缩放 / 不向上扩展取点，避免水域面积和自动水位被外扩点抬高；
+ * 3. 仅在显式传入正数 `expandMeters` 时以顶点中心做径向扩展（仍保持直边共线）。
+ * 后续渲染层沿手绘边界向外探测当前水位等高线做贴边取点（探测点不参与水位计算）。
+ */
+export function refineWaterPolygon(
+  polygon: TerrainLngLat[],
+  options: RefineWaterPolygonOptions = {}
+): TerrainLngLat[] {
+  if (!Array.isArray(polygon) || polygon.length < 3) return polygon ? polygon.map((p) => ({ ...p })) : []
+  const rounds = Math.max(0, Math.min(4, Math.round(options.iterations ?? 2)))
+  const segments = Math.max(1, Math.pow(2, rounds))
+  const dense: TerrainLngLat[] = []
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i]
+    const b = polygon[(i + 1) % polygon.length]
+    for (let s = 0; s < segments; s++) {
+      const t = s / segments
+      dense.push({ lng: a.lng + (b.lng - a.lng) * t, lat: a.lat + (b.lat - a.lat) * t })
+    }
+  }
+  if (dense.length < 3) return dense
+  const expand = isFiniteNumber(options.expandMeters) && options.expandMeters > 0 ? options.expandMeters : 0
+  if (!(expand > 0)) return dense
+  const refLat = polygon.reduce((sum, p) => sum + p.lat, 0) / polygon.length
+  const kx = metersPerDegLng(refLat)
+  const ky = METERS_PER_DEG_LAT
+  let cx = 0
+  let cy = 0
+  for (const p of polygon) {
+    cx += p.lng
+    cy += p.lat
+  }
+  cx /= polygon.length
+  cy /= polygon.length
+  const radii = dense.map((p) => Math.hypot((p.lng - cx) * kx, (p.lat - cy) * ky))
+  const avgRadius = radii.reduce((sum, r) => sum + r, 0) / radii.length
+  if (!(avgRadius > 1e-6)) return dense
+  const scale = (avgRadius + expand) / avgRadius
+  return dense.map((p) => ({
+    lng: cx + (p.lng - cx) * scale,
+    lat: cy + (p.lat - cy) * scale
+  }))
+}
+
+/**
+ * Chaikin 切角平滑闭合多边形：自动加密边界点并磨圆尖角，让少量手绘点的湖泊轮廓更自然。
+ * 曲线位于原多边形凸包内，不改变包围盒范围；迭代 2 次即可把 n 个点扩成 4n 个平滑点。
+ */
+export function smoothClosedPolygon(polygon: TerrainLngLat[], iterations = 2): TerrainLngLat[] {
+  if (!Array.isArray(polygon) || polygon.length < 3) return polygon ? polygon.map((p) => ({ ...p })) : []
+  let pts = polygon.map((p) => ({ lng: p.lng, lat: p.lat }))
+  const rounds = Math.max(0, Math.min(4, Math.round(iterations)))
+  for (let k = 0; k < rounds; k++) {
+    const next: TerrainLngLat[] = []
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i]
+      const b = pts[(i + 1) % pts.length]
+      next.push({ lng: a.lng * 0.75 + b.lng * 0.25, lat: a.lat * 0.75 + b.lat * 0.25 })
+      next.push({ lng: a.lng * 0.25 + b.lng * 0.75, lat: a.lat * 0.25 + b.lat * 0.75 })
+    }
+    pts = next
+  }
+  return pts
+}
+
+/**
+ * 多边形湖泊边界遮罩（0..1）：多边形内部远离边界为 1，靠近边界按 `softMeters` 平滑过渡，外部为 0。
+ * 渲染层把它写进湖区 mask 纹理，水面就会被裁成多边形轮廓。
+ *
+ * @param polygon - 湖泊边界顶点（≥3 个）
+ * @param lng - 待查询经度
+ * @param lat - 待查询纬度
+ * @param softMeters - 岸线柔和过渡带宽（m），默认 2
+ */
+export function polygonMaskAt(polygon: TerrainLngLat[], lng: number, lat: number, softMeters = 2): number {
+  if (!Array.isArray(polygon) || polygon.length < 3) return 0
+  if (!pointInPolygon(lng, lat, polygon)) return 0
+  const kx = metersPerDegLng(lat)
+  const ky = METERS_PER_DEG_LAT
+  let minDist = Infinity
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const ax = (polygon[j].lng - lng) * kx
+    const ay = (polygon[j].lat - lat) * ky
+    const bx = (polygon[i].lng - lng) * kx
+    const by = (polygon[i].lat - lat) * ky
+    const dx = bx - ax
+    const dy = by - ay
+    const len2 = dx * dx + dy * dy
+    let t = len2 > 1e-12 ? -(ax * dx + ay * dy) / len2 : 0
+    t = t < 0 ? 0 : t > 1 ? 1 : t
+    const d = Math.hypot(ax + dx * t, ay + dy * t)
+    if (d < minDist) minDist = d
+  }
+  const soft = isFiniteNumber(softMeters) && softMeters > 1e-6 ? softMeters : 2
+  const t = Math.max(0, Math.min(1, minDist / soft))
+  return t * t * (3 - 2 * t)
 }
 
 /** 经纬度 → 以 refLat 为基准的局部米制平面（东 x、北 y） */
@@ -1054,19 +1174,27 @@ export function normalizePathNodes(
     let lng: number
     let lat: number
     let level: unknown
+    let widthRaw: unknown
     if (Array.isArray(raw)) {
       lng = Number(raw[0])
       lat = Number(raw[1])
       level = raw[2]
+      widthRaw = raw.length >= 4 ? raw[3] : undefined
     } else if (raw && typeof raw === 'object') {
       const obj = raw as Record<string, unknown>
       lng = Number(obj.lng)
       lat = Number(obj.lat)
       level = obj.level
+      widthRaw = obj.width
     } else {
       invalid(`${label}[${i}] 非法：需要 [lng,lat] 或 {lng,lat,level}`)
     }
     if (!isFiniteNumber(lng) || !isFiniteNumber(lat)) invalid(`${label}[${i}] 经纬度必须是有限数`)
+    let nodeWidth: number | undefined
+    if (widthRaw !== undefined && widthRaw !== null && widthRaw !== '') {
+      nodeWidth = Number(widthRaw)
+      if (!isFiniteNumber(nodeWidth) || nodeWidth <= 0) invalid(`${label}[${i}].width 必须大于 0`)
+    }
     let lv: number
     if (level === undefined || level === null || level === '') {
       const sampled = options.grid ? sampleWaterHeight(options.grid, lng, lat) : null
@@ -1075,7 +1203,8 @@ export function normalizePathNodes(
       lv = Number(level)
       if (!isFiniteNumber(lv)) invalid(`${label}[${i}].level 必须是有限数`)
     }
-    out.push({ lng, lat, level: lv })
+    if (nodeWidth !== undefined) out.push({ lng, lat, level: lv, width: nodeWidth })
+    else out.push({ lng, lat, level: lv })
   }
   if (options.enforceMonotonic !== false) {
     for (let i = 1; i < out.length; i++) {
@@ -1125,11 +1254,26 @@ export function interpolatePathLevel(path: WaterPathNode[], s: number): number {
 
 /** 强制沿程水位非递增（浅拷贝返回新数组）；容差 1e-6 */
 export function enforcePathLevelMonotonic(path: WaterPathNode[], tolerance = 1e-6): WaterPathNode[] {
-  const out = path.map((p) => ({ lng: p.lng, lat: p.lat, level: p.level }))
+  const out: WaterPathNode[] = path.map((p) =>
+    isFiniteNumber(p.width) && p.width > 0
+      ? { lng: p.lng, lat: p.lat, level: p.level, width: p.width }
+      : { lng: p.lng, lat: p.lat, level: p.level }
+  )
   for (let i = 1; i < out.length; i++) {
     if (out[i].level > out[i - 1].level + tolerance) out[i].level = out[i - 1].level
   }
   return out
+}
+
+/** 路径的最大有效宽度（m）：取 fallbackWidth 与各节点 width 的最大值 */
+export function pathMaxWidth(path: WaterPathNode[] | null | undefined, fallbackWidth: number): number {
+  let max = isFiniteNumber(fallbackWidth) && fallbackWidth > 0 ? fallbackWidth : 0
+  if (Array.isArray(path)) {
+    for (const p of path) {
+      if (p && isFiniteNumber(p.width) && p.width > 0 && p.width > max) max = p.width
+    }
+  }
+  return max
 }
 
 /** 重采样后的路径点 */
@@ -1145,25 +1289,36 @@ export interface ResampledPathPoint {
   /** 左法线（东, 北） = (-ty, tx) */
   nx: number
   ny: number
+  /** 本地河宽（m）：节点带 width 或给了 fallbackWidth 时存在，沿程线性插值 */
+  width?: number
 }
 
 /**
- * Catmull-Rom 平滑重采样中心线。
+ * Catmull-Rom 平滑重采样中心线（支持逐节点河宽插值）。
  *
- * @param path - 原始节点（≥2 个）
+ * @param path - 原始节点（≥2 个），节点可带 `width` 覆盖本地河宽
  * @param stepMeters - 目标步长（m），默认 4，建议 2~8
  * @param options.maxVertices - 输出点数上限，默认 2048（ribbon 左右各一顶点 → 总顶点 ≤4096）
+ * @param options.fallbackWidth - 节点未给 `width` 时沿用的默认河宽（m）；不传且节点也没给时结果不带 `width`
  */
 export function resamplePath(
   path: WaterPathNode[],
   stepMeters = 4,
-  options: { maxVertices?: number } = {}
+  options: { maxVertices?: number; fallbackWidth?: number } = {}
 ): ResampledPathPoint[] {
   if (!Array.isArray(path) || path.length < 2) return []
-  const nodes = path.map((p) => ({ lng: Number(p.lng), lat: Number(p.lat), level: Number(p.level) }))
+  const nodes = path.map((p) => ({
+    lng: Number(p.lng),
+    lat: Number(p.lat),
+    level: Number(p.level),
+    width: isFiniteNumber(p.width) && p.width > 0 ? p.width : undefined
+  }))
   for (const p of nodes) {
     if (!isFiniteNumber(p.lng) || !isFiniteNumber(p.lat) || !isFiniteNumber(p.level)) return []
   }
+  const fallbackWidth = isFiniteNumber(options.fallbackWidth) && options.fallbackWidth > 0 ? options.fallbackWidth : undefined
+  const hasWidth = fallbackWidth !== undefined || nodes.some((n) => n.width !== undefined)
+  const widthOf = (i: number): number | undefined => nodes[i].width ?? fallbackWidth
   const maxVertices = Math.max(2, Math.floor(options.maxVertices ?? 2048))
   let step = isFiniteNumber(stepMeters) && stepMeters > 0 ? stepMeters : 4
   // 节点数 ≥ maxVertices 直接按节点输出（不插值）
@@ -1174,7 +1329,7 @@ export function resamplePath(
   const local: Array<[number, number]> = nodes.map((p) => [ (p.lng - refLng) * scaleLng, (p.lat - refLat) * METERS_PER_DEG_LAT ])
 
   const build = (currentStep: number): ResampledPathPoint[] => {
-    const points: Array<{ x: number; y: number; level: number }> = []
+    const points: Array<{ x: number; y: number; level: number; width?: number }> = []
     const n = nodes.length
     const pt = (i: number): [number, number] => {
       const k = Math.max(0, Math.min(n - 1, i))
@@ -1187,6 +1342,8 @@ export function resamplePath(
       const p3 = pt(seg + 2)
       const chord = Math.hypot(p2[0] - p1[0], p2[1] - p1[1])
       const count = Math.max(1, Math.ceil(chord / currentStep))
+      const wa = widthOf(seg)
+      const wb = widthOf(seg + 1)
       for (let j = 0; j < count; j++) {
         if (seg > 0 && j === 0) continue
         const t = j / count
@@ -1200,11 +1357,16 @@ export function resamplePath(
           0.5 *
           (2 * p1[1] + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
         const level = nodes[seg].level + (nodes[seg + 1].level - nodes[seg].level) * t
-        points.push({ x, y, level })
+        let width: number | undefined
+        if (hasWidth) {
+          if (wa !== undefined && wb !== undefined) width = wa + (wb - wa) * t
+          else width = wa ?? wb
+        }
+        points.push({ x, y, level, width })
       }
     }
     const last = local[n - 1]
-    points.push({ x: last[0], y: last[1], level: nodes[n - 1].level })
+    points.push({ x: last[0], y: last[1], level: nodes[n - 1].level, width: hasWidth ? widthOf(n - 1) : undefined })
     // 累计弧长 + 切线 + 法线
     const out: ResampledPathPoint[] = []
     let s = 0
@@ -1240,7 +1402,8 @@ export function resamplePath(
       const tx = len > 1e-12 ? dx / len : 1
       const ty = len > 1e-12 ? dy / len : 0
       const [lng, lat] = fromLocalMeters(cur.x, cur.y, refLng, refLat, scaleLng)
-      out.push({ lng, lat, level: cur.level, s, tx, ty, nx: -ty, ny: tx })
+      if (cur.width !== undefined) out.push({ lng, lat, level: cur.level, s, tx, ty, nx: -ty, ny: tx, width: cur.width })
+      else out.push({ lng, lat, level: cur.level, s, tx, ty, nx: -ty, ny: tx })
     }
     return out
   }
@@ -1285,7 +1448,7 @@ export interface WaterRibbon {
   indices: Uint32Array
   /** 中心线长度（m） */
   length: number
-  /** 水面带宽（m） */
+  /** 水面最大宽度（m）：取 body.width 与各节点 width 的最大值 */
   width: number
   vertexCount: number
 }
@@ -1293,7 +1456,8 @@ export interface WaterRibbon {
 /**
  * 由河流/溪流中心线生成带状（ribbon）水面几何。
  *
- * - 每个重采样点生成左右两个顶点：`P ± n * (width / 2 * miterScale)`；
+ * - 每个重采样点生成左右两个顶点：`P ± n * (本地河宽 / 2 * miterScale)`；
+ * - 节点可带 `width` 覆盖本地河宽（缺省用 `body.width`），沿程线性插值，形成宽窄不一的自然河道；
  * - 斜接限制 2.0：夹角过急时 miterScale 封顶 2，避免窄弯翻面；
  * - 相邻两点两三角形；顶点总数硬上限 4096。
  */
@@ -1303,11 +1467,12 @@ export function buildWaterRibbon(
 ): WaterRibbon {
   const width = isFiniteNumber(body.width) && body.width > 0 ? body.width : getWaterTypeDef(body.type).defaults.width || 8
   const path = body.path || []
-  if (path.length < 2) return { vertices: [], indices: new Uint32Array(0), length: 0, width, vertexCount: 0 }
+  const ribbonWidth = pathMaxWidth(path, width)
+  if (path.length < 2) return { vertices: [], indices: new Uint32Array(0), length: 0, width: ribbonWidth, vertexCount: 0 }
   // 重采样点数上限 = 顶点上限 / 2
   const maxPoints = Math.max(2, Math.floor((options.maxVertices ?? MAX_WATER_RIBBON_VERTICES) / 2))
-  const pts = resamplePath(path, options.step ?? 4, { maxVertices: maxPoints })
-  if (pts.length < 2) return { vertices: [], indices: new Uint32Array(0), length: 0, width, vertexCount: 0 }
+  const pts = resamplePath(path, options.step ?? 4, { maxVertices: maxPoints, fallbackWidth: width })
+  if (pts.length < 2) return { vertices: [], indices: new Uint32Array(0), length: 0, width: ribbonWidth, vertexCount: 0 }
   const totalLen = pts[pts.length - 1].s || 1
   const vertices: WaterRibbonVertex[] = []
   const indices: number[] = []
@@ -1344,7 +1509,8 @@ export function buildWaterRibbon(
         ny = n1y
       }
     }
-    const half = (width * 0.5) * scale
+    const localWidth = isFiniteNumber(p.width) && p.width > 0 ? p.width : width
+    const half = (localWidth * 0.5) * scale
     const offX = nx * half
     const offY = ny * half
     const scaleLng = metersPerDegLng(p.lat)
@@ -1379,22 +1545,23 @@ export function buildWaterRibbon(
     vertices,
     indices: new Uint32Array(indices),
     length: totalLen,
-    width,
+    width: ribbonWidth,
     vertexCount: vertices.length
   }
 }
 
-/** 水体 AABB（静态：area/seed/scope；path：中心线 + width/2 外扩） */
+/** 水体 AABB（静态：area/seed/scope；path：中心线 + 各节点本地 width/2 外扩） */
 export function bodyBounds(body: WaterBody, fallbackBounds?: TerrainBounds | null): TerrainBounds | null {
   if (isPathWaterType(body.type) && body.path && body.path.length) {
     const width = isFiniteNumber(body.width) && body.width > 0 ? body.width : getWaterTypeDef(body.type).defaults.width || 8
-    const half = width * 0.5
     let minLng = Infinity
     let maxLng = -Infinity
     let minLat = Infinity
     let maxLat = -Infinity
     for (const p of body.path) {
       if (!isFiniteNumber(p.lng) || !isFiniteNumber(p.lat)) continue
+      const nodeWidth = isFiniteNumber(p.width) && p.width > 0 ? p.width : width
+      const half = nodeWidth * 0.5
       const dLat = half / METERS_PER_DEG_LAT
       const dLng = half / metersPerDegLng(p.lat)
       if (p.lng - dLng < minLng) minLng = p.lng - dLng
@@ -1461,7 +1628,8 @@ export function resolvePathScope(
   const center = { lng: (minLng + maxLng) * 0.5, lat: (minLat + maxLat) * 0.5 }
   const spanLng = (maxLng - minLng) * metersPerDegLng(center.lat)
   const spanLat = (maxLat - minLat) * METERS_PER_DEG_LAT
-  const w = isFiniteNumber(width) && width > 0 ? width : 0
+  // scope 需要容纳最宽的那一段河道（含逐节点 width 覆盖）
+  const w = pathMaxWidth(path, isFiniteNumber(width) && width > 0 ? width : 0)
   const size = Math.max(spanLng + w, spanLat + w, minSize)
   return { center, size }
 }
@@ -1473,17 +1641,33 @@ export interface PathNearestResult {
   s: number
   segmentIndex: number
   t: number
+  /** 最近点处的本地河宽（m）：节点带 width 或给了 fallbackWidth 时存在 */
+  width?: number
 }
 
-/** 计算点 (lng,lat) 到折线中心线的最近点与插值水位 */
-export function nearestPathPoint(path: WaterPathNode[], lng: number, lat: number): PathNearestResult | null {
+/**
+ * 计算点 (lng,lat) 到折线中心线的最近点、插值水位与本地河宽。
+ *
+ * @param fallbackWidth - 节点未给 `width` 时的默认河宽（m），用于计算 `width`
+ */
+export function nearestPathPoint(
+  path: WaterPathNode[],
+  lng: number,
+  lat: number,
+  fallbackWidth?: number
+): PathNearestResult | null {
   if (!Array.isArray(path) || path.length === 0) return null
+  const fb = isFiniteNumber(fallbackWidth) && fallbackWidth > 0 ? fallbackWidth : undefined
+  const wid = (p: WaterPathNode): number | undefined => (isFiniteNumber(p.width) && p.width > 0 ? p.width : fb)
   if (path.length === 1) {
     const p = path[0]
     const midLat = p.lat
     const dx = (lng - p.lng) * metersPerDegLng(midLat)
     const dy = (lat - p.lat) * METERS_PER_DEG_LAT
-    return { level: p.level, distance: Math.hypot(dx, dy), s: 0, segmentIndex: 0, t: 0 }
+    const w = wid(p)
+    const res: PathNearestResult = { level: p.level, distance: Math.hypot(dx, dy), s: 0, segmentIndex: 0, t: 0 }
+    if (w !== undefined) res.width = w
+    return res
   }
   let best: PathNearestResult | null = null
   let acc = 0
@@ -1506,6 +1690,11 @@ export function nearestPathPoint(path: WaterPathNode[], lng: number, lat: number
     const cy = by * t
     const dist = Math.hypot(px - cx, py - cy)
     if (!best || dist < best.distance) {
+      const wA = wid(a)
+      const wB = wid(b)
+      let w: number | undefined
+      if (wA !== undefined && wB !== undefined) w = wA + (wB - wA) * t
+      else w = wA ?? wB
       best = {
         level: a.level + (b.level - a.level) * t,
         distance: dist,
@@ -1513,6 +1702,7 @@ export function nearestPathPoint(path: WaterPathNode[], lng: number, lat: number
         segmentIndex: i - 1,
         t
       }
+      if (w !== undefined) best.width = w
     }
     acc += segLen
   }
@@ -1538,13 +1728,13 @@ export interface WaterStats {
 /**
  * 水体统计（不进逐帧热路径）。
  * - 静态：`seed` 存在时只统计与种子连通的盆地；否则统计 `h < level` 的全部区域；
- * - 河流：沿中心线按弧长离散积分，面积 ≈ Σ width × ds，容积 ≈ Σ width × ds × depth。
+ * - 河流：沿中心线按弧长离散积分，面积 ≈ Σ 本地宽度 × ds，容积 ≈ Σ 本地宽度 × ds × depth。
  */
 export function waterStats(grid: WaterGridRef | null | undefined, body: WaterBody): WaterStats {
   if (isPathWaterType(body.type)) {
     const path = body.path || []
     const width = isFiniteNumber(body.width) && body.width > 0 ? body.width : getWaterTypeDef(body.type).defaults.width || 8
-    const pts = resamplePath(path, 4)
+    const pts = resamplePath(path, 4, { fallbackWidth: width })
     let length = 0
     let area = 0
     let volume = 0
@@ -1553,7 +1743,10 @@ export function waterStats(grid: WaterGridRef | null | undefined, body: WaterBod
       const ds = pts[i].s - pts[i - 1].s
       if (ds <= 0) continue
       length += ds
-      area += width * ds
+      const w0 = isFiniteNumber(pts[i - 1].width) && (pts[i - 1].width as number) > 0 ? (pts[i - 1].width as number) : width
+      const w1 = isFiniteNumber(pts[i].width) && (pts[i].width as number) > 0 ? (pts[i].width as number) : width
+      const segW = (w0 + w1) * 0.5
+      area += segW * ds
       if (grid) {
         const midLat = (pts[i].lat + pts[i - 1].lat) * 0.5
         const midLng = (pts[i].lng + pts[i - 1].lng) * 0.5
@@ -1562,7 +1755,7 @@ export function waterStats(grid: WaterGridRef | null | undefined, body: WaterBod
         if (h != null) {
           const depth = Math.max(0, level - h)
           if (depth > maxDepth) maxDepth = depth
-          volume += width * ds * depth
+          volume += segW * ds * depth
         }
       }
     }
@@ -1599,8 +1792,11 @@ export function sampleWaterAmount(
       const path = body.path
       if (!path || path.length < 1) continue
       const width = isFiniteNumber(body.width) && body.width > 0 ? body.width : getWaterTypeDef(body.type).defaults.width || 8
-      const near = nearestPathPoint(path, lng, lat)
-      if (!near || near.distance > width * 0.5) continue
+      const near = nearestPathPoint(path, lng, lat, width)
+      if (!near) continue
+      // 宽窄不一的河道：按最近点处的本地河宽判定是否在水面内
+      const localWidth = isFiniteNumber(near.width) && near.width > 0 ? near.width : width
+      if (near.distance > localWidth * 0.5) continue
       if (grid && h != null) {
         const depth = near.level - h
         if (depth <= 0) continue
@@ -1670,21 +1866,30 @@ export function validateWaterBody(body: unknown, label = 'water'): WaterBody {
       let lng: number
       let lat: number
       let lv: unknown
+      let wRaw: unknown
       if (Array.isArray(node)) {
         lng = Number(node[0])
         lat = Number(node[1])
         lv = node[2]
+        wRaw = node.length >= 4 ? node[3] : undefined
       } else if (node && typeof node === 'object') {
         const o = node as Record<string, unknown>
         lng = Number(o.lng)
         lat = Number(o.lat)
         lv = o.level
+        wRaw = o.width
       } else {
         invalid(`${label}.path[${i}] 非法`)
       }
       if (!isFiniteNumber(lng) || !isFiniteNumber(lat)) invalid(`${label}.path[${i}] 经纬度必须是有限数`)
       if (!isFiniteNumber(Number(lv))) invalid(`${label}.path[${i}].level 必须是有限数`)
-      path.push({ lng, lat, level: Number(lv) })
+      if (wRaw !== undefined && wRaw !== null && wRaw !== '') {
+        const nodeWidth = Number(wRaw)
+        if (!isFiniteNumber(nodeWidth) || nodeWidth <= 0) invalid(`${label}.path[${i}].width 必须大于 0`)
+        path.push({ lng, lat, level: Number(lv), width: nodeWidth })
+      } else {
+        path.push({ lng, lat, level: Number(lv) })
+      }
     }
     for (let i = 1; i < path.length; i++) {
       if (path[i].level > path[i - 1].level + 1e-6) {
@@ -1705,9 +1910,15 @@ export function validateWaterBody(body: unknown, label = 'water'): WaterBody {
     if (!isFiniteNumber(radius) || radius <= 0) invalid(`${label}.radius 必须大于 0`)
   }
   const params = validateParams(raw.params, `${label}.params`)
+  let autoBoundary: boolean | undefined
+  if (raw.autoBoundary !== undefined && raw.autoBoundary !== null) {
+    if (typeof raw.autoBoundary !== 'boolean') invalid(`${label}.autoBoundary 必须是 boolean`)
+    autoBoundary = raw.autoBoundary
+  }
   const out: WaterBody = { id, type, level }
   if (seed) out.seed = seed
   if (area) out.area = area
+  if (autoBoundary !== undefined) out.autoBoundary = autoBoundary
   if (radius !== undefined) out.radius = radius
   if (path) out.path = path
   if (width !== undefined) out.width = width
@@ -1725,9 +1936,14 @@ export function bodyToSnapshot(body: WaterBody): TerrainWaterBodySnapshot {
   }
   if (body.seed) out.seed = [body.seed.lng, body.seed.lat]
   if (body.area && body.area.length) out.area = body.area.map((p) => [p.lng, p.lat] as [number, number])
+  if (typeof body.autoBoundary === 'boolean') out.autoBoundary = body.autoBoundary
   if (body.radius !== undefined) out.radius = body.radius
   if (body.path && body.path.length) {
-    out.path = body.path.map((p) => [p.lng, p.lat, p.level] as [number, number, number])
+    out.path = body.path.map((p) =>
+      isFiniteNumber(p.width) && p.width > 0
+        ? ([p.lng, p.lat, p.level, p.width] as [number, number, number, number])
+        : ([p.lng, p.lat, p.level] as [number, number, number])
+    )
   }
   if (body.width !== undefined) out.width = body.width
   if (body.params) out.params = { ...body.params }
@@ -1743,7 +1959,10 @@ export function bodyFromSnapshot(snapshot: unknown, label = 'body'): WaterBody {
   let path: unknown = rawPath
   if (Array.isArray(rawPath)) {
     path = rawPath.map((node: unknown, i: number) => {
-      if (!Array.isArray(node) || node.length < 3) invalid(`${label}.path[${i}] 必须是 [lng, lat, level]`)
+      if (!Array.isArray(node) || node.length < 3) invalid(`${label}.path[${i}] 必须是 [lng, lat, level] 或 [lng, lat, level, width]`)
+      if (node.length >= 4 && node[3] !== undefined && node[3] !== null && node[3] !== '') {
+        return { lng: node[0], lat: node[1], level: node[2], width: node[3] }
+      }
       return { lng: node[0], lat: node[1], level: node[2] }
     })
   }
@@ -1754,6 +1973,7 @@ export function bodyFromSnapshot(snapshot: unknown, label = 'body'): WaterBody {
       level: raw.level,
       seed: raw.seed,
       area: raw.area,
+      autoBoundary: raw.autoBoundary,
       radius: raw.radius,
       path,
       width: raw.width,
@@ -1762,6 +1982,385 @@ export function bodyFromSnapshot(snapshot: unknown, label = 'body'): WaterBody {
     },
     label
   )
+}
+
+/* ------------------------------------------------------------------ */
+/* GeoJSON 互转（导入河流 / 湖泊，导出绘制结果）                           */
+/* ------------------------------------------------------------------ */
+
+/** GeoJSON 位置：`[lng, lat]` 或 `[lng, lat, z]`（WGS84，经度在前） */
+export type WaterGeoJSONPosition = [number, number] | [number, number, number]
+
+/** 导入结果：一个待创建的水体规格（已按几何类型展开 Multi*） */
+export interface WaterGeoJSONSpec {
+  /** 生成的水体类型 */
+  type: WaterBodyType
+  /** 面要素：多边形外环（≥3 个顶点，首尾不重复） */
+  area?: TerrainLngLat[]
+  /** 线要素：中心线节点；第三维 / properties.level 解析后以 level 给出，缺省则留给自动水位按地形采样 */
+  path?: Array<{ lng: number; lat: number; level?: number; width?: number }>
+  /** 线要素默认河宽（m） */
+  width?: number
+  /** 面要素水位（绝对高程 m）；缺省时由 addWater 按地形自动估算 */
+  level?: number | 'auto'
+  /** 来自 properties.params 的视觉覆盖项 */
+  params?: Record<string, number | string | boolean>
+}
+
+/** GeoJSON 导入选项 */
+export interface WaterGeoJSONImportOptions {
+  /** 线要素（LineString / MultiLineString）生成的水体类型，默认 `'river'` */
+  riverType?: 'river' | 'stream'
+  /** 面要素（Polygon / MultiPolygon）生成的水体类型，默认 `'lake'` */
+  lakeType?: 'lake' | 'pond'
+  /** 线要素未带宽度时的默认河宽（m）；节点仍可用 properties.nodeWidths 覆盖 */
+  width?: number
+  /**
+   * 坐标第三维 `z` 的语义：
+   * - `'level'`（默认）：水面高程（m），与 `exportGeoJSON()` 互逆；
+   * - `'ground'`：地面高程（m），水位 = z + bankFreeboard（按地形高程数据导入时用）。
+   */
+  zMode?: 'level' | 'ground'
+  /** `zMode: 'ground'` 时在地面高程上追加的岸顶余量（m），默认 0.5 */
+  bankFreeboard?: number
+  /** 导出的多边形湖泊是否自动沿手绘直边插值加密并探测周边水位等高线贴合山体 / 坑堤轮廓（缺省沿用实例默认 true） */
+  autoBoundary?: boolean
+}
+
+/** GeoJSON 导出选项 */
+export interface WaterGeoJSONExportOptions {
+  /** 无 `area` 的落笔湖泊：由调用方按格网 / 水位算出的实际水面外环（可多个）；为空时退回 seed + radius 圆形 */
+  polygons?: TerrainLngLat[][]
+  /** 圆形兜底分段数（8 ~ 256），默认 48 */
+  circleSegments?: number
+}
+
+/** 导出的 GeoJSON Feature（几何只含 Polygon / MultiPolygon / LineString / MultiLineString） */
+export interface WaterGeoJSONFeature {
+  type: 'Feature'
+  id?: string
+  properties: Record<string, unknown>
+  geometry: {
+    type: string
+    coordinates: any
+  }
+}
+
+/** 导出的 GeoJSON FeatureCollection */
+export interface WaterGeoJSONFeatureCollection {
+  type: 'FeatureCollection'
+  features: WaterGeoJSONFeature[]
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v)
+}
+
+function parseGeoJSONPosition(raw: unknown, label: string): { lng: number; lat: number; z?: number } {
+  if (!Array.isArray(raw) || raw.length < 2) invalid(`${label} 非法：坐标至少需要 [lng, lat]`)
+  const lng = Number(raw[0])
+  const lat = Number(raw[1])
+  if (!isFiniteNumber(lng) || !isFiniteNumber(lat)) invalid(`${label} 经纬度必须是有限数`)
+  let z: number | undefined
+  if (raw.length >= 3 && raw[2] !== undefined && raw[2] !== null && raw[2] !== '') {
+    const zz = Number(raw[2])
+    if (!isFiniteNumber(zz)) invalid(`${label} 第三维高程必须是有限数`)
+    z = zz
+  }
+  return z === undefined ? { lng, lat } : { lng, lat, z }
+}
+
+function geoJSONZToLevel(z: number, zMode: 'level' | 'ground', freeboard: number): number {
+  return zMode === 'ground' ? z + freeboard : z
+}
+
+function extractParams(raw: unknown): Record<string, number | string | boolean> | undefined {
+  if (!isPlainObject(raw)) return undefined
+  const out: Record<string, number | string | boolean> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'number') {
+      if (!Number.isFinite(v)) invalid(`properties.params.${k} 必须是有限数`)
+      out[k] = v
+    } else if (typeof v === 'string' || typeof v === 'boolean') {
+      out[k] = v
+    } else {
+      invalid(`properties.params.${k} 只允许 number / string / boolean`)
+    }
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+function geoJSONPolygonRing(ring: unknown, label: string): { area: TerrainLngLat[]; zs: number[] } {
+  if (!Array.isArray(ring)) invalid(`${label} 非法：需要坐标数组`)
+  const pts = ring.map((p, i) => parseGeoJSONPosition(p, `${label}[${i}]`))
+  // GeoJSON 线性环首尾点相同：去掉重复的闭合点
+  if (pts.length >= 2) {
+    const a = pts[0]
+    const b = pts[pts.length - 1]
+    if (Math.abs(a.lng - b.lng) <= 1e-12 && Math.abs(a.lat - b.lat) <= 1e-12) pts.pop()
+  }
+  if (pts.length < 3) invalid(`${label} 顶点少于 3 个`)
+  const zs: number[] = []
+  for (const p of pts) {
+    if (p.z !== undefined) zs.push(p.z)
+  }
+  return { area: pts.map((p) => ({ lng: p.lng, lat: p.lat })), zs }
+}
+
+function geoJSONPolygonSpec(
+  ring: unknown,
+  props: Record<string, unknown>,
+  options: WaterGeoJSONImportOptions,
+  label: string
+): WaterGeoJSONSpec {
+  const zMode = options.zMode === 'ground' ? 'ground' : 'level'
+  const fb = isFiniteNumber(options.bankFreeboard) ? options.bankFreeboard : 0.5
+  const { area, zs } = geoJSONPolygonRing(ring, label)
+  const rawType = props.type
+  const type: WaterBodyType =
+    rawType === 'pond' || rawType === 'lake' || rawType === 'legacy'
+      ? rawType
+      : options.lakeType === 'pond'
+        ? 'pond'
+        : 'lake'
+  const spec: WaterGeoJSONSpec = { type, area }
+  const propLevel = props.level
+  if (typeof propLevel === 'number' && Number.isFinite(propLevel)) {
+    spec.level = propLevel
+  } else if (propLevel !== 'auto' && zs.length) {
+    // 多边形顶点带高程：取平均（导出时各顶点写入同一水位，可无损往返）
+    const avg = zs.reduce((sum, z) => sum + z, 0) / zs.length
+    spec.level = geoJSONZToLevel(avg, zMode, fb)
+  }
+  const params = extractParams(props.params)
+  if (params) spec.params = params
+  return spec
+}
+
+function geoJSONLineSpec(
+  coordinates: unknown,
+  props: Record<string, unknown>,
+  options: WaterGeoJSONImportOptions,
+  label: string
+): WaterGeoJSONSpec {
+  if (!Array.isArray(coordinates) || coordinates.length < 2) invalid(`${label} 至少需要 2 个节点`)
+  const zMode = options.zMode === 'ground' ? 'ground' : 'level'
+  const fb = isFiniteNumber(options.bankFreeboard) ? options.bankFreeboard : 0.5
+  const rawType = props.type
+  const type: WaterBodyType =
+    rawType === 'stream' || rawType === 'river' ? rawType : options.riverType === 'stream' ? 'stream' : 'river'
+  const nodeWidths = Array.isArray(props.nodeWidths) ? props.nodeWidths : null
+  let propWidth: number | undefined
+  if (props.width !== undefined && props.width !== null && props.width !== '') {
+    const w = Number(props.width)
+    if (!isFiniteNumber(w) || w <= 0) invalid(`${label} properties.width 必须大于 0`)
+    propWidth = w
+  }
+  const width = propWidth !== undefined ? propWidth : isFiniteNumber(options.width) && options.width > 0 ? options.width : undefined
+  let flatLevel: number | undefined
+  if (props.level !== undefined && props.level !== null && props.level !== '') {
+    const lv = Number(props.level)
+    if (isFiniteNumber(lv)) flatLevel = lv
+  }
+  const path: NonNullable<WaterGeoJSONSpec['path']> = []
+  for (let i = 0; i < coordinates.length; i++) {
+    const pos = parseGeoJSONPosition(coordinates[i], `${label}[${i}]`)
+    const node: { lng: number; lat: number; level?: number; width?: number } = { lng: pos.lng, lat: pos.lat }
+    if (pos.z !== undefined) node.level = geoJSONZToLevel(pos.z, zMode, fb)
+    else if (flatLevel !== undefined) node.level = flatLevel
+    if (nodeWidths && nodeWidths[i] !== undefined && nodeWidths[i] !== null && nodeWidths[i] !== '') {
+      const nw = Number(nodeWidths[i])
+      if (!isFiniteNumber(nw) || nw <= 0) invalid(`${label} properties.nodeWidths[${i}] 必须大于 0`)
+      node.width = nw
+    }
+    path.push(node)
+  }
+  const spec: WaterGeoJSONSpec = { type, path }
+  if (width !== undefined) spec.width = width
+  const params = extractParams(props.params)
+  if (params) spec.params = params
+  return spec
+}
+
+function collectGeoJSONGeometry(
+  geometry: unknown,
+  props: Record<string, unknown>,
+  options: WaterGeoJSONImportOptions,
+  label: string,
+  out: WaterGeoJSONSpec[]
+): void {
+  if (!isPlainObject(geometry)) return
+  const type = geometry.type
+  const coords = geometry.coordinates
+  if (type === 'Polygon') {
+    if (!Array.isArray(coords) || !Array.isArray(coords[0])) invalid(`${label}.coordinates 不是合法的 Polygon`)
+    // 只取外环；内环（孔洞）当前水域遮罩不支持，忽略
+    out.push(geoJSONPolygonSpec(coords[0], props, options, `${label}.coordinates[0]`))
+    return
+  }
+  if (type === 'MultiPolygon') {
+    if (!Array.isArray(coords)) invalid(`${label}.coordinates 不是合法的 MultiPolygon`)
+    for (let i = 0; i < coords.length; i++) {
+      const poly = coords[i]
+      if (!Array.isArray(poly) || !Array.isArray(poly[0])) invalid(`${label}.coordinates[${i}] 不是合法的多边形`)
+      out.push(geoJSONPolygonSpec(poly[0], props, options, `${label}.coordinates[${i}][0]`))
+    }
+    return
+  }
+  if (type === 'LineString') {
+    out.push(geoJSONLineSpec(coords, props, options, `${label}.coordinates`))
+    return
+  }
+  if (type === 'MultiLineString') {
+    if (!Array.isArray(coords)) invalid(`${label}.coordinates 不是合法的 MultiLineString`)
+    for (let i = 0; i < coords.length; i++) {
+      out.push(geoJSONLineSpec(coords[i], props, options, `${label}.coordinates[${i}]`))
+    }
+    return
+  }
+  if (type === 'GeometryCollection') {
+    const geometries = geometry.geometries
+    if (!Array.isArray(geometries)) invalid(`${label}.geometries 必须是数组`)
+    for (let i = 0; i < geometries.length; i++) {
+      collectGeoJSONGeometry(geometries[i], props, options, `${label}.geometries[${i}]`, out)
+    }
+  }
+  // Point / MultiPoint 等不支持生成水体的几何直接跳过
+}
+
+/**
+ * 把 GeoJSON 转成一组水体规格（纯函数，不创建任何水体）。
+ *
+ * - `Polygon` / `MultiPolygon` → 多边形湖泊（外环即湖岸；内环忽略）
+ * - `LineString` / `MultiLineString` → 河流 / 溪流中心线
+ * - 支持 `FeatureCollection` / `Feature` / 裸几何 / `GeometryCollection`（递归展开）以及 JSON 字符串
+ * - 坐标 `[lng, lat, z]`：`zMode: 'level'`（默认）按水面高程处理，`'ground'` 按地面高程 + 岸顶余量处理；
+ *   2D 坐标不填水位，由 `addWater` 按地形自动采样
+ *
+ * @param input - GeoJSON 对象或 JSON 字符串
+ * @param options - 类型 / 宽度 / 第三维语义等选项
+ */
+export function geojsonToWaterSpecs(input: unknown, options: WaterGeoJSONImportOptions = {}): WaterGeoJSONSpec[] {
+  let geo: unknown = input
+  if (typeof geo === 'string') {
+    try {
+      geo = JSON.parse(geo)
+    } catch (err) {
+      invalid('GeoJSON 字符串解析失败')
+    }
+  }
+  if (!isPlainObject(geo)) invalid('GeoJSON 必须是对象或 JSON 字符串')
+  const opts: WaterGeoJSONImportOptions = isPlainObject(options) ? options : {}
+  const out: WaterGeoJSONSpec[] = []
+  const handleFeature = (feature: unknown, label: string): void => {
+    if (!isPlainObject(feature)) invalid(`${label} 必须是对象`)
+    const props = isPlainObject(feature.properties) ? feature.properties : {}
+    collectGeoJSONGeometry(feature.geometry, props, opts, label, out)
+  }
+  const type = geo.type
+  if (type === 'FeatureCollection') {
+    const features = geo.features
+    if (!Array.isArray(features)) invalid('GeoJSON FeatureCollection 缺少 features 数组')
+    for (let i = 0; i < features.length; i++) handleFeature(features[i], `features[${i}]`)
+  } else if (type === 'Feature') {
+    handleFeature(geo, 'feature')
+  } else if (typeof type === 'string') {
+    collectGeoJSONGeometry(geo, {}, opts, 'geometry', out)
+  } else {
+    invalid('不是合法的 GeoJSON：缺少 type')
+  }
+  return out
+}
+
+/**
+ * 单个体水体 → GeoJSON Feature（纯函数）。
+ *
+ * - 河流 / 溪流 → `LineString`，节点坐标 `[lng, lat, level]`，逐节点宽度写在 `properties.nodeWidths`；
+ * - 多边形湖泊（带 `area`）→ `Polygon`，顶点坐标 `[lng, lat, level]`，边界即湖岸；
+ * - 无 `area` 的落笔湖泊：优先用 `options.polygons`（调用方按地形 / 水位算出的实际水面），否则用 `seed + radius` 圆形兜底。
+ *
+ * @param body - 水体数据
+ * @param options - 无 `area` 湖泊的实际水面多边形 / 圆形分段数
+ */
+export function waterBodyToGeoJSONFeature(
+  body: WaterBody,
+  options: WaterGeoJSONExportOptions = {}
+): WaterGeoJSONFeature | null {
+  if (!body || typeof body !== 'object') return null
+  const props: Record<string, unknown> = { id: body.id, type: body.type, level: body.level }
+  if (body.declaredType) props.declaredType = body.declaredType
+  if (body.params) props.params = { ...body.params }
+  if (isPathWaterType(body.type)) {
+    const path = body.path
+    if (!Array.isArray(path) || path.length < 2) return null
+    if (body.width !== undefined) props.width = body.width
+    const nodeWidths = path.map((p) => (isFiniteNumber(p.width) && p.width > 0 ? p.width : null))
+    if (nodeWidths.some((w) => w !== null)) props.nodeWidths = nodeWidths
+    return {
+      type: 'Feature',
+      id: body.id,
+      properties: props,
+      geometry: {
+        type: 'LineString',
+        coordinates: path.map((p) => [p.lng, p.lat, p.level])
+      }
+    }
+  }
+  if (body.seed) props.seed = [body.seed.lng, body.seed.lat]
+  if (body.radius !== undefined) props.radius = body.radius
+  const level = body.level
+  const ringFrom = (poly: TerrainLngLat[]): number[][] => {
+    const ring: number[][] = []
+    for (const p of poly) {
+      if (!p || !isFiniteNumber(p.lng) || !isFiniteNumber(p.lat)) continue
+      // 去掉输入里重复的闭合点，最后统一补一次
+      if (ring.length && ring[0][0] === p.lng && ring[0][1] === p.lat) continue
+      ring.push([p.lng, p.lat, level])
+    }
+    if (ring.length >= 2) {
+      const last = ring[ring.length - 1]
+      if (last[0] === ring[0][0] && last[1] === ring[0][1]) ring.pop()
+    }
+    if (ring.length < 3) return []
+    const first = ring[0]
+    ring.push([first[0], first[1], level])
+    return ring
+  }
+  if (body.area && body.area.length >= 3) {
+    const ring = ringFrom(body.area)
+    if (ring.length >= 4) {
+      return { type: 'Feature', id: body.id, properties: props, geometry: { type: 'Polygon', coordinates: [ring] } }
+    }
+  }
+  const polygons = Array.isArray(options.polygons)
+    ? options.polygons.map((poly) => ringFrom(Array.isArray(poly) ? poly : [])).filter((ring) => ring.length >= 4)
+    : []
+  if (polygons.length === 1) {
+    return { type: 'Feature', id: body.id, properties: props, geometry: { type: 'Polygon', coordinates: [polygons[0]] } }
+  }
+  if (polygons.length > 1) {
+    return {
+      type: 'Feature',
+      id: body.id,
+      properties: props,
+      geometry: { type: 'MultiPolygon', coordinates: polygons.map((ring) => [ring]) }
+    }
+  }
+  if (body.seed) {
+    const radius = isFiniteNumber(body.radius) && body.radius > 0 ? body.radius : 40
+    const segs = Math.max(8, Math.min(256, Math.round(options.circleSegments || 48)))
+    const kx = metersPerDegLng(body.seed.lat)
+    const ring: number[][] = []
+    for (let i = 0; i < segs; i++) {
+      const a = (i / segs) * Math.PI * 2
+      const lng = body.seed.lng + (Math.cos(a) * radius) / kx
+      const lat = body.seed.lat + (Math.sin(a) * radius) / METERS_PER_DEG_LAT
+      ring.push([lng, lat, level])
+    }
+    ring.push([ring[0][0], ring[0][1], level])
+    return { type: 'Feature', id: body.id, properties: props, geometry: { type: 'Polygon', coordinates: [ring] } }
+  }
+  return null
 }
 
 /* ------------------------------------------------------------------ */

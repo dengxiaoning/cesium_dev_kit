@@ -74,6 +74,10 @@ export default ({ command, mode }: ConfigEnv): UserConfigExport => {
       port: VITE_PORT,
       //设为 true 时若端口已被占用则会直接退出，而不是尝试下一个可用端口
       strictPort: false,
+      // 文档与构建产物由脚本生成，不参与 HMR 监听（也避免生成 docs 时文件被监听句柄占用）
+      watch: {
+        ignored: ['**/docs/**', '**/cesiumDevKit/**']
+      },
       //服务器启动时自动在浏览器中打开应用程序,当此值为字符串时，会被用作 URL 的路径名
       open: false,
       //自定义代理规则

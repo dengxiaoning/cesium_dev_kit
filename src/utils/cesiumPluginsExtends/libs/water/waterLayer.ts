@@ -18,7 +18,9 @@ import {
   mergeGridRect,
   sampleWaterHeight,
   normalizeWaterVisual,
-  bodyBounds
+  bodyBounds,
+  polygonMaskAt,
+  refineWaterPolygon
 } from './waterCore'
 import type {
   WaterBody,
@@ -196,6 +198,16 @@ function boundsKey(b: TerrainBounds): string {
   return `${b.minLng.toFixed(7)},${b.minLat.toFixed(7)},${b.maxLng.toFixed(7)},${b.maxLat.toFixed(7)}`
 }
 
+/** ribbon 几何 key：中心线经纬度 + 逐节点本地河宽（未给 width 的节点记 0，表示继承默认宽度） */
+function ribbonPathKey(body: WaterBody): string {
+  return (body.path || [])
+    .map((p) => {
+      const w = typeof p.width === 'number' && Number.isFinite(p.width) && p.width > 0 ? p.width.toFixed(3) : '0'
+      return `${p.lng.toFixed(7)},${p.lat.toFixed(7)},${w}`
+    })
+    .join(';')
+}
+
 function intersectBounds(a: TerrainBounds | null, b: TerrainBounds): TerrainBounds {
   if (!a) return { ...b }
   const minLng = Math.max(a.minLng, b.minLng)
@@ -223,6 +235,344 @@ function sampleGridBilinear(grid: WaterGridRef, gx: number, gy: number): number 
   const a = data[i00] * (1 - tx) + data[i01] * tx
   const c = data[i10] * (1 - tx) + data[i11] * tx
   return a * (1 - ty) + c * ty
+}
+
+/** 取样地形高度（优先走公开采样，超出范围时钳到格网边缘兜底） */
+function sampleTerrainClamped(grid: WaterGridRef, lng: number, lat: number): number | null {
+  const direct = sampleWaterHeight(grid, lng, lat)
+  if (direct != null && Number.isFinite(direct)) return direct
+  const b = grid.bounds
+  if (!b || !(b.maxLng > b.minLng) || !(b.maxLat > b.minLat)) return null
+  const tx = Math.max(0, Math.min(1, (lng - b.minLng) / (b.maxLng - b.minLng)))
+  const ty = Math.max(0, Math.min(1, (lat - b.minLat) / (b.maxLat - b.minLat)))
+  const h = sampleGridBilinear(grid, tx * grid.segments, ty * grid.segments)
+  return Number.isFinite(h) ? h : null
+}
+
+/** 按弧长把闭合多边形等距重采样成 count 个点（让湖岸 / 裙边圆润连续） */
+function resampleClosedPolygon(
+  points: Array<{ lng: number; lat: number }>,
+  count: number
+): Array<{ lng: number; lat: number }> {
+  const n = points.length
+  if (n < 3 || count < 3) return points.map((p) => ({ lng: p.lng, lat: p.lat }))
+  const refLat = points.reduce((s, p) => s + p.lat, 0) / n
+  const kx = metersPerDegLng(refLat)
+  const ky = 111319.49079327357
+  const segLen: number[] = []
+  let total = 0
+  for (let i = 0; i < n; i++) {
+    const a = points[i]
+    const b = points[(i + 1) % n]
+    const len = Math.hypot((b.lng - a.lng) * kx, (b.lat - a.lat) * ky)
+    segLen.push(len)
+    total += len
+  }
+  if (!(total > 1e-6)) return points.map((p) => ({ lng: p.lng, lat: p.lat }))
+  const out: Array<{ lng: number; lat: number }> = []
+  let seg = 0
+  let segStart = 0
+  for (let k = 0; k < count; k++) {
+    const target = (k / count) * total
+    while (seg < n - 1 && segStart + segLen[seg] < target) {
+      segStart += segLen[seg]
+      seg++
+    }
+    const a = points[seg]
+    const b = points[(seg + 1) % n]
+    const t = segLen[seg] > 1e-9 ? Math.max(0, Math.min(1, (target - segStart) / segLen[seg])) : 0
+    out.push({ lng: a.lng + (b.lng - a.lng) * t, lat: a.lat + (b.lat - a.lat) * t })
+  }
+  return out
+}
+
+/** 检查闭合多边形是否自交（地形贴合外推后若发生折返，会产生重叠三角面 / 深色尖角图案） */
+function isSimpleClosedPolygon(points: Array<{ lng: number; lat: number }>): boolean {
+  const n = points.length
+  if (n < 3) return false
+  const refLat = points.reduce((s, p) => s + p.lat, 0) / n
+  const kx = metersPerDegLng(refLat)
+  const ky = 111319.49079327357
+  const xy = points.map((p) => ({ x: p.lng * kx, y: p.lat * ky }))
+  const cross = (a: any, b: any, c: any) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+  const onSeg = (a: any, b: any, p: any) =>
+    p.x >= Math.min(a.x, b.x) - 1e-9 &&
+    p.x <= Math.max(a.x, b.x) + 1e-9 &&
+    p.y >= Math.min(a.y, b.y) - 1e-9 &&
+    p.y <= Math.max(a.y, b.y) + 1e-9
+  const segIntersect = (a: any, b: any, c: any, d: any): boolean => {
+    const o1 = cross(a, b, c)
+    const o2 = cross(a, b, d)
+    const o3 = cross(c, d, a)
+    const o4 = cross(c, d, b)
+    const eps = 1e-7
+    if (((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) {
+      return true
+    }
+    if (Math.abs(o1) <= eps && onSeg(a, b, c)) return true
+    if (Math.abs(o2) <= eps && onSeg(a, b, d)) return true
+    if (Math.abs(o3) <= eps && onSeg(c, d, a)) return true
+    if (Math.abs(o4) <= eps && onSeg(c, d, b)) return true
+    return false
+  }
+  for (let i = 0; i < n; i++) {
+    const a = xy[i]
+    const b = xy[(i + 1) % n]
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue
+      const c = xy[j]
+      const d = xy[(j + 1) % n]
+      if (segIntersect(a, b, c, d)) return false
+    }
+  }
+  return true
+}
+
+/**
+ * 自动边界贴边取点：沿手绘边界外法线向外探测，在当前水位下若地表升到水位附近（山脚 / 坑堤岸坡 / 山顶盆地边缘），
+ * 就一路走到「地形=水位」的自然等高线处并停在那里，让水面边缘顺着山体轮廓形成弧线 / 扇形，而不是停在
+ * 手绘多边形的直边或短探针上限处；若该方向一直低于水位（开阔下坡 / 平地），则保持手绘边界不扩张。
+ * 注意：探测只发生在自动水位确定之后，仅用于贴岸，不参与水位取点，不会把远处高山的点拿来抬高水位。
+ */
+function fitClosedBoundaryToTerrain(
+  boundary: Array<{ lng: number; lat: number }>,
+  level: number,
+  grid: WaterGridRef,
+  maxExtraMeters: number
+): Array<{ lng: number; lat: number }> {
+  const n = boundary.length
+  if (n < 3 || !(maxExtraMeters > 0) || !Number.isFinite(level)) return boundary
+  const refLat = boundary.reduce((s, p) => s + p.lat, 0) / n
+  const kx = metersPerDegLng(refLat)
+  const ky = 111319.49079327357
+  let orientArea = 0
+  for (let i = 0; i < n; i++) {
+    const p = boundary[i]
+    const q = boundary[(i + 1) % n]
+    orientArea += p.lng * q.lat - q.lng * p.lat
+  }
+  const orient = orientArea >= 0 ? 1 : -1
+  const normals = boundary.map((cur, i) => {
+    const prev = boundary[(i - 1 + n) % n]
+    const next = boundary[(i + 1) % n]
+    let tx = (next.lng - prev.lng) * kx
+    let ty = (next.lat - prev.lat) * ky
+    const tlen = Math.hypot(tx, ty)
+    if (tlen > 1e-9) {
+      tx /= tlen
+      ty /= tlen
+    } else {
+      tx = 0
+      ty = 1
+    }
+    return { nx: orient * ty, ny: orient * -tx }
+  })
+  // 步长随探测上限自适应，最多约 80 步，既保证远处岸线点到水位等高线，又避免采样量过大
+  const step = Math.max(1.5, maxExtraMeters / 80)
+  const maxSteps = Math.max(1, Math.ceil(maxExtraMeters / step))
+  const stopEps = 0.02
+  const bounds = grid.bounds
+  const insideGrid = (lng: number, lat: number): boolean => {
+    if (!bounds || !(bounds.maxLng > bounds.minLng) || !(bounds.maxLat > bounds.minLat)) return true
+    return lng >= bounds.minLng && lng <= bounds.maxLng && lat >= bounds.minLat && lat <= bounds.maxLat
+  }
+  const distances = new Array<number>(n).fill(0)
+  for (let i = 0; i < n; i++) {
+    const cur = boundary[i]
+    const { nx, ny } = normals[i]
+    const h0 = sampleTerrainClamped(grid, cur.lng, cur.lat)
+    if (h0 == null || h0 >= level - stopEps) continue
+    let lastBelow = 0
+    for (let k = 1; k <= maxSteps; k++) {
+      const d = Math.min(k * step, maxExtraMeters)
+      const lng = cur.lng + (nx * d) / kx
+      const lat = cur.lat + (ny * d) / ky
+      if (!insideGrid(lng, lat)) break
+      const h = sampleTerrainClamped(grid, lng, lat)
+      if (h == null) break
+      if (h >= level - stopEps) {
+        // 在最后水下点与首个出水点之间二分，边界收在自然等高线处
+        let lo = lastBelow
+        let hi = d
+        for (let it = 0; it < 4; it++) {
+          const mid = (lo + hi) * 0.5
+          const hm = sampleTerrainClamped(grid, cur.lng + (nx * mid) / kx, cur.lat + (ny * mid) / ky)
+          if (hm != null && hm >= level - stopEps) hi = mid
+          else lo = mid
+        }
+        distances[i] = lo
+        break
+      }
+      lastBelow = d
+      if (d >= maxExtraMeters - 1e-9) break
+    }
+  }
+  // 只在已贴合到等高线的点内部做一遍轻度平滑：保留岸线随山体等高线起伏的形状，
+  // 不把未贴合段（距离为 0）向外带出，避免整段岸线被抹成圆弧、拐角被磨圆。
+  const smoothed = distances.map((d, i) => {
+    if (!(d > 0)) return 0
+    const prev = distances[(i - 1 + n) % n]
+    const next = distances[(i + 1) % n]
+    let sum = d * 2
+    let weight = 2
+    if (prev > 0) {
+      sum += prev
+      weight++
+    }
+    if (next > 0) {
+      sum += next
+      weight++
+    }
+    return sum / weight
+  })
+  const moved = boundary.map((p, i) => {
+    const d = smoothed[i]
+    if (!(d > 0)) return { lng: p.lng, lat: p.lat }
+    const { nx, ny } = normals[i]
+    return { lng: p.lng + (nx * d) / kx, lat: p.lat + (ny * d) / ky }
+  })
+  // 外推后若轮廓发生自交（常见于急弯 / 凹角两侧推进距离差异过大），退回未外推的轮廓，
+  // 避免重叠三角面在透明混合下叠出深色尖角 / M 形图案。
+  if (isSimpleClosedPolygon(moved)) return moved
+  return boundary
+}
+
+/** 多边形面积质心（退化时退回顶点平均） */
+function polygonCentroid(points: Array<{ lng: number; lat: number }>): { lng: number; lat: number } {
+  const n = points.length
+  let a2 = 0
+  let cx = 0
+  let cy = 0
+  for (let i = 0; i < n; i++) {
+    const p = points[i]
+    const q = points[(i + 1) % n]
+    const cross = p.lng * q.lat - q.lng * p.lat
+    a2 += cross
+    cx += (p.lng + q.lng) * cross
+    cy += (p.lat + q.lat) * cross
+  }
+  if (Math.abs(a2) > 1e-15) return { lng: cx / (3 * a2), lat: cy / (3 * a2) }
+  let lng = 0
+  let lat = 0
+  for (const p of points) {
+    lng += p.lng
+    lat += p.lat
+  }
+  return { lng: lng / n, lat: lat / n }
+}
+
+/**
+ * 耳切法三角化简单多边形（支持凹多边形），返回原始顶点索引三角形列表。
+ * - 重采样后的直边上会存在大量共线点，必须先剔除「共线中间点 / 重复点」，否则它们会被判成
+ *   落在耳三角形内部而挡住合法耳朵，耳切提前卡死后退化成扇形三角化，在凹角处出现缺口 / 重叠；
+ * - 耳朵判定使用带容差的严格内点检测，万一受数值退化影响卡住，再退一步忽略边上点，保证不丢面。
+ */
+function triangulatePolygon(points: Array<{ lng: number; lat: number }>): number[] {
+  const n = points.length
+  if (n < 3) return []
+  const refLat = points.reduce((s, p) => s + p.lat, 0) / n
+  const kx = metersPerDegLng(refLat)
+  const ky = 111319.49079327357
+  const ox = points[0].lng * kx
+  const oy = points[0].lat * ky
+  const xy = points.map((p) => ({ x: p.lng * kx - ox, y: p.lat * ky - oy }))
+
+  // 1) 去掉连续重复点
+  const kept: number[] = []
+  for (let i = 0; i < n; i++) {
+    const last = kept.length ? xy[kept[kept.length - 1]] : null
+    if (last && Math.hypot(xy[i].x - last.x, xy[i].y - last.y) < 1e-6) continue
+    kept.push(i)
+  }
+  if (kept.length > 1) {
+    const first = xy[kept[0]]
+    const last = xy[kept[kept.length - 1]]
+    if (Math.hypot(first.x - last.x, first.y - last.y) < 1e-6) kept.pop()
+  }
+  if (kept.length < 3) return []
+
+  const cross3 = (a: any, b: any, c: any) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+  const cross = cross3
+  // 2) 反复剔除共线中间点（保留真正的拐角与凹角）
+  let trimmed = true
+  while (trimmed && kept.length > 3) {
+    trimmed = false
+    const m = kept.length
+    for (let k = 0; k < m; k++) {
+      const a = xy[kept[(k - 1 + m) % m]]
+      const b = xy[kept[k]]
+      const c = xy[kept[(k + 1) % m]]
+      const abx = b.x - a.x
+      const aby = b.y - a.y
+      const bcx = c.x - b.x
+      const bcy = c.y - b.y
+      const lab = Math.hypot(abx, aby)
+      const lbc = Math.hypot(bcx, bcy)
+      if (lab < 1e-7 || lbc < 1e-7) {
+        kept.splice(k, 1)
+        trimmed = true
+        break
+      }
+      // 三点共线且前进方向一致（b 在 a→c 中段）才可删除；掉头尖刺不能删
+      if (Math.abs(cross3(a, b, c)) <= 1e-9 * lab * lbc && abx * bcx + aby * bcy >= 0) {
+        kept.splice(k, 1)
+        trimmed = true
+        break
+      }
+    }
+  }
+  if (kept.length < 3) return []
+
+  let area2 = 0
+  for (let i = 0; i < kept.length; i++) {
+    const p = xy[kept[i]]
+    const q = xy[kept[(i + 1) % kept.length]]
+    area2 += p.x * q.y - q.x * p.y
+  }
+  if (Math.abs(area2) < 1e-9) return []
+  const idx: number[] = area2 >= 0 ? [...kept] : [...kept].reverse()
+  const eps = 1e-7
+  const insideOrOn = (p: any, a: any, b: any, c: any) =>
+    cross(a, b, p) >= -eps && cross(b, c, p) >= -eps && cross(c, a, p) >= -eps
+  const strictlyInside = (p: any, a: any, b: any, c: any) =>
+    cross(a, b, p) > eps && cross(b, c, p) > eps && cross(c, a, p) > eps
+  const tris: number[] = []
+  let guard = 0
+  while (idx.length > 3 && guard < n * n) {
+    guard++
+    let clipped = false
+    // 第一轮：严格排除落在耳三角形内或边上的其它顶点，避免重叠
+    for (let pass = 0; pass < 2 && !clipped; pass++) {
+      const blocks = pass === 0 ? insideOrOn : strictlyInside
+      for (let k = 0; k < idx.length; k++) {
+        const len = idx.length
+        const i0 = idx[(k - 1 + len) % len]
+        const i1 = idx[k]
+        const i2 = idx[(k + 1) % len]
+        const a = xy[i0]
+        const b = xy[i1]
+        const c = xy[i2]
+        if (cross(a, b, c) <= eps) continue
+        let hasInside = false
+        for (let j = 0; j < len; j++) {
+          const v = idx[j]
+          if (v === i0 || v === i1 || v === i2) continue
+          if (blocks(xy[v], a, b, c)) {
+            hasInside = true
+            break
+          }
+        }
+        if (hasInside) continue
+        tris.push(i0, i1, i2)
+        idx.splice(k, 1)
+        clipped = true
+        break
+      }
+    }
+    if (!clipped) break
+  }
+  if (idx.length === 3) tris.push(idx[0], idx[1], idx[2])
+  return tris
 }
 
 function encodeTexel(data: Float32Array | Uint8Array, mode: WaterHeightMode, texel: number, h: number, min: number, max: number): void {
@@ -685,6 +1035,170 @@ export class ThreeWaterLayer implements WaterRenderer {
     return false
   }
 
+  /** 多边形渲染范围：自然湖岸会向外扩展最多 20m，平面范围同步外扩留余量，避免被格网 / 包围盒裁掉 */
+  private _planeBounds(scope: LayerScope, body: WaterBody): TerrainBounds {
+    const raw = bodyBounds(body, { ...scope.bounds })
+    const area = body.area && body.area.length >= 3
+    if (!raw) return { ...scope.bounds }
+    if (!area) return intersectBounds(raw, scope.bounds)
+    const midLat = (raw.minLat + raw.maxLat) * 0.5
+    const padLng = 25 / metersPerDegLng(midLat)
+    const padLat = 25 / 111319.49079327357
+    return intersectBounds(
+      {
+        minLng: raw.minLng - padLng,
+        maxLng: raw.maxLng + padLng,
+        minLat: raw.minLat - padLat,
+        maxLat: raw.maxLat + padLat
+      },
+      scope.bounds
+    )
+  }
+
+  /** 静态平面几何 key：普通湖泊只依赖范围 / 格网（水位变化走 mesh 平移）；
+   *  多边形湖泊含贴地裙边，几何依赖水位 / 地形版本 / 湖岸坐标，水位变化时重建保证裙边始终落到地面 */
+  private _planeGeometryKey(scope: LayerScope, body: WaterBody, grid: WaterGridRef): string {
+    const area = body.area && body.area.length >= 3 ? body.area : null
+    if (area) {
+      const polyKey = area.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';')
+      const boundaryMode = body.autoBoundary === false ? 'raw' : 'auto'
+      return `basin|${boundaryMode}|${polyKey}|${scope.gridEpoch}|${grid.segments}|${boundsKey(grid.bounds)}|${body.level.toFixed(3)}`
+    }
+    const bounds = this._planeBounds(scope, body)
+    return `plane|${boundsKey(bounds)}|${boundsKey(grid.bounds)}|${grid.segments}|${boundsKey(scope.bounds)}`
+  }
+
+  /**
+   * 多边形湖泊统一水体几何：一块水平顶面（耳切三角化精确贴合湖岸）+ 从湖岸向外、向下弯到地形的贴地裙边。
+   * 顶面与裙边在同一个 BufferGeometry / 同一个 mesh / 同一份材质里，是一个连续整体（不是分开的两层）；
+   * 裙边是外扩的弧形缓坡（不是垂直硬壁），底部略嵌入地形，避免悬空与立方体观感。
+   */
+  private _buildPolygonBodyGeometry(
+    scope: LayerScope,
+    body: WaterBody,
+    area: Array<{ lng: number; lat: number }>,
+    grid: WaterGridRef,
+    frame: LocalFrame,
+    visual: WaterVisualOptions
+  ): { geometry: any; key: string; bounds: TerrainBounds; level: number } {
+    const key = this._planeGeometryKey(scope, body, grid)
+    const level = body.level
+    const isLow = visual.quality === 'low'
+    const size = scope.heightTex ? scope.heightTex.size : Math.min(512, grid.segments + 1)
+    const b = grid.bounds
+    const dLng = b.maxLng - b.minLng
+    const dLat = b.maxLat - b.minLat
+    const texScale = size > 1 ? (size - 1) / Math.max(1, grid.segments) : 1
+    const positions: number[] = []
+    const uvs: number[] = []
+    const aLevel: number[] = []
+    const aParam: number[] = []
+    const aSide: number[] = []
+    const pushVertex = (lng: number, lat: number, height: number, param: number): number => {
+      const local = frame.toLocal(lng, lat, height)
+      positions.push(local.x, local.y, local.z)
+      const fx = ((lng - b.minLng) / dLng) * grid.segments
+      const fy = ((lat - b.minLat) / dLat) * grid.segments
+      uvs.push((fx * texScale + 0.5) / size, (fy * texScale + 0.5) / size)
+      aLevel.push(level)
+      aParam.push(param)
+      aSide.push(0)
+      return aLevel.length - 1
+    }
+    // 1) 湖岸轮廓：autoBoundary=true 保留手绘直边加密后探测周边山体 / 地形水位等高线贴边；false 严格按用户绘制顶点
+    const auto = body.autoBoundary !== false
+    const refined = auto ? refineWaterPolygon(area) : area.map((p) => ({ lng: p.lng, lat: p.lat }))
+    const boundaryCount = isLow ? 64 : 128
+    let boundary = resampleClosedPolygon(refined, boundaryCount)
+    if (auto) {
+      const center = polygonCentroid(boundary)
+      const radii = boundary.map((p) => Math.hypot((p.lng - center.lng) * metersPerDegLng(center.lat), (p.lat - center.lat) * 111319.49079327357))
+      const avgRadius = radii.reduce((s, r) => s + r, 0) / Math.max(1, radii.length)
+      // 探测范围随绘制范围自适应：小水坑也留够周边岸坡距离，大湖按半径放大到上百米，
+      // 确保能走到附近山体 / 坑堤的水位等高线；只有在地形始终低于水位时才保留手绘边界。
+      const maxProbe = Math.max(30, Math.min(120, avgRadius * 1.5))
+      boundary = fitClosedBoundaryToTerrain(boundary, level, grid, maxProbe)
+    }
+    const N = boundary.length
+    for (const p of boundary) pushVertex(p.lng, p.lat, level, 0)
+    const indices = triangulatePolygon(boundary)
+    // 2) 贴地裙边：湖岸每个点沿外法线外扩 + 向下弯到当地地形（底部略嵌入地下 0.35m）
+    //    地形本身高于水位的地方 shader 会按 depth 丢弃，岸线自然收在地形与水平的交线处
+    const refLat = boundary.reduce((s, p) => s + p.lat, 0) / N
+    const kx = metersPerDegLng(refLat)
+    const ky = 111319.49079327357
+    let orientArea = 0
+    for (let i = 0; i < N; i++) {
+      const p = boundary[i]
+      const q = boundary[(i + 1) % N]
+      orientArea += p.lng * q.lat - q.lng * p.lat
+    }
+    const orient = orientArea >= 0 ? 1 : -1
+    const skirtRings = isLow ? 3 : 5
+    let prevBase = 0
+    for (let s = 1; s <= skirtRings; s++) {
+      const t = s / skirtRings
+      const ringBase = aLevel.length
+      for (let i = 0; i < N; i++) {
+        const cur = boundary[i]
+        const prev = boundary[(i - 1 + N) % N]
+        const next = boundary[(i + 1) % N]
+        let tx = (next.lng - prev.lng) * kx
+        let ty = (next.lat - prev.lat) * ky
+        const tlen = Math.hypot(tx, ty)
+        if (tlen > 1e-9) {
+          tx /= tlen
+          ty /= tlen
+        } else {
+          tx = 0
+          ty = 1
+        }
+        const nx = orient * ty
+        const ny = orient * -tx
+        const hBoundaryRaw = sampleTerrainClamped(grid, cur.lng, cur.lat)
+        const hBoundary = hBoundaryRaw != null ? hBoundaryRaw : level - 0.5
+        // 真实水坑的水面在岸坡处直接收在“地形=水位”的交线上，岸缘不应外翻出一圈浅色裙边。
+        // 这里把紧贴水位等高线处的裙边压到几乎贴岸（约 0.1m），只有边界确实落在低洼处时才按落差平滑向下贴地。
+        const gap = Math.max(0.05, level - hBoundary)
+        const width = Math.min(10, Math.max(0.1, gap * 0.45))
+        const outward = width * (1 - (1 - t) * (1 - t))
+        const lng = cur.lng + (nx * outward) / kx
+        const lat = cur.lat + (ny * outward) / ky
+        const groundRaw = sampleTerrainClamped(grid, lng, lat)
+        const ground = groundRaw != null ? groundRaw : hBoundary
+        const target = ground < level - 0.03 ? ground - 0.35 : level - 0.03
+        const dropTotal = Math.max(0.05, level - target)
+        const height = level - dropTotal * Math.pow(t, 1.55)
+        // aParam < -1 标记裙边，并携带 0..1 的“落地进度”，shader 用它做连续透明渐隐（不叠加黑边）
+        pushVertex(lng, lat, height, -(1 + t))
+      }
+      for (let i = 0; i < N; i++) {
+        const j = (i + 1) % N
+        const a = prevBase + i
+        const bIdx = prevBase + j
+        const c = ringBase + i
+        const d = ringBase + j
+        indices.push(a, c, bIdx, bIdx, c, d)
+      }
+      prevBase = ringBase
+    }
+    const geometry = new this._THREE.BufferGeometry()
+    geometry.setAttribute('position', new this._THREE.BufferAttribute(new Float32Array(positions), 3))
+    geometry.setAttribute('uv', new this._THREE.BufferAttribute(new Float32Array(uvs), 2))
+    geometry.setAttribute('aLevel', new this._THREE.BufferAttribute(new Float32Array(aLevel), 1))
+    geometry.setAttribute('aParam', new this._THREE.BufferAttribute(new Float32Array(aParam), 1))
+    geometry.setAttribute('aSide', new this._THREE.BufferAttribute(new Float32Array(aSide), 1))
+    geometry.setIndex(new this._THREE.BufferAttribute(aLevel.length > 65535 ? new Uint32Array(indices) : new Uint16Array(indices), 1))
+    if (typeof geometry.computeBoundingSphere === 'function') {
+      try {
+        geometry.computeBoundingSphere()
+      } catch (err) {
+        // ignore
+      }
+    }
+    return { geometry, key, bounds: this._planeBounds(scope, body), level }
+  }
+
   private _buildPlaneGeometry(
     scope: LayerScope,
     body: WaterBody,
@@ -692,62 +1206,62 @@ export class ThreeWaterLayer implements WaterRenderer {
     frame: LocalFrame,
     visual: WaterVisualOptions
   ): { geometry: any; key: string; bounds: TerrainBounds; level: number } {
-    const fullBounds: TerrainBounds = { ...scope.bounds }
-    const raw = bodyBounds(body, fullBounds)
-    const bounds = intersectBounds(raw, fullBounds)
-    const gridBoundsKey = boundsKey(grid.bounds)
-    const key = `plane|${boundsKey(bounds)}|${gridBoundsKey}|${grid.segments}|${boundsKey(scope.bounds)}`
+    const polyArea = body.area && body.area.length >= 3 ? body.area : null
+    if (polyArea) return this._buildPolygonBodyGeometry(scope, body, polyArea, grid, frame, visual)
+    const bounds = this._planeBounds(scope, body)
+    const key = this._planeGeometryKey(scope, body, grid)
     const level = body.level
     const isLow = visual.quality === 'low'
+    // 静态湖泊水面始终是水平面（同一水位），坡面 / 坑底由地形高度纹理逐像素裁切与水深刻画
     const n = Math.min(16, Math.max(2, isLow ? 4 : 8))
     const rowSize = n + 1
-    const vertexCount = rowSize * rowSize
-    const positions = new Float32Array(vertexCount * 3)
-    const uvs = new Float32Array(vertexCount * 2)
-    const aLevel = new Float32Array(vertexCount)
-    const aParam = new Float32Array(vertexCount)
-    const aSide = new Float32Array(vertexCount)
     const size = scope.heightTex ? scope.heightTex.size : Math.min(512, grid.segments + 1)
-    let vi = 0
+    const positions: number[] = []
+    const uvs: number[] = []
+    const aLevel: number[] = []
+    const aParam: number[] = []
+    const aSide: number[] = []
+    const pushVertex = (lng: number, lat: number, height: number, side: number, param = 0): number => {
+      const local = frame.toLocal(lng, lat, height)
+      positions.push(local.x, local.y, local.z)
+      // 高度纹理 texel 中心采样：纹理尺寸 size 可能 ≠ segments + 1（WebGL1 补 2 的幂 / 低档封顶），
+      // texel 坐标必须按 (size - 1) / segments 映射；否则 UV 只覆盖纹理一部分，采样到错位高度。
+      const fx = ((lng - grid.bounds.minLng) / (grid.bounds.maxLng - grid.bounds.minLng)) * grid.segments
+      const fy = ((lat - grid.bounds.minLat) / (grid.bounds.maxLat - grid.bounds.minLat)) * grid.segments
+      const texScale = size > 1 ? (size - 1) / Math.max(1, grid.segments) : 1
+      uvs.push((fx * texScale + 0.5) / size, (fy * texScale + 0.5) / size)
+      aLevel.push(level)
+      aParam.push(param)
+      aSide.push(side)
+      return aLevel.length - 1
+    }
     for (let r = 0; r <= n; r++) {
       const ty = r / n
       const lat = bounds.minLat + (bounds.maxLat - bounds.minLat) * ty
       for (let c = 0; c <= n; c++) {
         const tx = c / n
         const lng = bounds.minLng + (bounds.maxLng - bounds.minLng) * tx
-        const local = frame.toLocal(lng, lat, level)
-        positions[vi * 3] = local.x
-        positions[vi * 3 + 1] = local.y
-        positions[vi * 3 + 2] = local.z
-        // 高度纹理 texel 中心采样：纹理尺寸 size 可能 ≠ segments + 1（WebGL1 补 2 的幂 / 低档封顶），
-        // texel 坐标必须按 (size - 1) / segments 映射；否则 UV 只覆盖纹理一部分，采样到错位高度。
-        const fx = ((lng - grid.bounds.minLng) / (grid.bounds.maxLng - grid.bounds.minLng)) * grid.segments
-        const fy = ((lat - grid.bounds.minLat) / (grid.bounds.maxLat - grid.bounds.minLat)) * grid.segments
-        const texScale = size > 1 ? (size - 1) / Math.max(1, grid.segments) : 1
-        uvs[vi * 2] = (fx * texScale + 0.5) / size
-        uvs[vi * 2 + 1] = (fy * texScale + 0.5) / size
-        aLevel[vi] = level
-        aParam[vi] = 0
-        aSide[vi] = tx
-        vi++
+        pushVertex(lng, lat, level, tx)
       }
     }
-    const indices: number[] = []
+    const topIndices: number[] = []
     for (let r = 0; r < n; r++) {
       for (let c = 0; c < n; c++) {
         const a = r * rowSize + c
         const b = a + 1
         const d = a + rowSize
         const e = d + 1
-        indices.push(a, d, b, b, d, e)
+        topIndices.push(a, d, b, b, d, e)
       }
     }
+    const indices = topIndices
+    const vertexCount = aLevel.length
     const geometry = new this._THREE.BufferGeometry()
-    geometry.setAttribute('position', new this._THREE.BufferAttribute(positions, 3))
-    geometry.setAttribute('uv', new this._THREE.BufferAttribute(uvs, 2))
-    geometry.setAttribute('aLevel', new this._THREE.BufferAttribute(aLevel, 1))
-    geometry.setAttribute('aParam', new this._THREE.BufferAttribute(aParam, 1))
-    geometry.setAttribute('aSide', new this._THREE.BufferAttribute(aSide, 1))
+    geometry.setAttribute('position', new this._THREE.BufferAttribute(new Float32Array(positions), 3))
+    geometry.setAttribute('uv', new this._THREE.BufferAttribute(new Float32Array(uvs), 2))
+    geometry.setAttribute('aLevel', new this._THREE.BufferAttribute(new Float32Array(aLevel), 1))
+    geometry.setAttribute('aParam', new this._THREE.BufferAttribute(new Float32Array(aParam), 1))
+    geometry.setAttribute('aSide', new this._THREE.BufferAttribute(new Float32Array(aSide), 1))
     geometry.setIndex(new this._THREE.BufferAttribute(vertexCount > 65535 ? new Uint32Array(indices) : new Uint16Array(indices), 1))
     if (typeof geometry.computeBoundingSphere === 'function') {
       try {
@@ -776,11 +1290,30 @@ export class ThreeWaterLayer implements WaterRenderer {
     const aLevel = new Float32Array(vertexCount)
     const aParam = new Float32Array(vertexCount)
     const aSide = new Float32Array(vertexCount)
-    const pathKey = (body.path || []).map((p) => `${p.lng.toFixed(7)},${p.lat.toFixed(7)}`).join(';')
+    const pathKey = ribbonPathKey(body)
     const key = `ribbon|${pathKey}|${ribbon.width.toFixed(3)}|${grid.segments}|${boundsKey(scope.bounds)}`
+    // 贴地判断：手绘 / 按地形生成的河道（节点水位≈地面+岸顶余量）按每个顶点采样格网地面再抬 0.5m，
+    // 避免几个控制点之间线性插值在坡地 / 沟谷上方「悬空」；显式高出地面很多的河道（如大坝抬高水位）仍保持原有线性水位。
+    let drapeToGrid = false
+    const pathNodes = body.path || []
+    if (pathNodes.length >= 2) {
+      drapeToGrid = true
+      for (const node of pathNodes) {
+        const g = sampleWaterHeight(grid, node.lng, node.lat)
+        if (g === null || g === undefined || !Number.isFinite(g) || Math.abs(node.level - g) > 60) {
+          drapeToGrid = false
+          break
+        }
+      }
+    }
     for (let i = 0; i < vertexCount; i++) {
       const v = ribbon.vertices[i]
-      const local = frame.toLocal(v.lng, v.lat, v.level)
+      let level = v.level
+      if (drapeToGrid) {
+        const ground = sampleWaterHeight(grid, v.lng, v.lat)
+        if (ground !== null && ground !== undefined && Number.isFinite(ground)) level = ground + 0.5
+      }
+      const local = frame.toLocal(v.lng, v.lat, level)
       positions[i * 3] = local.x
       positions[i * 3 + 1] = local.y
       positions[i * 3 + 2] = local.z
@@ -789,7 +1322,7 @@ export class ThreeWaterLayer implements WaterRenderer {
       const texScale = size > 1 ? (size - 1) / Math.max(1, grid.segments) : 1
       uvs[i * 2] = (fx * texScale + 0.5) / size
       uvs[i * 2 + 1] = (fy * texScale + 0.5) / size
-      aLevel[i] = v.level
+      aLevel[i] = level
       aParam[i] = v.param
       aSide[i] = v.side
     }
@@ -1074,16 +1607,48 @@ export class ThreeWaterLayer implements WaterRenderer {
   ): void {
     const uniforms = lb.material && lb.material.uniforms
     if (!uniforms) return
-    const use = !lb.path && !!body.seed && typeof floodBasin === 'function'
+    // 手绘多边形湖泊（area ≥ 3 点）：轮廓已由统一水体几何精确表达（顶面三角化 + 贴地裙边），
+    // 不再用矩形平面 + basin mask 裁切（那会在硬边处留下悬空水面）；这里只统计范围内最低点供水深渐变用。
+    const poly = body.area && body.area.length >= 3 ? body.area : null
+    if (!lb.path && poly) {
+      if (uniforms.uUseBasin) uniforms.uUseBasin.value = 0
+      const polyKey = poly.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';')
+      const key = `${scope.gridEpoch}|${heightTex.size}|${boundsKey(grid.bounds)}|${grid.segments}|poly:${polyKey}`
+      if (lb.basinKey === key) return
+      lb.basinKey = key
+      const seg = grid.segments
+      const stride = grid.stride || seg + 1
+      const heights = grid.current
+      const bnd = grid.bounds
+      const dLngSpan = bnd.maxLng - bnd.minLng
+      const dLatSpan = bnd.maxLat - bnd.minLat
+      const refined = body.autoBoundary === false ? poly.map((p) => ({ lng: p.lng, lat: p.lat })) : refineWaterPolygon(poly)
+      let minH = Infinity
+      for (let r = 0; r <= seg; r++) {
+        const rowBase = r * stride
+        const lat = bnd.minLat + dLatSpan * (r / seg)
+        for (let c = 0; c <= seg; c++) {
+          const lng = bnd.minLng + dLngSpan * (c / seg)
+          if (polygonMaskAt(refined, lng, lat, 1) > 0.02) {
+            const h = heights[rowBase + c]
+            if (Number.isFinite(h) && h < minH) minH = h
+          }
+        }
+      }
+      lb.basinMinHeight = Number.isFinite(minH) ? minH : undefined
+      return
+    }
+    // 没有 area 时才走 seed 连通洪泛
+    const seed = body.seed
+    const use = !lb.path && !!seed && typeof floodBasin === 'function'
     if (!use) {
       if (uniforms.uUseBasin) uniforms.uUseBasin.value = 0
       return
     }
-    const seed = body.seed!
-    // 缓存 key 只含地形版本（gridEpoch）+ 格网/种子，不含水位：
-    // floodBasin 只在创建水体 / 地形高度变化时跑一次，水位拖拽热路径不重算、不重传 mask；
-    // 水位升高时由旧盆地 mask 兜底把水收在坑内，降低时由 shader 的 depth 阈值自然裁掉。
-    const key = `${scope.gridEpoch}|${heightTex.size}|${boundsKey(grid.bounds)}|${grid.segments}|${seed.lng.toFixed(7)},${seed.lat.toFixed(7)}|${body.radius ?? ''}|${body.area ? body.area.length : 0}`
+    // 缓存 key 含地形版本（gridEpoch）+ 格网/形状（seed/radius），不含水位：
+    // mask 只在创建水体 / 地形高度 / 落点半径变化时重算一次，水位拖拽热路径不重算、不重传 mask；
+    // 水位升高时由旧 mask 兜底把水收在范围内，降低时由 shader 的 depth 阈值自然裁掉。
+    const key = `${scope.gridEpoch}|${heightTex.size}|${boundsKey(grid.bounds)}|${grid.segments}|${seed!.lng.toFixed(7)},${seed!.lat.toFixed(7)}|${body.radius ?? ''}`
     if (lb.basinKey === key) {
       if (lb.basinTexture) {
         if (uniforms.uBasinMap) uniforms.uBasinMap.value = lb.basinTexture
@@ -1093,29 +1658,95 @@ export class ThreeWaterLayer implements WaterRenderer {
       }
       return
     }
-    const basin = floodBasin(grid, seed, body.level - 0.03)
-    lb.basinKey = key
-    if (!basin.count) {
-      // seed 不在格网内 / 落点本身高于水位：不启用盆地约束（也不丢弃，保留旧行为兜底）
-      lb.basinMinHeight = undefined
-      if (uniforms.uUseBasin) uniforms.uUseBasin.value = 0
-      return
-    }
-    // 记录坑底最低点：后续水位变化只需更新 uDepthRange，不需要重算 mask / 重读高度纹理
-    let minH = Infinity
-    const maskArr = basin.mask
-    const gridStride = grid.stride || grid.segments + 1
+    const seg = grid.segments
+    const stride = grid.stride || seg + 1
     const heights = grid.current
-    for (let r = 0; r <= grid.segments; r++) {
-      const rowBase = r * gridStride
-      for (let c = 0; c <= grid.segments; c++) {
-        if (maskArr[rowBase + c]) {
-          const h = heights[rowBase + c]
-          if (Number.isFinite(h) && h < minH) minH = h
+    const cellCount = stride * stride
+    const blurA = new Float32Array(cellCount)
+    const blurB = new Float32Array(cellCount)
+    const bnd = grid.bounds
+    const dLngSpan = bnd.maxLng - bnd.minLng
+    const dLatSpan = bnd.maxLat - bnd.minLat
+    // 记录范围内最低点：后续水位变化只需更新 uDepthRange，不需要重算 mask / 重读高度纹理
+    let minH = Infinity
+    {
+      const basin = floodBasin(grid, seed!, body.level - 0.03)
+      lb.basinKey = key
+      if (!basin.count) {
+        // seed 不在格网内 / 落点本身高于水位：不启用盆地约束（也不丢弃，保留旧行为兜底）
+        lb.basinMinHeight = undefined
+        if (uniforms.uUseBasin) uniforms.uUseBasin.value = 0
+        return
+      }
+      const maskArr = basin.mask
+      for (let r = 0; r <= seg; r++) {
+        const rowBase = r * stride
+        for (let c = 0; c <= seg; c++) {
+          if (maskArr[rowBase + c]) {
+            const h = heights[rowBase + c]
+            if (Number.isFinite(h) && h < minH) minH = h
+          }
+        }
+      }
+      lb.basinMinHeight = Number.isFinite(minH) ? minH : undefined
+      // 对二值盆地 mask 做两次可分离 [1,2,1] 高斯平滑（等效 5-tap，半径 2 格）：
+      // 把按网格单元一格格切出的阶梯岸线变成连续圆润的曲线；
+      // 之后纹理线性采样 + shader smoothstep 得到柔和自然的湖岸过渡，不再方方正正。
+      // 平缓地形（无天然坑约束，连通盆地几乎覆盖整个 scope）且未手绘边界时，
+      // 按落笔半径生成圆形水面（边缘在半径 72%~100% 区间平滑过渡），避免整块方形水面；
+      // 真实地形坑塘（盆地占比小）仍严格沿连通盆地形状渲染，不强制画圆。
+      const totalCells = (seg + 1) * (seg + 1)
+      const flatBasin = basin.count >= totalCells * 0.7
+      let circleR = 0
+      let circleScaleX = 0
+      let circleScaleY = 0
+      if (flatBasin) {
+        const midLat = (bnd.minLat + bnd.maxLat) * 0.5
+        const widthM = Math.max(1, dLngSpan * metersPerDegLng(midLat))
+        const heightM = Math.max(1, dLatSpan * 111319.49079327357)
+        const fallbackR = Math.min(widthM, heightM) * 0.3
+        circleR = typeof body.radius === 'number' && Number.isFinite(body.radius) && body.radius > 0 ? body.radius : Math.max(1, fallbackR)
+        circleScaleX = metersPerDegLng(seed!.lat)
+        circleScaleY = 111319.49079327357
+      }
+      for (let r = 0; r <= seg; r++) {
+        const rowBase = r * stride
+        const lat = bnd.minLat + dLatSpan * (r / seg)
+        for (let c = 0; c <= seg; c++) {
+          const idx = rowBase + c
+          let v = maskArr[idx] ? 1 : 0
+          if (v && flatBasin) {
+            const lng = bnd.minLng + dLngSpan * (c / seg)
+            const dx = (lng - seed!.lng) * circleScaleX
+            const dy = (lat - seed!.lat) * circleScaleY
+            const dist = Math.sqrt(dx * dx + dy * dy)
+            const inner = circleR * 0.72
+            const t = Math.max(0, Math.min(1, (circleR - dist) / Math.max(1e-3, circleR - inner)))
+            v = t * t * (3 - 2 * t)
+          }
+          blurA[idx] = v
+        }
+      }
+      for (let pass = 0; pass < 2; pass++) {
+        for (let r = 0; r <= seg; r++) {
+          const rowBase = r * stride
+          for (let c = 0; c <= seg; c++) {
+            const left = blurA[rowBase + (c > 0 ? c - 1 : c)]
+            const mid = blurA[rowBase + c]
+            const right = blurA[rowBase + (c < seg ? c + 1 : c)]
+            blurB[rowBase + c] = (left + mid * 2 + right) * 0.25
+          }
+        }
+        for (let c = 0; c <= seg; c++) {
+          for (let r = 0; r <= seg; r++) {
+            const up = blurB[(r > 0 ? r - 1 : r) * stride + c]
+            const mid = blurB[r * stride + c]
+            const down = blurB[(r < seg ? r + 1 : r) * stride + c]
+            blurA[r * stride + c] = (up + mid * 2 + down) * 0.25
+          }
         }
       }
     }
-    lb.basinMinHeight = Number.isFinite(minH) ? minH : undefined
     const size = heightTex.size
     if (!lb.basinTexture || lb.basinSize !== size || !lb.basinData) {
       this._disposeBasinTexture(lb)
@@ -1138,73 +1769,6 @@ export class ThreeWaterLayer implements WaterRenderer {
       lb.basinSize = size
     }
     const data = lb.basinData!
-    const seg = grid.segments
-    const stride = grid.stride || seg + 1
-    const mask = basin.mask
-    // 对二值盆地 mask 做两次可分离 [1,2,1] 高斯平滑（等效 5-tap，半径 2 格）：
-    // 把按网格单元一格格切出的阶梯岸线变成连续圆润的曲线；
-    // 之后纹理线性采样 + shader smoothstep 得到柔和自然的湖岸过渡，不再方方正正。
-    const cellCount = stride * stride
-    let blurA = new Float32Array(cellCount)
-    let blurB = new Float32Array(cellCount)
-    // 平缓地形（无天然坑约束，连通盆地几乎覆盖整个 scope）且未手绘边界时，
-    // 按落笔半径生成圆形水面（边缘在半径 72%~100% 区间平滑过渡），避免整块方形水面；
-    // 真实地形坑塘（盆地占比小）仍严格沿连通盆地形状渲染，不强制画圆。
-    const totalCells = (seg + 1) * (seg + 1)
-    const flatBasin = !body.area && basin.count >= totalCells * 0.7
-    let circleR = 0
-    let circleScaleX = 0
-    let circleScaleY = 0
-    if (flatBasin) {
-      const b = grid.bounds
-      const midLat = (b.minLat + b.maxLat) * 0.5
-      const widthM = Math.max(1, (b.maxLng - b.minLng) * metersPerDegLng(midLat))
-      const heightM = Math.max(1, (b.maxLat - b.minLat) * 111319.49079327357)
-      const fallbackR = Math.min(widthM, heightM) * 0.3
-      circleR = typeof body.radius === 'number' && Number.isFinite(body.radius) && body.radius > 0 ? body.radius : Math.max(1, fallbackR)
-      circleScaleX = metersPerDegLng(seed.lat)
-      circleScaleY = 111319.49079327357
-    }
-    const bnd = grid.bounds
-    const dLngSpan = bnd.maxLng - bnd.minLng
-    const dLatSpan = bnd.maxLat - bnd.minLat
-    for (let r = 0; r <= seg; r++) {
-      const rowBase = r * stride
-      const lat = bnd.minLat + dLatSpan * (r / seg)
-      for (let c = 0; c <= seg; c++) {
-        const idx = rowBase + c
-        let v = mask[idx] ? 1 : 0
-        if (v && flatBasin) {
-          const lng = bnd.minLng + dLngSpan * (c / seg)
-          const dx = (lng - seed.lng) * circleScaleX
-          const dy = (lat - seed.lat) * circleScaleY
-          const dist = Math.sqrt(dx * dx + dy * dy)
-          const inner = circleR * 0.72
-          const t = Math.max(0, Math.min(1, (circleR - dist) / Math.max(1e-3, circleR - inner)))
-          v = t * t * (3 - 2 * t)
-        }
-        blurA[idx] = v
-      }
-    }
-    for (let pass = 0; pass < 2; pass++) {
-      for (let r = 0; r <= seg; r++) {
-        const rowBase = r * stride
-        for (let c = 0; c <= seg; c++) {
-          const left = blurA[rowBase + (c > 0 ? c - 1 : c)]
-          const mid = blurA[rowBase + c]
-          const right = blurA[rowBase + (c < seg ? c + 1 : c)]
-          blurB[rowBase + c] = (left + mid * 2 + right) * 0.25
-        }
-      }
-      for (let c = 0; c <= seg; c++) {
-        for (let r = 0; r <= seg; r++) {
-          const up = blurB[(r > 0 ? r - 1 : r) * stride + c]
-          const mid = blurB[r * stride + c]
-          const down = blurB[(r < seg ? r + 1 : r) * stride + c]
-          blurA[r * stride + c] = (up + mid * 2 + down) * 0.25
-        }
-      }
-    }
     const sampleBlur = (gx: number, gy: number): number => {
       const x = Math.max(0, Math.min(seg, gx))
       const y = Math.max(0, Math.min(seg, gy))
@@ -1247,10 +1811,7 @@ export class ThreeWaterLayer implements WaterRenderer {
     visual: WaterVisualOptions
   ): { geometry: any; key: string; level: number } {
     // 先探测 key：与 _buildPlaneGeometry 相同的拼接规则；若一致直接复用已有几何
-    const fullBounds = scope.bounds
-    const raw = bodyBounds(body, { ...fullBounds })
-    const bounds = intersectBounds(raw, fullBounds)
-    const key = `plane|${boundsKey(bounds)}|${boundsKey(grid.bounds)}|${grid.segments}|${boundsKey(scope.bounds)}`
+    const key = this._planeGeometryKey(scope, body, grid)
     const wantShape = this._visualShapeKey(visual)
     const storedKey = lb.geometryKey + '|' + (lb as any).shapeKey
     if (lb.geometry && lb.mesh && storedKey === `${key}|${wantShape}`) {
@@ -1280,8 +1841,8 @@ export class ThreeWaterLayer implements WaterRenderer {
     frame: LocalFrame,
     visual: WaterVisualOptions
   ): void {
-    // 形态 key（不含水位）：路径经纬度 / 宽度 / 格网 / 可视档位
-    const pathKey = (body.path || []).map((p) => `${p.lng.toFixed(7)},${p.lat.toFixed(7)}`).join(';')
+    // 形态 key（不含水位）：路径经纬度 / 逐节点河宽 / 默认宽度 / 格网
+    const pathKey = ribbonPathKey(body)
     const width = body.width || 0
     const shapeKey = `ribbon|${pathKey}|${width.toFixed(3)}|${grid.segments}|${boundsKey(scope.bounds)}`
     const wantShape = this._visualShapeKey(visual)

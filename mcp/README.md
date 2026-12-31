@@ -2,9 +2,11 @@
 
 让 AI 助手（Claude Desktop / Cursor / Copilot / 任意 MCP 客户端）既能**查** [cesium_dev_kit](https://github.com/dengxiaoning/cesium_dev_kit) 的 API，也能**读场景、改场景、诊断性能**。
 
-> 官方 MCP Registry 已收录：[`io.github.dengxiaoning/cesium-dev-kit`](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.dengxiaoning%2Fcesium-dev-kit)（v0.7.1）
+[![Cesium Dev Kit MCP server](https://mcprush.com/badge/cesium-dev-kit-mcp/card.svg)](https://mcprush.com/to/cesium-dev-kit-mcp?ref=badge)
+[![cesium-dev-kit-mcp MCP server](https://glama.ai/mcp/servers/dengxiaoning/cesium_dev_kit/badge)](https://glama.ai/mcp/servers/dengxiaoning/cesium_dev_kit)
 
-[`Official MCP Registry/cesium-dev-kit`](https://registry.modelcontextprotocol.io/?q=cesium-dev-kit)（v0.7.1）
+> 官方 MCP Registry 已收录：[`io.github.dengxiaoning/cesium-dev-kit`](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.dengxiaoning%2Fcesium-dev-kit)，另在 [Glama](https://glama.ai/mcp/servers/dengxiaoning/cesium_dev_kit) 与 [Mcprush](https://mcprush.com/dengxiaoning/cesium-dev-kit-mcp) 的 MCP 目录收录（当前版本 v0.8.0）。
+
 ## 安装与运行
 
 ```bash
@@ -14,7 +16,7 @@ npx cesium-dev-kit-mcp
 API 索引来源（按优先级）：
 
 1. 环境变量 `CESIUM_DEV_KIT_API_INDEX`（URL 或本地文件路径）；
-2. 内置快照 `assets/api-index.json`（发布时由 `prepublishOnly` 下载）；
+2. 内置快照 `assets/api-index.json`（发布时由 `prepublishOnly` 取本地 `docs/api-index.json` / 已有快照 / 线上索引中版本最新的一份，版本相同时优先本地 docs 与已有快照）；
 3. 线上 `https://dengxiaoning.github.io/cesium_dev_kit/api-index.json`。
 
 ## 提供的工具
@@ -31,14 +33,20 @@ API 索引来源（按优先级）：
 索引覆盖主仓库全部子路径模块，含道路（`Road`：贴地绘制、切线杆改弧、车道侧、沿程模型行走与三轴朝向校准、
 **道路融合 / 取消融合 / 连续多次融合**、**贴模型 `clamp: 'model'`**、**混合贴地 `clamp: 'mixed'`**、
 控制点贴地来源与逐点诊断、岔路口车辆多段路线切换、地面 / 模型高程采样与 three 渲染）、
-地形编辑（`TerrainEdit`）、水域编辑（`WaterEdit`：多区域湖泊/河流绘制、水深与流动效果、视觉热更新、导入导出、
-手绘河流草稿拾取点与预览连线）、地形+水域组合门面（`TerrainWater`：工具仲裁、组合信封导入导出）、
+地形编辑（`TerrainEdit`）、水域编辑（`WaterEdit`：多区域湖泊 / 河流绘制、**节点级变宽河流**、
+**手绘多边形湖泊（水平水面 + 贴地渐隐裙边厚度，单个水体整体融合；`autoBoundary` 默认沿手绘直边等距插值加密并向外探测当前水位等高线贴合山体 / 坑堤轮廓（探测范围自适应，不做径向放大），可关闭按手绘顶点；自动水位取湖岸地表 75% 分位 + 0.25m，探测点不参与水位取点）**、
+**自动边界配置（setAutoBoundary / WaterAddOptions.autoBoundary）**、**完成态控制点编辑（selectWater / setHandlesVisible / 右键结束编辑）**、
+**GeoJSON 批量导入导出**、**2D 河道与地形高程拾取（sampleGroundElevation）**、水深与流动效果、视觉热更新、手绘河流草稿拾取点与预览连线）、
+地形+水域组合门面（`TerrainWater`：工具仲裁、组合信封导入导出、水域 GeoJSON 透传）、
 Earthwork、3D Tiles（`Tiles`）、视频融合（`Video`）、
 场景文档（`TwinScene`）与性能体检（`Perf`）；`search` 也能搜到对应的在线示例
 （`terrainEdit` / `water` / `terrainWater` / `tiles` / `video` / `twinScene` / `road` / `roadTerrain`）。
 `search` 内置功能词映射：搜「道路融合」「取消融合」「斜边融合」「连续融合」「岔路口」「切换路线」「贴模型」「混合贴地」
 会直接落到 `beginMerge` / `mergeRoad` / `unmergeRoad` / `getFusions` / `getJunctions` / `setVehicleRoute` /
-`setPointClamp` / `getClampSamples` 等具体方法上。
+`setPointClamp` / `getClampSamples` 等具体方法上；搜「多边形湖泊」「手绘河流」「变宽河流」「GeoJSON 导入导出」
+「水域控制点」「河流贴地 / 高程拾取」「自动边界 / 插值加密 / 局部贴合 / 水位等高线 / 贴地厚度」会落到 `drawPolygon` / `setWaterArea` / `setWaterPath` /
+`addWaterFromGeoJSON` / `exportGeoJSON` / `selectWater` / `setHandlesVisible` / `sampleGroundElevation` /
+`setAutoBoundary` 等水域方法上。
 
 ### 生成代码时的硬性提醒：别把 kit / viewer 塞进响应式状态
 
@@ -146,6 +154,40 @@ road.getVehicleRoute(bindingId)
 ```
 
 对应双语文档：`guides/road.zh.md` / `guides/road.en.md`、`docs/classes/Road.html` / `docs/en/classes/Road.html`。
+
+### AI 如何识别并调用 WaterEdit 新能力
+
+1. `search({ query: '多边形湖泊' })` / `search({ query: '自动边界' })` / `search({ query: 'GeoJSON 导入导出' })` /
+   `get_class_doc({ name: 'WaterEdit' })` 可查到 `drawPolygon` / `finishDraftPolygon` / `setWaterArea` / `setAutoBoundary` /
+   `setWaterPath` / `addWaterFromGeoJSON` / `exportGeoJSON` / `selectWater` / `setHandlesVisible` / `sampleGroundElevation`
+   等新方法的签名与示例；
+2. 直接在生成代码里调用：
+
+```ts
+// 变宽河流：节点各自带 width（m），未给的节点沿用 body.width
+await water.addWater({ type: 'river', width: 14, path: [{ lng: 117.1, lat: 36.25, width: 8 }, { lng: 117.11, lat: 36.252, width: 26 }] })
+
+// 多边形湖泊：单个水体 = 水平水面 + 贴地渐隐裙边（有厚度）；默认沿手绘直边插值加密并向外探测当前水位等高线贴合山体轮廓（探测范围自适应、不做径向放大），自动水位取湖岸 75% 分位 + 0.25m（探测点不参与取点）
+water.setTool({ mode: 'drawPolygon', type: 'lake', level: null }) // 左键落点，右键闭合 / 结束
+const lake = await water.addWater({ type: 'lake', area: [[117.1, 36.25], [117.105, 36.25], [117.104, 36.254]] })
+// 关闭自动边界：严格按用户绘制顶点制作水域；可全局设置，也可在 addWater / GeoJSON 导入时单次覆盖
+water.setAutoBoundary(false)
+await water.addWater({ type: 'lake', area: [[117.1, 36.25], [117.105, 36.25], [117.104, 36.254]], autoBoundary: false })
+// 调水位后多边形湖泊会重建“水平水面 + 贴地裙边”统一几何，裙边重新贴地
+water.setWaterLevel(lake.id, lake.level + 1.5)
+
+// 完成态控制点编辑：选中后拖动河流节点 / 湖岸顶点，右键结束编辑并隐藏控制点
+water.selectWater(lake.id, water.getActiveScope())
+water.setHandlesVisible(true)
+water.clearWaterSelection()
+
+// GeoJSON 批量导入导出；2D 河道节点按地形逐点拾取高程，无地形退回自动水位
+const bodies = await water.addWaterFromGeoJSON(featureCollection)
+const geojson = water.exportGeoJSON()
+const ground = water.sampleGroundElevation(117.1, 36.25) // 地表高程（m），无地形返回 null
+```
+
+对应双语文档：`guides/water.zh.md` / `guides/water.en.md`、`docs/classes/WaterEdit.html` / `docs/en/classes/WaterEdit.html`。
 
 ## 它不做什么（重要）
 

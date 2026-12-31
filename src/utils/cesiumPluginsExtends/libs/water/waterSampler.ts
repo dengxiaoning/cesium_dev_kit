@@ -108,6 +108,60 @@ export async function sampleWaterTerrainGrid(
   }
 }
 
+/**
+ * 按经纬度逐点采样真实地形高程（m）。
+ *
+ * 用于河流节点 / GeoJSON 2D 坐标的「高程坐标拾取」：无地形服务、采样超时或该点无数据时对应项返回 `null`，
+ * 由调用方决定回退策略（例如交给格网自动水位）。不修改传入的数组。
+ */
+export async function sampleWaterTerrainHeights(
+  points: Array<{ lng: number; lat: number }>,
+  options: WaterTerrainSampleOptions = {}
+): Promise<Array<number | null>> {
+  const out: Array<number | null> = Array.isArray(points) ? points.map(() => null) : []
+  if (!Array.isArray(points) || !points.length) return out
+  const Cesium = options.Cesium
+  const provider = getProvider(options)
+  if (!Cesium || !provider || !isSampleableProvider(provider) || !Cesium.Cartographic) return out
+  const positions: any[] = []
+  const indices: number[] = []
+  for (let i = 0; i < points.length; i++) {
+    try {
+      const pos = Cesium.Cartographic.fromDegrees(points[i].lng, points[i].lat)
+      if (pos) {
+        positions.push(pos)
+        indices.push(i)
+      }
+    } catch (err) {
+      // 跳过非法坐标，对应项保持 null
+    }
+  }
+  if (!positions.length) return out
+  const timeoutMs = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 15000
+  try {
+    const sampleFn =
+      typeof Cesium.sampleTerrainMostDetailed === 'function'
+        ? () => Cesium.sampleTerrainMostDetailed(provider, positions)
+        : provider && typeof provider.sampleTerrainMostDetailed === 'function'
+          ? () => provider.sampleTerrainMostDetailed(positions)
+          : null
+    if (!sampleFn) return out
+    await Promise.race([
+      sampleFn(),
+      new Promise<void>((_, reject) => {
+        setTimeout(() => reject(new Error('sampleTerrainMostDetailed timeout')), timeoutMs)
+      })
+    ])
+    for (let k = 0; k < positions.length; k++) {
+      const h = positions[k] && positions[k].height
+      if (typeof h === 'number' && Number.isFinite(h)) out[indices[k]] = h
+    }
+  } catch (err) {
+    // 采样失败 / 超时：保留 null
+  }
+  return out
+}
+
 /** 屏幕坐标 → 地表经纬度与高度（优先 pickPosition，其次 globe.pick + getHeight） */
 export function pickWaterGround(
   viewer: any,

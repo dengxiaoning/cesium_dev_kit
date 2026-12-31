@@ -3,7 +3,7 @@
   "name": "io.github.dengxiaoning/cesium-dev-kit",
   "title": "cesium_dev_kit MCP",
   "description": "Look up cesium_dev_kit APIs, edit twin-scene docs, diagnose performance, and plan terrain edits.",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "websiteUrl": "https://dengxiaoning.github.io/cesium_dev_kit/",
   "repository": {
     "url": "https://github.com/dengxiaoning/cesium_dev_kit",
@@ -14,7 +14,7 @@
     {
       "registryType": "npm",
       "identifier": "cesium-dev-kit-mcp",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

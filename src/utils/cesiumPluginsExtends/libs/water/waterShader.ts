@@ -2,8 +2,8 @@
  * 水域着色器与材质工厂（M1 / M4 视觉增强）。
  *
  * 设计要点（research/2026-terrain-water.zh.md §6.3 / §8.1 红 4）：
- * - 片元先裁切后着色：`depth = level - h`，`depth <= 0.02` 丢弃（避免与等高地形共面闪烁 / 方块）；
- * - 岸线用 smoothstep 渐隐，避免硬裁切在高度纹理分辨率下出现阶梯状锯齿方块；
+ * - 片元先裁切后着色：`depth = level - h`，`depth <= 0` 丢弃（避免与等高地形共面闪烁 / 方块）；
+ * - 岸线用平滑的深度渐隐带 + 柔和透明过渡，避免硬裁切在高度纹理分辨率下出现阶梯状锯齿与亮边；
  * - 静态水体用 uniform `uLevel`；河流/溪流用 `#define WATER_LEVEL_PATH` + varying `vLevel`（M2）；
  * - 所有视觉参数都是 uniform（`uDetail` 代替 `#define` 档位），热更新只改 uniform，不重建材质 / 几何；
  * - 材质 transparent + depthWrite:false + DoubleSide + forceSinglePass（沿用现有避坑约定）；
@@ -132,9 +132,8 @@ void main() {
   float level = uLevel + uLevelOffset;
 #endif
   float depth = level - h;
-  // 最小可见水深 2 cm + 岸线渐隐带：低于阈值的像素直接丢弃，
-  // 避免水面与等高/编辑平面上方贴合的像素因浮点误差互相 z-fighting，形成一块块边缘方格。
-  if (depth <= 0.02 || !(depth < 1.0e9)) discard;
+  // 无水深（地形高于水位）直接丢弃；边界处 alpha 从 0 平滑渐隐，避免 2cm 硬裁切造成亮边 / 锯齿。
+  if (depth <= 0.0 || !(depth < 1.0e9)) discard;
 
   // ①.5 连通盆地约束（湖泊带 seed 时启用）：只渲染与落点连通的洼地，
   // 水面天然收在地形编辑的坑 / 盆地内，不会在周围平地或离散低点上溢出方块。
@@ -159,10 +158,10 @@ void main() {
   // 浅水更通透（透出坑底 / 坑壁），深水更实，形成“水装在坑里”的体积感
   float alpha = mix(uOpacityMin * 0.55, uOpacityMax, t);
 
-  // 岸线平滑渐隐：内侧 2 cm 淡出，不出现硬裁切锯齿
-  float edgeBand = max(uShoreWidth, 0.3);
-  float shoreline = smoothstep(0.02, 0.02 + edgeBand, depth);
-  alpha *= mix(0.25, 1.0, shoreline) * basin;
+  // 岸线柔和渐隐：从水深 0 开始 alpha 连续过渡，消除硬边与锯齿；
+  // 渐隐带保持在较窄水深范围内，避免缓坡岸线上水面过早透明、看起来退离坑堤。
+  float edgeBand = max(uShoreWidth, 0.45);
+  float shoreMask = smoothstep(0.0, edgeBand, depth) * basin;
 
   // ③ 细节（uDetail > 0.5 时启用波纹 / 流动 / 岸线湿润带；低档只走纯渐变）
   if (uDetail > 0.5) {
@@ -200,11 +199,17 @@ void main() {
 #endif
     col += vec3(wave * uWaveStrength * 0.12 + streak * uWaveStrength * 0.105);
     alpha = clamp(alpha + wave * uWaveStrength * 0.045 + streak * uWaveStrength * 0.11, 0.0, 1.0);
-    if (uShoreWidth > 0.0 && depth < uShoreWidth) {
-      float shore = 1.0 - depth / uShoreWidth;
-      col = mix(col, uShoreColor, shore * 0.55);
-      alpha = mix(alpha, min(1.0, uOpacityMin + 0.28), shore);
-    }
+    // 已取消岸线亮色高光带（uShoreColor 不再混入），避免水面边缘出现一圈发亮描边
+  }
+
+  // 岸线 alpha 收边放在波纹 / 细节之后，防止边缘处被波纹重新抬高透明度
+  alpha *= shoreMask;
+
+  // 贴地裙边（aParam < -1，st 为 0→1 落地进度）：与水面交界处保持水体自身颜色，向外仅做连续透明度渐隐，
+  // 不再压成深色湿岸缘（深色 + 残留不透明度会在湖岸四周显示成一圈黑边），自然融入原地形。
+  if (vParam < -0.5) {
+    float st = clamp(-vParam - 1.0, 0.0, 1.0);
+    alpha *= 1.0 - smoothstep(0.0, 1.0, st);
   }
 
   gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));

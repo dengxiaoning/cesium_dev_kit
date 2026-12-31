@@ -193,11 +193,46 @@ try {
   const roadEx = await callTool('get_example', { name: 'roadTerrain' })
   assert.ok(!roadEx.text.includes('找不到示例'), 'API 索引缺 roadTerrain 示例')
   assert.ok(quick.text.includes('mergeRoad'), 'get_quickstart 没给出 Road 新能力示例')
-  // 水域插件：湖泊/河流绘制、视觉热更新、导入导出、组合门面与草稿拾取点都要能被搜到
-  for (const api of ['addWater', 'setWaterPath', 'setVisualOptions', 'refreshHostScopes', 'getDraftPath', 'exportAll']) {
+  // 水域插件：湖泊/河流绘制（含变宽与多边形）、视觉热更新、GeoJSON 导入导出、贴地高程拾取、控制点编辑都要能被搜到
+  for (const api of [
+    'addWater',
+    'setWaterPath',
+    'setWaterArea',
+    'setAutoBoundary',
+    'setVisualOptions',
+    'refreshHostScopes',
+    'getDraftPath',
+    'finishDraftPolygon',
+    'addWaterFromGeoJSON',
+    'exportGeoJSON',
+    'sampleGroundElevation',
+    'selectWater',
+    'setHandlesVisible',
+    'clearWaterSelection',
+    'exportAll'
+  ]) {
     const hit = await callTool('search', { query: api })
     assert.ok(hit.text.includes(api), `API 索引缺 ${api}，快照可能过期（跑 npm run docs:all）`)
   }
+  for (const [query, expected] of [
+    ['多边形湖泊', 'setWaterArea'],
+    ['变宽河流', 'setWaterPath'],
+    ['GeoJSON 导入导出', 'addWaterFromGeoJSON'],
+    ['水域控制点', 'selectWater'],
+    ['自动边界', 'setAutoBoundary'],
+    ['局部贴合', 'setAutoBoundary'],
+    ['多边形贴地厚度', 'setAutoBoundary']
+  ]) {
+    const hit = await callTool('search', { query })
+    assert.ok(hit.text.includes(expected), `功能词「${query}」没有映射到 ${expected}`)
+  }
+  assert.ok(
+    quick.text.includes('selectWater') &&
+      quick.text.includes('addWaterFromGeoJSON') &&
+      quick.text.includes('setAutoBoundary') &&
+      quick.text.includes('autoBoundary'),
+    'get_quickstart 没给出 WaterEdit 新能力（自动边界 / 贴地厚度 / GeoJSON）示例'
+  )
   console.log('✔ 索引新鲜度：Tiles / Video / TwinScene / 地形与水域 / 道路绑定可查')
 
   // 2.5 地形计划：不给范围也要能提示清楚，给了范围要产出可执行 JSON

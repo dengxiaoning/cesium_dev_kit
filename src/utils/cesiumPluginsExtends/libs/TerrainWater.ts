@@ -22,7 +22,9 @@ import {
 } from './water/waterCore'
 import type {
   TerrainWaterSnapshot,
+  WaterBody,
   WaterEditSnapshot,
+  WaterGeoJSONFeatureCollection,
   WaterHeightHost,
   WaterScopeMeta
 } from './water/waterCore'
@@ -34,7 +36,7 @@ import type {
   TerrainSurfaceChangeEvent
 } from './TerrainEdit'
 import type { TerrainBounds } from './terrain/terrainGrid'
-import type { WaterEditInstance, WaterEditModuleOptions, WaterEditEvent as WaterEvent } from './WaterEdit'
+import type { WaterEditInstance, WaterEditModuleOptions, WaterGeoJSONAddOptions, WaterEditEvent as WaterEvent } from './WaterEdit'
 import type { TerrainWaterSnapshot as TerrainWaterEnvelope, WaterEditSnapshot as WaterSnapshot } from './water/waterCore'
 
 const LEGACY_TERRAIN_KIND = 'cesium-dev-kit:terrain-edit' as const
@@ -99,6 +101,10 @@ export interface TerrainWaterInstance {
   exportAll(): TerrainWaterSnapshot
   /** 单活动区域导出：v1 地形 + 当前区域水域 */
   exportData(): TerrainWaterSnapshot
+  /** 导入水域 GeoJSON（透传 waterEdit.addWaterFromGeoJSON；组合模式按几何落点匹配地形区域） */
+  addWaterFromGeoJSON(geojson: unknown, options?: WaterGeoJSONAddOptions): Promise<WaterBody[]>
+  /** 导出全部水域为 GeoJSON（透传 waterEdit.exportGeoJSON，可只导指定区域） */
+  exportGeoJSON(options?: { scopeIds?: string[] }): WaterGeoJSONFeatureCollection
   /** 自动识别组合信封 / 旧地形 v1/v2 / 纯水域快照并导入（失败回滚） */
   importData(snapshot: TerrainWaterSnapshot | WaterEditSnapshot | any | string): TerrainWaterInstance
   /** 清空地形与水域 */
@@ -481,6 +487,14 @@ export function createTerrainWaterModule(): new (options?: TerrainWaterOptions) 
       } catch (err) {
         return null
       }
+    }
+
+    addWaterFromGeoJSON(geojson: unknown, options?: WaterGeoJSONAddOptions): Promise<WaterBody[]> {
+      return this.waterEdit.addWaterFromGeoJSON(geojson, options)
+    }
+
+    exportGeoJSON(options?: { scopeIds?: string[] }): WaterGeoJSONFeatureCollection {
+      return this.waterEdit.exportGeoJSON(options)
     }
 
     /* ---------------- 导入导出 ---------------- */

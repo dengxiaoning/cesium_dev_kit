@@ -4,7 +4,7 @@
     <div ref="threeContainerRef" class="three-container"></div>
 
     <div class="panel">
-      <div class="panel-title">水域绘制（独立模式）</div>
+      <div class="panel-title">水域绘制（独立模式 · 在线地形）</div>
 
       <div class="row">
         <button class="btn" :class="{ active: placing }" :disabled="!ready" @click="togglePlace">
@@ -12,19 +12,32 @@
         </button>
         <button class="btn" :disabled="!ready" @click="addAtViewCenter">视图中心放置</button>
         <button class="btn" :class="{ active: drawingPath }" :disabled="!ready" @click="toggleDrawPath">
-          {{ drawingPath ? '结束手绘河流' : '手绘河流（右键结束）' }}
+          {{ drawingPath ? '完成手绘河流' : '手绘河流（右键结束）' }}
+        </button>
+        <button class="btn" :class="{ active: drawingPolygon }" :disabled="!ready" @click="toggleDrawPolygon">
+          {{ drawingPolygon ? '完成多边形湖泊' : '手绘多边形湖泊（右键闭合）' }}
         </button>
       </div>
-      <div v-if="drawingPath || placing" class="row">
+      <div class="row">
+        <label class="inline-label">
+          <input v-model="autoBoundary" type="checkbox" @change="applyAutoBoundary" />
+          多边形自动取周边点平滑外扩（关闭则按手绘顶点）
+        </label>
+      </div>
+      <div v-if="drawingPath || placing || drawingPolygon" class="row">
         <span class="meta">草稿节点：{{ draftCount }}（左键落点，右键完成，Backspace 撤销上一点）</span>
         <button class="link" @click="cancelDraft">取消</button>
+      </div>
+      <div v-if="drawingPath" class="slider">
+        <label>下一落点河宽 <b>{{ toolWidth }} m</b>（点与点之间可随时改宽度）</label>
+        <input v-model.number="toolWidth" type="range" min="4" max="80" step="1" @input="applyToolWidth" />
       </div>
 
       <div class="group-title">水体（{{ waters.length }}）</div>
       <div v-if="!waters.length" class="empty">还没有水体：点「落笔放置湖泊」后在地图上左键点击</div>
       <div v-for="w in waters" :key="w.scopeId + '/' + w.id" class="water-item" :class="{ active: w.id === selectedId && w.scopeId === selectedScopeId }" @click="selectWater(w.scopeId, w.id)">
         <span>{{ w.scopeId }} · {{ w.id }} · {{ w.type }}</span>
-        <span class="meta">水位 {{ w.level.toFixed(1) }} m</span>
+        <span class="meta">{{ widthText(w) }} · 水位 {{ w.level.toFixed(1) }} m</span>
         <button class="link" @click.stop="removeWater(w.scopeId, w.id)">删除</button>
       </div>
 
@@ -32,6 +45,9 @@
         <div class="slider">
           <label>水位 <b>{{ levelValue.toFixed(1) }} m</b></label>
           <input v-model.number="levelValue" type="range" :min="levelMin" :max="levelMax" step="0.1" @input="applyLevel" />
+        </div>
+        <div class="edit-hint">
+          {{ editHint }}
         </div>
       </template>
 
@@ -67,6 +83,11 @@
           导入 JSON
           <input type="file" accept="application/json" style="display: none" @change="onImportFile" />
         </label>
+        <button class="btn" :disabled="!ready" @click="exportGeoJSONFile">导出 GeoJSON</button>
+        <label class="btn ghost">
+          导入 GeoJSON
+          <input type="file" accept=".json,.geojson,application/geo+json,application/json" style="display: none" @change="onImportGeoJSONFile" />
+        </label>
         <button class="btn ghost" :disabled="!ready" @click="clearAll">清空</button>
       </div>
 
@@ -94,7 +115,10 @@ export default defineComponent({
       ready: false,
       placing: false,
       drawingPath: false,
+      drawingPolygon: false,
       draftCount: 0,
+      toolWidth: 14,
+      autoBoundary: true,
       waters: [] as Array<WaterBody & { scopeId: string }>,
       selectedId: null as string | null,
       selectedScopeId: null as string | null,
@@ -109,8 +133,10 @@ export default defineComponent({
         quality: 'auto'
       } as Pick<WaterVisualOptions, 'shallowColor' | 'deepColor' | 'opacityMax' | 'maxDepth' | 'quality'>,
       statsText: '—',
-      tip: '点「落笔放置湖泊」后在地图上左键点击即可生成水面',
+      tip: '正在加载在线官方地形（Cesium World Terrain）…',
       error: '',
+      terrainReady: false,
+      centerHeight: 0,
       statsTimer: 0 as number,
       offWater: null as null | (() => void)
     }
@@ -122,6 +148,13 @@ export default defineComponent({
     },
     selectedKey (): string {
       return this.selectedId && this.selectedScopeId ? `${this.selectedScopeId}::${this.selectedId}` : ''
+    },
+    editHint (): string {
+      const w = this.selectedWater
+      if (!w) return ''
+      if (w.type === 'river' || w.type === 'stream') return '拖动地图上的橙色控制点可修正河流位置（水位随地形自动重算，Esc 取消本次拖拽）'
+      if (w.area && w.area.length >= 3) return '拖动地图上的橙色控制点可修正湖岸位置（Esc 取消本次拖拽）'
+      return '圆形落笔湖泊暂无控制点，可用上方水位滑杆调整水位'
     }
   },
   mounted () {
@@ -199,62 +232,195 @@ export default defineComponent({
           depth: 'canvas-blit'
         })
         kit.threeJs.loop(() => scene?.update?.())
+        // 像地形编辑案例一样接入 Cesium 官方在线地形（Ion asset 1）；加载失败 / 超时退回 0 高程椭球面
+        await this.loadWorldTerrain()
         this.focusDefaultView()
         const water = kit.waterEdit
         water.setVisualOptions(this.visual)
-        this.offWater = water.on('waterchange', () => this.refresh())
+        this.offWater = water.on('waterchange', (evt) => {
+          this.refresh()
+          // 刚绘制 / 导入完成的新水体：自动选中并显示可拖拽控制点（与道路绘制完成后的编辑体验一致）
+          if (evt.kind === 'add' && evt.bodyId && evt.scopeId) {
+            this.selectWater(evt.scopeId, evt.bodyId)
+            const created = this.waters.find((w) => w.id === evt.bodyId && w.scopeId === evt.scopeId)
+            const isPath = created && (created.type === 'river' || created.type === 'stream')
+            const hasArea = created && created.area && created.area.length >= 3
+            if (isPath || hasArea) {
+              const kindText = isPath ? '河流' : '湖泊'
+              this.tip = `已生成${kindText} ${evt.bodyId}：拖动橙色控制点可修正${kindText}位置`
+            }
+          }
+        })
         water.warmup()
         this.refresh()
         this.ready = true
         this.statsTimer = window.setInterval(() => {
           if (!this.kit) return
           this.statsText = JSON.stringify(this.kit.waterEdit.getWaterPerfStats(), null, 2)
-          this.draftCount = this.kit.waterEdit.isToolEnabled() ? this.kit.waterEdit.getDraftPath().length : 0
+          this.draftCount = this.currentDraftCount()
         }, 500)
       } catch (err) {
         this.error = '初始化失败：' + String((err as Error)?.message || err)
       }
     },
+    /** 加载 Cesium 官方在线地形（Ion asset 1，与地形编辑案例一致）；超时 / 失败退回 0 高程椭球面 */
+    async loadWorldTerrain (): Promise<void> {
+      if (!this.viewer) return
+      try {
+        const provider: any = await Promise.race([
+          Cesium.CesiumTerrainProvider.fromIonAssetId(1),
+          new Promise((resolve) => setTimeout(() => resolve(null), 15000))
+        ])
+        if (!provider) throw new Error('世界地形加载超时')
+        this.viewer.terrainProvider = provider
+        this.terrainReady = true
+        let centerHeight = 0
+        try {
+          const [carto] = await Cesium.sampleTerrainMostDetailed(provider, [
+            Cesium.Cartographic.fromDegrees(DEFAULT_CENTER[0], DEFAULT_CENTER[1])
+          ])
+          if (carto && Number.isFinite(carto.height)) centerHeight = carto.height
+        } catch (err) {
+          // 采样失败按 0 高程定位
+        }
+        this.centerHeight = centerHeight
+        this.tip = `在线官方地形已加载（Cesium World Terrain，中心高程约 ${centerHeight.toFixed(1)} m）。点「落笔放置湖泊」或「手绘河流」开始测试`
+        this.error = ''
+      } catch (err) {
+        this.terrainReady = false
+        this.centerHeight = 0
+        this.error = '世界地形加载失败，将以 0 高程平面演示：' + String((err as Error)?.message || err)
+      }
+    },
     focusDefaultView (): void {
       if (!this.viewer) return
-      const target = Cesium.Cartesian3.fromDegrees(DEFAULT_CENTER[0], DEFAULT_CENTER[1], 0)
+      const target = Cesium.Cartesian3.fromDegrees(DEFAULT_CENTER[0], DEFAULT_CENTER[1], Number(this.centerHeight) || 0)
       this.viewer.camera.lookAt(
         target,
-        new Cesium.HeadingPitchRange(Cesium.Math.toRadians(0), Cesium.Math.toRadians(-58), 650)
+        new Cesium.HeadingPitchRange(Cesium.Math.toRadians(0), Cesium.Math.toRadians(-52), 900)
       )
       // 交还自由视角控制，后续左键落笔 / 拖拽转视角才不会被 lookAt 锁死
       this.viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY)
     },
     onKeyDown (evt: KeyboardEvent): void {
       if (!this.kit || evt.key !== 'Backspace') return
-      if (!this.drawingPath && !this.placing) return
+      if (!this.drawingPath && !this.placing && !this.drawingPolygon) return
       evt.preventDefault()
-      this.kit.waterEdit.undoDraftPathNode()
-      this.draftCount = this.kit.waterEdit.getDraftPath().length
+      if (this.drawingPolygon) this.kit.waterEdit.undoDraftPolygonNode()
+      else this.kit.waterEdit.undoDraftPathNode()
+      this.draftCount = this.currentDraftCount()
+    },
+    currentDraftCount (): number {
+      if (!this.kit || !this.kit.waterEdit.isToolEnabled()) return 0
+      const mode = this.kit.waterEdit.getTool().mode
+      if (mode === 'drawPolygon') return this.kit.waterEdit.getDraftPolygon().length
+      if (mode === 'drawPath' || mode === 'place') return this.kit.waterEdit.getDraftPath().length
+      return 0
     },
     cancelDraft (): void {
       if (!this.kit) return
       this.kit.waterEdit.cancelDraftPath()
+      this.kit.waterEdit.cancelDraftPolygon()
       this.draftCount = 0
     },
-    toggleDrawPath (): void {
+    applyToolWidth (): void {
       if (!this.kit) return
-      this.drawingPath = !this.drawingPath
-      if (this.drawingPath) {
-        this.placing = false
-        this.draftCount = 0
-        this.kit.waterEdit.setTool({ mode: 'drawPath', type: 'river', width: 14 })
-        this.tip = '手绘河流：左键依次落点，右键结束（≥2 点），Backspace 撤销上一点'
-      } else {
-        this.kit.waterEdit.cancelDraftPath()
-        this.kit.waterEdit.setTool({ mode: 'none' })
-        this.draftCount = 0
-        this.tip = '已结束手绘河流'
+      try {
+        // 只改工具宽度，不切模式 → 已落下的点保留各自宽度，之后的点使用新宽度
+        this.kit.waterEdit.setTool({ width: Number(this.toolWidth) })
+      } catch (err) {
+        this.error = String((err as Error)?.message || err)
       }
+    },
+    applyAutoBoundary (): void {
+      if (!this.kit) return
+      try {
+        this.kit.waterEdit.setAutoBoundary(!!this.autoBoundary)
+        this.tip = this.autoBoundary
+          ? '多边形湖泊：自动取绘制点周边点做边界平滑插值并外扩（贴地厚度水体）'
+          : '多边形湖泊：严格按手绘顶点生成水域（不自动平滑 / 不外扩；贴地厚度水体）'
+      } catch (err) {
+        this.error = String((err as Error)?.message || err)
+      }
+    },
+    widthText (w: WaterBody): string {
+      if (w.type !== 'river' && w.type !== 'stream') return w.area ? `手绘边界 ${w.area.length} 点` : '平面湖泊'
+      const widths = (w.path ?? []).map((p) => p.width).filter((v): v is number => typeof v === 'number')
+      if (widths.length) {
+        const min = Math.min(...widths)
+        const max = Math.max(...widths)
+        return min === max ? `宽 ${min} m` : `宽 ${min}–${max} m`
+      }
+      return `宽 ${w.width ?? '-'} m`
+    },
+    async toggleDrawPath (): Promise<void> {
+      if (!this.kit) return
+      if (!this.drawingPath) {
+        this.drawingPath = true
+        this.placing = false
+        this.drawingPolygon = false
+        this.draftCount = 0
+        this.kit.waterEdit.setTool({ mode: 'drawPath', type: 'river', width: Number(this.toolWidth) })
+        this.tip = '手绘河流：左键依次落点（拖动宽度滑杆可让后落点变宽/变窄），右键或点「完成手绘河流」结束（≥2 点），Backspace 撤销上一点'
+        return
+      }
+      this.drawingPath = false
+      const draft = this.kit.waterEdit.getDraftPath().length
+      try {
+        if (draft >= 2) {
+          // 点按钮结束 = 把当前草稿真正生成为河流（不再直接丢弃草稿导致“画完就没了”）
+          await this.kit.waterEdit.finishDraftPath()
+        } else {
+          this.kit.waterEdit.cancelDraftPath()
+          this.tip = '草稿不足 2 个点，已取消'
+        }
+      } catch (err) {
+        this.error = '生成河流失败：' + String((err as Error)?.message || err)
+      }
+      // 结束绘制：退出工具并收起控制点；之后点击水体列表项可再次进入编辑
+      this.kit.waterEdit.setTool({ mode: 'none' })
+      this.kit.waterEdit.clearWaterSelection()
+      this.draftCount = 0
+      this.refresh()
+    },
+    async toggleDrawPolygon (): Promise<void> {
+      if (!this.kit) return
+      if (!this.drawingPolygon) {
+        this.drawingPolygon = true
+        this.placing = false
+        this.drawingPath = false
+        this.draftCount = 0
+        this.kit.waterEdit.setTool({ mode: 'drawPolygon', type: 'lake', level: null })
+        this.tip = '手绘多边形湖泊：左键依次落点，右键或点「完成多边形湖泊」闭合（≥3 点），Backspace 撤销上一点'
+        return
+      }
+      this.drawingPolygon = false
+      const draft = this.kit.waterEdit.getDraftPolygon().length
+      try {
+        if (draft >= 3) {
+          // 点按钮结束 = 把当前草稿真正生成为多边形湖泊，不再直接丢弃
+          await this.kit.waterEdit.finishDraftPolygon()
+        } else {
+          this.kit.waterEdit.cancelDraftPolygon()
+          this.tip = '草稿不足 3 个点，已取消'
+        }
+      } catch (err) {
+        this.error = '生成多边形湖泊失败：' + String((err as Error)?.message || err)
+      }
+      // 结束绘制：退出工具并收起控制点；之后点击水体列表项可再次进入编辑
+      this.kit.waterEdit.setTool({ mode: 'none' })
+      this.kit.waterEdit.clearWaterSelection()
+      this.draftCount = 0
+      this.refresh()
     },
     refresh (): void {
       if (!this.kit) return
-      if (this.kit.waterEdit.isToolEnabled()) this.draftCount = this.kit.waterEdit.getDraftPath().length
+      // 按钮高亮 / 草稿计数以库侧实际工具状态为准（右键结束后库会退出绘制态）
+      const mode = this.kit.waterEdit.getTool().mode
+      this.drawingPath = mode === 'drawPath'
+      this.drawingPolygon = mode === 'drawPolygon'
+      this.placing = mode === 'place'
+      this.draftCount = this.currentDraftCount()
       // 多 scope 下每个 scope 的水体 id 各自从 w-1 开始：列表项携带 scopeId 以区分定位
       const list: Array<WaterBody & { scopeId: string }> = []
       for (const scope of this.kit.waterEdit.listScopes()) {
@@ -263,17 +429,19 @@ export default defineComponent({
         }
       }
       this.waters = list
-      if (this.selectedId && !this.waters.some((w) => w.id === this.selectedId && w.scopeId === this.selectedScopeId)) {
+      // 选中态由库侧同步：绘制结束 / 右键退出后库会取消选中并隐藏控制点
+      const sel = this.kit.waterEdit.getSelectedWater()
+      if (sel && this.waters.some((w) => w.id === sel.bodyId && w.scopeId === sel.scopeId)) {
+        if (sel.bodyId !== this.selectedId || sel.scopeId !== this.selectedScopeId) {
+          this.applySelectionView(sel.scopeId, sel.bodyId)
+        }
+      } else if (this.selectedId || this.selectedScopeId) {
         this.selectedId = null
         this.selectedScopeId = null
       }
-      if (!this.selectedId && this.waters.length) {
-        const last = this.waters[this.waters.length - 1]
-        this.selectWater(last.scopeId, last.id)
-      }
       this.statsText = JSON.stringify(this.kit.waterEdit.getWaterPerfStats(), null, 2)
     },
-    selectWater (scopeId: string, id: string): void {
+    applySelectionView (scopeId: string, id: string): void {
       this.selectedScopeId = scopeId
       this.selectedId = id
       const w = this.waters.find((item) => item.id === id && item.scopeId === scopeId)
@@ -281,6 +449,17 @@ export default defineComponent({
         this.levelValue = Number(w.level.toFixed(1))
         this.levelMin = Math.floor(w.level - 50)
         this.levelMax = Math.ceil(w.level + 50)
+      }
+    },
+    selectWater (scopeId: string, id: string): void {
+      this.applySelectionView(scopeId, id)
+      if (this.kit) {
+        try {
+          // 同步库侧选中态：河流节点 / 多边形湖岸顶点显示可拖拽控制点
+          this.kit.waterEdit.selectWater(id, scopeId)
+        } catch (err) {
+          this.error = String((err as Error)?.message || err)
+        }
       }
     },
     onSelectChange (evt: Event): void {
@@ -294,6 +473,7 @@ export default defineComponent({
       this.placing = !this.placing
       if (this.placing) {
         this.drawingPath = false
+        this.drawingPolygon = false
         this.kit.waterEdit.setTool({ mode: 'place', type: 'lake', radius: 60, level: null })
         this.tip = '落笔已开启：左键点击地图放置湖泊（右键转视角）'
       } else {
@@ -379,6 +559,35 @@ export default defineComponent({
           this.error = ''
         } catch (err) {
           this.error = '导入失败：' + String((err as Error)?.message || err)
+        }
+        input.value = ''
+      }
+      reader.readAsText(file)
+    },
+    exportGeoJSONFile (): void {
+      if (!this.kit) return
+      const collection = this.kit.waterEdit.exportGeoJSON()
+      const blob = new Blob([JSON.stringify(collection, null, 2)], { type: 'application/geo+json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `water-${Date.now()}.geojson`
+      a.click()
+      URL.revokeObjectURL(url)
+      this.tip = `已导出 GeoJSON：${collection.features.length} 个水体（河流 LineString / 湖泊 Polygon）`
+    },
+    onImportGeoJSONFile (evt: Event): void {
+      const input = evt.target as HTMLInputElement
+      const file = input.files && input.files[0]
+      if (!file || !this.kit) return
+      const reader = new FileReader()
+      reader.onload = async () => {
+        try {
+          const bodies = await this.kit!.waterEdit.addWaterFromGeoJSON(String(reader.result || ''), { width: this.toolWidth })
+          this.tip = `GeoJSON 导入成功：新建 ${bodies.length} 个水体`
+          this.error = ''
+        } catch (err) {
+          this.error = '导入 GeoJSON 失败：' + String((err as Error)?.message || err)
         }
         input.value = ''
       }
@@ -484,6 +693,11 @@ export default defineComponent({
 .water-item .meta {
   color: #9fb3c8;
   flex: 1;
+}
+.edit-hint {
+  margin-bottom: 6px;
+  color: #ffd166;
+  line-height: 1.4;
 }
 .link {
   background: none;

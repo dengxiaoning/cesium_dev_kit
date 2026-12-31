@@ -73,6 +73,7 @@ export {
   extractShoreline,
   normalizePathNodes,
   pathLengthMeters,
+  pathMaxWidth,
   interpolatePathLevel,
   enforcePathLevelMonotonic,
   resamplePath,
@@ -81,6 +82,9 @@ export {
   nearestPathPoint,
   waterStats,
   sampleWaterAmount,
+  polygonMaskAt,
+  geojsonToWaterSpecs,
+  waterBodyToGeoJSONFeature,
   validateWaterBody,
   bodyToSnapshot,
   bodyFromSnapshot,
@@ -116,5 +120,11 @@ export type {
   ShorelineResult,
   WaterRibbon,
   WaterRibbonVertex,
-  WaterStats
+  WaterStats,
+  WaterGeoJSONPosition,
+  WaterGeoJSONSpec,
+  WaterGeoJSONImportOptions,
+  WaterGeoJSONExportOptions,
+  WaterGeoJSONFeature,
+  WaterGeoJSONFeatureCollection
 } from '../libs/water/waterCore'

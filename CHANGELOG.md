@@ -6,6 +6,30 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.18.0 - 2026-12-31
+
+### 新增 / 变更（Added / Changed）
+
+- 水域编辑支持 GeoJSON 双向互通与河流高程拾取：
+  
+  - 新增 `waterEdit.addWaterFromGeoJSON(geojson, options)` 与 `terrainWater.addWaterFromGeoJSON`：支持 `FeatureCollection` / `Feature` / 裸几何 / `GeometryCollection` 与 JSON 字符串，`Polygon` / `MultiPolygon` → 多边形湖泊，`LineString` / `MultiLineString` → 河流 / 溪流；`properties.type`、`width`、`nodeWidths`、`level`、`params` 透传；导入原子回滚。
+  - 新增 `waterEdit.exportGeoJSON()` 与 `terrainWater.exportGeoJSON`：河流导出 `LineString`（`[lng, lat, level]` + `nodeWidths`），多边形湖导出闭合 `Polygon`，落笔湖按地形与水位提取实际水面轮廓（取不到退回圆形）。
+  - 新增纯函数 `geojsonToWaterSpecs` / `waterBodyToGeoJSONFeature`（从 `water-edit` 与 `terrain` 子路径导出）。
+  - 河流高程拾取：手绘 `finishDraftPath` 保留落点时拾取的地表高程（+ 岸顶余量）作为水位并按沿程非递增压平；2D GeoJSON 河道逐点调用新增的 `sampleWaterTerrainHeights` / `waterEdit.sampleGroundElevation(lng, lat)` 采样地形高程，带地形或地形编辑区域不再被地形遮挡。
+  - 水域示例页新增「导入 GeoJSON / 导出 GeoJSON」按钮；`guides/water.zh.md` / `water.en.md` 成对补充说明。
+- 水域编辑：新增可变宽河流与多边形湖泊绘制。
+  
+  - 河流/溪流节点可带本地宽度 `width`（`WaterPathNode.width`），沿中心线线性插值，渲染、统计、`sampleWaterAmount` 判定与包围盒都按本地宽度计算；快照路径节点支持 `[lng, lat, level, width]` 4 元组。
+  - 静态水体传 `area` 时生成多边形湖区统一水体几何（水平顶面 + 贴地渐隐裙边，带真实厚度、底部略嵌入地形；同一几何 / mesh / 材质），`setWaterArea` 修改后立即按新轮廓渲染。
+  - 新增 `autoBoundary` 配置（`WaterEditOptions` 默认值 / `addWater` 与 GeoJSON 导入单次覆盖 / `setAutoBoundary()` 运行时修改 / 快照保留）：默认 `true` 沿用户手绘直边等距插值加密（保留直边与拐角、不做径向放大），再沿外法线向外探测当前水位等高线，让水面边缘顺着周边山体 / 坑堤轮廓收成自然弧线（探测范围随绘制范围自适应，探测点不参与自动水位计算）；`false` 严格按用户绘制顶点制作水域。
+  - `setTool` 新增 `drawPolygon` 手绘多边形湖泊工具；新增 `finishDraftPolygon` / `cancelDraftPolygon` / `undoDraftPolygonNode` / `getDraftPolygon`。
+  - `drawPath` 手绘河流时每个落点记录当时的工具宽度，拖动宽度后再落点即可画出宽窄不一的河道。
+  - 修复：已有小河流 scope 放不下新画的更大湖面时，把湖面错误挂到旧 scope 被裁切而“绘制后不见了”；现在按完整湖岸轮廓匹配 scope，放不下自动新建，并为 scope 预留编辑余量。
+  - 新增完成态控制点编辑 `selectWater` / `clearWaterSelection` / `getSelectedWater` / `setHandlesVisible`：河流显示中心线节点控制点、多边形湖泊显示湖岸顶点控制点，拖拽实时更新几何并按地形重算河流水位（`/tools/water` 示例页绘制完成后自动选中并显示可拖拽控制点）。
+  - 绘制态 / 完成态编辑右键结束：右键完成绘制或调整控制点后自动退出绘制工具、取消选中并收起控制点，点击水体列表项可重新进入编辑；新增 `select` 变更事件。
+  - 河流 ribbon 贴地：节点水位接近地面时按每个顶点采样高度格网地面并抬 0.5 m 贴合坡面 / 沟谷，避免控制点之间线性插值导致河道悬空；显式高出地面的河道（如抬高水位）仍保留原水位。
+  - 多边形湖泊贴合坑堤且无缺口黑边：新增 `refineWaterPolygon` 对用户手绘边界做边级线性插值加密（保留直边与拐角、不切角磨圆、不向外扩半径），`autoBoundary=false` 时关闭；自动水位对实际生效湖岸取地表高程的 75% 分位（排除单个最高离群点）+ 0.25m，兼顾蓄水面高度与四周贴边；重写 `triangulatePolygon` 先剔除重采样共线中间点并带容差耳切，修复凹多边形缺口；顶面保持水平水面，湖岸裙边向下贴到当地地形（底部嵌入 0.35m，水色透明渐隐、无深色湿岸缘/亮边），顶面与裙边在同一份几何内组成一个整体，不是悬空薄片、不是垂直立方体壁、也不是分开的上下两层；调水位时重建几何保证裙边持续贴地。
+
 ## 1.17.1 - 2026-12-30
 
 ### 修复（Fixed）

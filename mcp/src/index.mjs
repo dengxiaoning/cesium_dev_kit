@@ -96,7 +96,14 @@ const FEATURE_ALIASES = [
   [/切换路线|车辆路线|多段路线|route/i, ['setvehicleroute', 'getvehicleroute']],
   [/混合贴地|部分贴模型|贴地过渡|mixed/i, ['mixed', 'setpointclamp', 'getclampsamples']],
   [/贴模型|贴合模型|模型表面|模型高程/i, ['setmodelheightprovider', 'setsurfacepicker', 'model']],
-  [/控制点|切线/i, ['setpointcurve', 'setpointclamp', 'setactivepoint']]
+  [/控制点|切线/i, ['setpointcurve', 'setpointclamp', 'setactivepoint']],
+  [/水域.*(控制点|拖拽|编辑)|(湖泊|河流|水体).*(控制点|拖拽|编辑)|湖岸/i, ['selectwater', 'clearwaterselection', 'sethandlesvisible', 'getselectedwater', 'setwaterpath', 'setwaterarea']],
+  [/多边形湖泊|多边形河流|手绘多边形|drawPolygon/i, ['drawpolygon', 'finishdraftpolygon', 'setwaterarea', 'selectwater']],
+  [/自动边界|周边点|平滑外扩|插值加密|局部贴合|水位等高线|贴边取点|边界平滑|autoBoundary/i, ['setautoboundary', 'addwater', 'setwaterarea']],
+  [/贴地.*(厚度|水面)|(多边形|湖泊|水域).*(贴地|厚度|裙边|整体|水平面)|水面.*(水平|平整)|水域.*深度/i, ['setautoboundary', 'addwater', 'setwaterarea']],
+  [/变宽|宽窄|手绘河流|drawPath/i, ['drawpath', 'finishdraftpath', 'setwaterpath']],
+  [/GeoJSON|geojson/i, ['addwaterfromgeojson', 'exportgeojson']],
+  [/水域.*(贴地|高程)|河流.*(贴地|高程)|湖泊.*(贴地|高程)|水位.*(高程|遮挡)|地形遮挡/i, ['samplegroundelevation', 'addwaterfromgeojson']]
 ]
 
 function expandQuery(query) {
@@ -202,14 +209,14 @@ function exampleMarkdown(index, name) {
   ].join('\n')
 }
 
-const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.7.1' })
+const server = new McpServer({ name: 'cesium-dev-kit-mcp', version: '0.8.0' })
 
 server.registerTool(
   'search',
   {
     title: '搜索 API / 示例',
     description:
-      '按关键词搜索 cesium_dev_kit 的类、方法和示例。输入如「雷达扫描」「画多边形」「createPolygonGraphics」「水域绘制」「手绘河流」「WaterEdit」「TerrainWater」，' +
+      '按关键词搜索 cesium_dev_kit 的类、方法和示例。输入如「雷达扫描」「画多边形」「createPolygonGraphics」「水域绘制」「手绘河流」「变宽河流」「多边形湖泊」「自动边界」「局部贴合」「贴地厚度」「GeoJSON 导入导出」「控制点编辑」「WaterEdit」「TerrainWater」，' +
       '道路插件可搜「道路融合」「取消融合」「斜边融合」「连续融合」「mergeRoad」「unmergeRoad」「岔路口」「切换路线」「贴模型」「混合贴地」「getClampSamples」。',
     inputSchema: {
       query: z.string().describe('搜索关键词'),
@@ -236,7 +243,8 @@ server.registerTool(
     description:
       '获取某个类的完整文档：方法签名、参数表、返回值和示例。类名如 Graphics、Analysis、Road、TerrainEdit、WaterEdit、TerrainWater、Earthwork、Tiles、Video、TwinScene、Perf。' +
       'Road 文档包含道路融合 / 取消融合 / 多次融合（beginMerge / mergeRoad / unmergeRoad / getFusions / getJunctions）、' +
-      '贴模型与混合贴地（setSurface / setPointClamp / getClampSamples / setModelHeightProvider）、岔路口车辆路线（setVehicleRoute / getVehicleRoute）。',
+      '贴模型与混合贴地（setSurface / setPointClamp / getClampSamples / setModelHeightProvider）、岔路口车辆路线（setVehicleRoute / getVehicleRoute）。' +
+      'WaterEdit 文档包含多边形湖泊（水平水面 + 贴地渐隐裙边厚度、自动水位取湖岸地表 75% 分位 + 0.25m）、自动边界配置（setAutoBoundary / WaterAddOptions.autoBoundary：沿直边插值加密并向外探测当前水位等高线贴合山体轮廓，探测点不参与水位取点）、控制点编辑与 GeoJSON 导入导出。',
     inputSchema: {
       name: z.string().describe('类名，如 Graphics / Analysis / Road / TerrainEdit / WaterEdit / TerrainWater / Earthwork / Tiles / Video / TwinScene / Perf')
     }
@@ -322,6 +330,29 @@ server.registerTool(
       '// 岔路口车辆路线：按顺序经过的道路段，决定走主干还是支路',
       "road.setVehicleRoute(bindingId, [{ roadId: hostRoadId }, { roadId: branchRoadId }])",
       'road.getClampSamples(roadId)                       // 混合贴地逐点来源诊断',
+      '```',
+      '',
+      '## 水域插件（WaterEdit）常用能力',
+      '',
+      '```ts',
+      '// 变宽河流：节点可带 width（m），未给的节点沿用 body.width',
+      "await water.addWater({ type: 'river', width: 14, path: [{ lng: 117.1, lat: 36.25, width: 8 }, { lng: 117.11, lat: 36.252, width: 26 }] })",
+      '// 多边形湖泊：单个水体 = 水平水面 + 贴地渐隐裙边（有厚度，整体融合）；默认沿手绘直边插值加密并向外探测当前水位等高线贴合山体轮廓（探测范围自适应、不做径向放大），自动水位取湖岸 75% 分位 + 0.25m（探测点不参与取点）',
+      "water.setTool({ mode: 'drawPolygon', type: 'lake', level: null }) // 左键落点，右键闭合",
+      "const lake = await water.addWater({ type: 'lake', area: [[117.1, 36.25], [117.105, 36.25], [117.104, 36.254]] })",
+      '// 关闭自动边界：严格按手绘顶点制作水域；可全局设置，也可在 addWater / GeoJSON 导入时单次覆盖',
+      'water.setAutoBoundary(false)',
+      "await water.addWater({ type: 'lake', area: [[117.1, 36.25], [117.105, 36.25], [117.104, 36.254]], autoBoundary: false })",
+      '// 调水位后多边形湖泊会重建“水平水面 + 贴地裙边”统一几何，裙边重新贴地',
+      'water.setWaterLevel(lake.id, lake.level + 1.5)',
+      '// 完成态控制点编辑：选中后拖拽节点 / 湖岸顶点修正位置（右键结束编辑并隐藏控制点）',
+      'water.selectWater(lake.id, water.getActiveScope())',
+      'water.setHandlesVisible(true); water.clearWaterSelection()',
+      '// GeoJSON 批量导入导出（2D 河道节点会自动按地形拾取高程）',
+      'const bodies = await water.addWaterFromGeoJSON(featureCollection)',
+      'const geojson = water.exportGeoJSON()',
+      '// 单独查询经纬度地表高程（m）；无地形返回 null',
+      'const ground = water.sampleGroundElevation(117.1, 36.25)',
       '```',
       '',
       `在线 Demo：${index.demo}`,

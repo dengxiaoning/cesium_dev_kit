@@ -380,5 +380,6 @@ export type {
   WaterScopeMeta,
   WaterPerfStats,
   WaterGridRect,
+  WaterGeoJSONAddOptions,
   TerrainWaterSnapshot
 } from './libs/WaterEdit'

@@ -61,6 +61,7 @@ export type {
   WaterEditEventKind,
   WaterEditInstance,
   WaterEditModuleOptions,
+  WaterGeoJSONAddOptions,
   WaterPathDraftNode,
   WaterResourceCounts,
   WaterScopeOptions,
@@ -101,7 +102,11 @@ export {
   validateWaterEditSnapshot,
   validateTerrainWaterSnapshot,
   encodeFloat32Base64,
-  decodeFloat32Base64
+  decodeFloat32Base64,
+  polygonMaskAt,
+  pathMaxWidth,
+  geojsonToWaterSpecs,
+  waterBodyToGeoJSONFeature
 } from '../libs/water/waterCore'
 export type {
   TerrainBounds,
@@ -123,6 +128,12 @@ export type {
   WaterRendererStats,
   WaterPerfStats,
   WaterPathNode,
+  WaterGeoJSONPosition,
+  WaterGeoJSONSpec,
+  WaterGeoJSONImportOptions,
+  WaterGeoJSONExportOptions,
+  WaterGeoJSONFeature,
+  WaterGeoJSONFeatureCollection,
   TerrainWaterSnapshot,
   TerrainWaterBodySnapshot,
   WaterTypeDef,
