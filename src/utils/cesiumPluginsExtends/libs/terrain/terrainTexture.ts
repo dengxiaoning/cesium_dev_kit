@@ -27,6 +27,12 @@ export interface TerrainTextureOptions {
   maxTiles?: number
   /** 整张烘焙的时间预算（毫秒），到点后不再等剩余瓦片，带着已有结果返回，默认 60000 */
   timeoutMs?: number
+  /** 瓦片并发数（1~16），默认 8 */
+  concurrency?: number
+  /** 每张瓦片第一遍的重试次数（1~6），默认 2 */
+  tileRetries?: number
+  /** 单张瓦片的等待上限（毫秒），默认 10000 */
+  tileTimeoutMs?: number
   /**
    * 取消探针：返回 true 时立刻停止再发新瓦片请求，整张烘焙返回 null。
    * 切区 / 重建区域 / 新的贴图请求到来时旧的一路必须让路，否则多块区域的
@@ -389,7 +395,8 @@ export async function buildImageryTexture(
   // 就永远不返回，整个编辑区一辈子停在顶点色。
   // 限流/海外节点下实测单张瓦片经常 6~8s 才回来：超时设 5s 会在并发拉满时
   // 一批全超时、触发「整层放弃」（ok=0 → 整张贴图作废，区域切回来一直没贴图）。
-  const TILE_TIMEOUT = 10000
+  const TILE_TIMEOUT = clamp(Math.round(options.tileTimeoutMs ?? 10000), 1000, 60000)
+  const tileRetries = clamp(Math.round(options.tileRetries ?? 2), 1, 6)
   const budgetMs = Math.max(1500, options.timeoutMs ?? 60000)
   const deadline = Date.now() + budgetMs
   const cancelled = () => {
@@ -467,7 +474,7 @@ export async function buildImageryTexture(
   // 实测：Ion 单张瓦片常常要 5~8s（海外节点 + 限流），4 并发 × 4 次重试会把
   // 一次烘焙拖到 1~4 分钟，编辑区在这段时间里只能退回顶点色。这里保持 8 并发 +
   // 2 次重试，宁可留一两张缺口（由低一级瓦片补），也要让贴图在十几秒内出现。
-  const concurrency = 8
+  const concurrency = clamp(Math.round(options.concurrency ?? 8), 1, 16)
 
   const cachedImage = (cache: any, x: number, y: number, lv: number) => {
     if (!cache) return null
@@ -796,9 +803,9 @@ export async function buildImageryTexture(
     }
     dbg.level = level
     dbg.tasks = tasks.length
-    // 第一遍：8 并发，快速把绝大多数瓦片拿下来
+    // 第一遍：按配置的并发数（默认 8），快速把绝大多数瓦片拿下来
     await Promise.all(
-      Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker(2))
+      Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker(tileRetries))
     )
     if (cancelled()) return { ok: 0, bad: 0, level, skipped: true }
     // 到点还没轮到的瓦片也算失败（缺口），不阻塞返回

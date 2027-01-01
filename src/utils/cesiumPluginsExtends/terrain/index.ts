@@ -41,6 +41,15 @@ export type {
   TerrainTemplateOptions
 } from '../libs/terrain/terrainTemplates'
 
+/** 地表贴图烘焙结果的持久化缓存：IndexedDB 内置实现与钩子类型（配合 TerrainEdit 的 `textureBake.cache`） */
+export { createIndexedDBTextureCache, canvasToBlob } from '../libs/terrain/terrainTextureCache'
+export type {
+  TerrainTextureCacheProvider,
+  TerrainTextureCacheEntry,
+  TerrainTextureCacheContext,
+  IndexedDBTextureCacheOptions
+} from '../libs/terrain/terrainTextureCache'
+
 /**
  * 水域纯核心（M0）：校验、序列化、洪泛、岸线、统计、ribbon 几何。
  * 无 Cesium / Three 依赖，可从 `cesium_dev_kit/terrain` 直接引入做离线计算；

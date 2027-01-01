@@ -165,7 +165,9 @@ export function packHeights(
 export function unpackHeights(polygon: TerrainLngLat[], payload: TerrainHeightsPayload): TerrainGrid {
   if (!payload || typeof payload !== 'object') throw new Error('缺少高度场数据')
   const segments = Number(payload.segments)
-  if (!Number.isFinite(segments) || segments < 8 || segments > 256) {
+  // 上限与 importHeightField / setArea 对齐（1024）：早先这里卡在 256，
+  // 格网超过 256 段的工程没法走公开的 importData 恢复，只能去碰内部接口
+  if (!Number.isFinite(segments) || segments < 8 || segments > 1024) {
     throw new Error(`格网分段非法：${payload.segments}`)
   }
   const grid = buildTerrainGrid(polygon, {

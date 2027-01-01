@@ -115,6 +115,9 @@ vite.config.ts           Cesium 静态资源接入
 | 加 3D Tiles 模型 | `kit.tiles.add('tileset.json', { flyTo: true })`，再见 `layer.setStyle(...)` |
 | 换业务图层 | 替换 `buildPark`，返回具名 `CustomDataSource` |
 | 加标注 / 分析 | `kit.annotation` / `kit.analysis`，它们产生的节点会自动进场景文档 |
+| 加道路 | `kit.road`（见 [道路指南](./road.zh.md)） |
+| 加湖泊 / 河流 | `kit.waterEdit`（见 [水域指南](./water.zh.md)），需三维融合时安装 `three` 并调用 `kit.threeJs.initThree()` |
+| 改地形 / 算土方 | `kit.terrainEdit` / `kit.earthwork`（见 [地形编辑指南](./terrain-editing.zh.md)） |
 | 排查卡顿 | `?perf` 打开浮层，或 `kit.perf.report()` 拿结论 |
 
 ---

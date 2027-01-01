@@ -37,6 +37,10 @@ node packages/create-twin-app/bin/index.mjs ../my-park --template vue-ts
 | `vanilla-ts` | 无框架，index.html + 一个 main.ts，最少文件 |
 
 两个模板共用同一份 `src/twin/` 场景代码：`imagery.ts`（底图）、`park.ts`（园区内容）、`scene.ts`（装配顺序 + 存档）。
+生成项目的 `cesium_dev_kit` 依赖默认锁定 `^1.18.0`，直接包含库近期能力：道路（`kit.road` / `cesium_dev_kit/road`）、
+水域编辑（`kit.waterEdit` / `kit.terrainWater`）、地形编辑（`kit.terrainEdit` / `cesium_dev_kit/terrain-edit`）、
+土方（`kit.earthwork` / `cesium_dev_kit/earthwork`）、3D Tiles（`kit.tiles`）、场景文档（`kit.twinScene`）与性能体检（`kit.perf`）。
+模板自身只保留零模型、零 token 的园区示例，新模块的用法见根仓库 `guides/`。
 
 ## 设计取舍
 

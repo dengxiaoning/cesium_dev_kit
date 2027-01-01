@@ -58,6 +58,21 @@ kit.twinScene.load('park') // 2. 还原相机、显隐、透明度、样式
   这个约定即可，场景文档靠名字识别图层。
 - **性能排查**：地址后加 `?perf`，或点面板上的性能浮层按钮。
 
+## 库里的其他能力
+
+当前模板依赖 `cesium_dev_kit ^1.18.0`，道路、水域、地形、土方等能力都挂在 `kit` 上，子路径可按需单独引入：
+
+| 能力 | kit 模块 / 子路径 |
+| --- | --- |
+| 道路绘制、贴地、车辆路线与融合 | `kit.road` / `cesium_dev_kit/road` |
+| 静态湖泊、河流与 GeoJSON 导入导出 | `kit.waterEdit` / `cesium_dev_kit/water-edit` |
+| 地形编辑（整平 / 平滑 / 抬升 / 下沉） | `kit.terrainEdit` / `cesium_dev_kit/terrain-edit` |
+| 水域 + 多区域地形组合 | `kit.terrainWater` / `cesium_dev_kit/terrain` |
+| 土方计算与分层报表 | `kit.earthwork` / `cesium_dev_kit/earthwork` |
+| 3D Tiles 加载与样式 | `kit.tiles` / `cesium_dev_kit/tiles` |
+
+> 地形编辑、水域渲染与 Three.js 融合需要额外安装 `three` 并调用 `kit.threeJs.initThree()`。
+
 ## 更多
 
 - 场景文档：[guides/scene-document.zh.md](https://github.com/dengxiaoning/cesium_dev_kit/blob/main/guides/scene-document.zh.md)

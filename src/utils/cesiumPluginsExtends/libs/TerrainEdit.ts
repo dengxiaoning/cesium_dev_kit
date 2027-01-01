@@ -35,6 +35,11 @@ import { applyLowerStrokePath } from './terrain/brushes/lowerStroke'
 import { applyTerraceSmoothStrokePath } from './terrain/brushes/terraceSmoothStroke'
 import { applySmoothBrush } from './terrain/brushes/smoothBrush'
 import { buildImageryTexture, slopeDrapeOffset } from './terrain/terrainTexture'
+import type { TerrainTextureBounds, TerrainTextureResult } from './terrain/terrainTexture'
+import type {
+  TerrainTextureCacheProvider,
+  TerrainTextureCacheEntry
+} from './terrain/terrainTextureCache'
 import { buildEditMask, simplifyClipRing } from './terrain/terrainEditMask'
 import { rayMarchStep } from './terrain/terrainPick'
 import { createRenderedHeightSampler } from './terrain/renderedTerrainHeight'
@@ -72,6 +77,13 @@ export type { TerrainHeightsPayload }
 export type { HeightField }
 /** 地形模板（`applyTemplate()` 的参数类型） */
 export type { TerrainTemplateType, TerrainTemplateOptions } from './terrain/terrainTemplates'
+export type {
+  TerrainTextureCacheProvider,
+  TerrainTextureCacheEntry,
+  TerrainTextureCacheContext,
+  IndexedDBTextureCacheOptions
+} from './terrain/terrainTextureCache'
+export type { TerrainTextureBounds, TerrainTextureResult } from './terrain/terrainTexture'
 /** 地形计划（`runPlan()` 的参数类型），外部可只依赖这几个类型拼命令单 */
 export type { TerrainPlan, TerrainPlanStep, TerrainPlanOp, TerrainPlanPosition } from './terrain/terrainPlan'
 /** 一块地形编辑区（`listRegions()` 的完整记录，含高度场） */
@@ -1172,6 +1184,73 @@ export interface TerrainRegionsChangeEvent {
 
 export type TerrainRegionsChangeHandler = (event: TerrainRegionsChangeEvent) => void
 
+/**
+ * 单档地表贴图烘焙参数。
+ *
+ * 所有字段都可省略：省略的字段沿用该档默认值；数值单位与 `buildImageryTexture()` 一致。
+ * - `maxSize`：纹理长边像素上限（256~4096）
+ * - `maxTiles`：最多取多少张瓦片（超出自动降一级）
+ * - `metersPerPixel`：目标地面分辨率（米/像素），决定选哪一级瓦片
+ * - `timeoutMs`：整档烘焙的时间预算（毫秒）
+ * - `concurrency`：瓦片并发数（1~16，默认 8）
+ * - `retries`：单张瓦片第一遍重试次数（1~6，默认 2）
+ */
+export interface TerrainTextureBakePreset {
+  maxSize?: number
+  maxTiles?: number
+  metersPerPixel?: number
+  timeoutMs?: number
+  concurrency?: number
+  retries?: number
+}
+
+/**
+ * 地表贴图烘焙策略（`TerrainEdit` 模块选项 `textureBake` / `setTextureBakeOptions()`）。
+ *
+ * 默认是「快档 + 后台升清」两段式：先用低清同源影像把编辑区铺满（几秒内可见），
+ * 再在后台换成全分辨率。这里可以改两档的参数，也可以关掉其中一档：
+ *
+ * - `quick: null`：跳过快档，直接用升清档（或默认高清档）一次烘到位（单段式）；
+ * - `upgrade: null` / `false`：关掉后台升清，只烘快档一次；
+ * - `cache`：持久化缓存钩子（IndexedDB / 远端存储），命中已烘焙结果时不再发瓦片请求。
+ *
+ * @example
+ * // 只要一次烘焙、不要后台升清：快档参数直接用高分辨率
+ * const terrainEdit = kit.terrainEdit
+ * terrainEdit.setTextureBakeOptions({
+ *   quick: { maxSize: 4096, maxTiles: 1400, metersPerPixel: 0.26, timeoutMs: 60000 },
+ *   upgrade: null
+ * })
+ */
+export interface TerrainTextureBakeOptions {
+  /**
+   * 快档：先铺上去的低清同源贴图。
+   * 省略用默认值；传 `null` 表示跳过快档，直接用 `upgrade` 档（缺省用默认高清档）一次烘完。
+   */
+  quick?: TerrainTextureBakePreset | null
+  /** 后台升清档：省略用默认值；传 `null` 或 `false` 关闭后台升清（只烘快档一次） */
+  upgrade?: TerrainTextureBakePreset | false | null
+  /**
+   * 命中缓存、且缓存里只有快档（`complete: false`）时是否仍触发升清，默认 `true`。
+   *
+   * 缓存里已经是最终档（`complete: true`）时**永远不会**再触发升清；
+   * 传 `false` 则任何缓存命中都不再发请求（适合只想复用旧结果、不想再打影像服务的场景）。
+   */
+  upgradeOnCacheHit?: boolean
+  /** 持久化缓存钩子：宿主自己实现存取（IndexedDB / 远端存储），命中后跳过烘焙 */
+  cache?: TerrainTextureCacheProvider
+}
+
+/** `applyCachedTexture()` 的参数 */
+export interface TerrainTextureApplyCachedOptions {
+  /** 目标区域 id；缺省当前活动区域 */
+  regionId?: string
+  /** 是否把这份结果视为最终高清档（true 时后续不再触发升清）；缺省取 `entry.complete`，再缺省为 `true` */
+  complete?: boolean
+  /** 是否把这份结果写入已配置的持久化缓存（默认 `false`：外部已有这份数据） */
+  persist?: boolean
+}
+
 /** 创建地形编辑模块的参数 */
 export interface TerrainEditModuleOptions {
   /** 复用 kit 的 ThreeJs 实例（必填，且需先调用 initThree） */
@@ -1208,6 +1287,13 @@ export interface TerrainEditModuleOptions {
    * 需要把地名也烘进贴图时再传 `true`（要配合更严的并发限制使用）。
    */
   bakeAnnotationLayers?: boolean
+  /**
+   * 地表贴图的烘焙策略：快档 / 升清档参数、是否单段式、是否在缓存命中时升清、
+   * 以及可选的持久化缓存钩子（例如 `createIndexedDBTextureCache()`）。
+   *
+   * 不传就是原来的默认行为（2048 快档 + 4096 升清档、缓存命中不再重复升清）。
+   */
+  textureBake?: TerrainTextureBakeOptions
   /**
    * 编辑块整体下沉的距离（米），默认 `0`。
    *
@@ -1929,6 +2015,48 @@ export interface TerrainEditInstance {
   refreshTexture(): Promise<TerrainEditInstance>
 
   /**
+   * 修改地表贴图烘焙策略（快档 / 升清档参数、单段式开关、持久化缓存钩子）。
+   *
+   * 浅合并到已有配置上；对之后发起的贴图请求生效，需要立刻重烘时再调 `refreshTexture()`。
+   *
+   * @param options - 烘焙策略（只写要改的项即可）
+   * @example
+   * // 单段式：跳过 2048 快档，直接用 4096 烘一次
+   * terrainEdit.setTextureBakeOptions({
+   *   quick: null,
+   *   upgrade: { maxSize: 4096, maxTiles: 1400, metersPerPixel: 0.26, timeoutMs: 60000 }
+   * })
+   * // 只烘快档、不要后台升清
+   * terrainEdit.setTextureBakeOptions({ upgrade: null })
+   */
+  setTextureBakeOptions(options: TerrainTextureBakeOptions): TerrainEditInstance
+
+  /**
+   * 直接把一份已有的烘焙结果（缓存画布 / 持久化恢复的图片）套到区域上。
+   *
+   * 会先取消该区域在途的快档 / 升清请求（迟到结果不会再覆盖），然后原地换上贴图；
+   * 配合 `textureBake.cache` 钩子或宿主自己的 IndexedDB 缓存，可在页面重开 / 恢复地形后
+   * 零瓦片请求立刻出图。
+   *
+   * @param entry - 缓存条目：`canvas` 或 `blob` 至少给一样，可带 `bounds` / `level` / `tiles` / `missing` / `complete`
+   * @param options - 目标区域与是否视为最终档
+   * @returns 应用完成的 Promise（`blob` 需要解码成画布）
+   * @example
+   * await terrainEdit.applyCachedTexture({ canvas, bounds, level: 18, complete: true })
+   */
+  applyCachedTexture(
+    entry: TerrainTextureCacheEntry | TerrainTextureResult,
+    options?: TerrainTextureApplyCachedOptions
+  ): Promise<TerrainEditInstance>
+
+  /**
+   * 取消指定区域（缺省当前活动区域）在途的快档 / 升清请求，并丢弃迟到结果。
+   *
+   * @param regionId - 区域 id；传了同时取消该只读视图排队的快档 / 升清
+   */
+  cancelTextureBake(regionId?: string): TerrainEditInstance
+
+  /**
    * 释放全部资源（three 网格、绘制的实体、事件监听）。
    */
   dispose(): void
@@ -2008,6 +2136,10 @@ export function createTerrainEditModule() {
   const SEAM_SETTLE_MS = 320
   /** 停笔 / 拖拽停顿后多久补算法线与明暗烘焙：给拖拽一段连续手感，收笔再批量烘一次 */
   const SURFACE_SETTLE_MS = 140
+  /** 「范围 + 影像签名」内存烘焙缓存最多保留几块（每块画布 2048² 约 16MB，别无限攒） */
+  const MAX_BAKE_CACHE_ENTRIES = 6
+  /** 持久化缓存 load 的最长等待：宿主存储卡住时不能把整张贴图堵死，超时就当未命中继续烘 */
+  const PERSISTENT_CACHE_LOAD_TIMEOUT_MS = 4000
   /** 边界上每隔几个顶点采一次渲染高度，中间线性过渡（160 段的块约 220 次采样） */
   const SEAM_SAMPLE_STRIDE = 3
   /**
@@ -2193,6 +2325,12 @@ export function createTerrainEditModule() {
     // 只读视图的影像烘焙结果缓存（id → { key, result }）：非活动区域被笔刷改过之后
     // 只重烘几何、不重取瓦片，否则每收一笔都要再拉几十张影像瓦片。
     this._viewBakes = new Map()
+    // 按「范围 + 影像图层签名」索引的烘焙结果 LRU（与区域 id 无关）：
+    // 切区 / 撤销重做 / 套模板 / 恢复格网只要范围与影像没变，就能直接复用这张画布，
+    // 不再重新向影像服务要瓦片；`_viewBakes` 被清掉（例如 clear）也不影响这里。
+    this._bakeCache = new Map()
+    // 当前活动区域烘焙策略（`textureBake` 选项 / `setTextureBakeOptions()` 的运行时副本）
+    this._textureBakeOptions = { ...((this._options && this._options.textureBake) || {}) }
     // 非活动区域是否烘影像贴图（默认开，见 `staticViewTexture` 选项的说明）
     this._staticViewTexture = this._options.staticViewTexture !== false
     this._history = []
@@ -2262,6 +2400,8 @@ export function createTerrainEditModule() {
     // 默认关闭：纯地形编辑场景要的是绝对高程，不能被 LOD 拖着走。
     this._followVisible = false
     this._texture = null
+    // 当前 `_texture` 是否已经是最终档（升清完成 / 单段式烘完）：缓存命中时按它决定是否还要升清
+    this._textureComplete = false
     // 当前 `_texture` 实际烘到的经纬度范围（见 `_requestTexture`）。
     // 掩膜长出这个范围时必须补烘，否则盒外的 UV 会被 ClampToEdge 夹到边缘像素，
     // 贴图直接拉丝（`_ensureTextureCoversEdit`）。
@@ -2304,6 +2444,11 @@ export function createTerrainEditModule() {
     // 本帧 / 本笔改动过的格网矩形（行列范围）。拖动时只回写这一小块顶点，
     // 不再每帧扫 60 万顶点；收笔后也只重算这一块的法线 / 明暗。
     this._pendingRect = null
+    // 距离上一次掩膜刷新以来新增的改动矩形（顶点行列范围）。`_pendingRect` 在整笔
+    // 拖拽期间只增不减（用于高度回写 / 法线），直接拿它当掩膜的 dirty 会让每 90ms
+    // 的增量扫描都从落笔点重扫整条笔迹；这里每次掩膜刷新后清空，只把「这一拍新改的」
+    // 交给 buildEditMask。
+    this._maskDirtyRect = null
     // 最近一次落笔是否因为「落在可编辑区之外」被跳过（示例页据此提示）
     this._lastStrokeOutOfArea = false
     this._prevController = undefined
@@ -2871,6 +3016,7 @@ export function createTerrainEditModule() {
       this._cutSurface = record.view.cutSurface === true
       // 贴图按新范围重取：上一条记录烘的图对不上这块的经纬度范围
       this._texture = null
+      this._textureComplete = false
       this._textureBounds = null
       this._textureRefitKey = null
       if (this._textureRefitTimer) {
@@ -2914,6 +3060,7 @@ export function createTerrainEditModule() {
       this._areaInfo = null
       this._areaMode = false
       this._texture = null
+      this._textureComplete = false
       this._textureBounds = null
       this._textureRefitKey = null
       if (this._textureRefitTimer) {
@@ -4789,6 +4936,7 @@ export function createTerrainEditModule() {
       this._waterLevel = null
       // 范围变了，旧贴图（按旧包围盒裁的 UV）不能再用
       this._texture = null
+      this._textureComplete = false
       this._texturePending = false
       this._pendingToken = 0
       this._upgradeReq = null
@@ -5660,7 +5808,9 @@ export function createTerrainEditModule() {
         // 这块只读视图自己的手绘画布与遮罩（不与其他区域共用）
         patchCanvas: null,
         patchMaskCanvas: null,
-        patchMaskTexture: null
+        patchMaskTexture: null,
+        _upgradeDone: false,
+        _bakeCancelled: false
       }
       this._views.set(record.id, view)
       // 顶点色只是「贴图还没到」的临时底：影像烘好后换成真贴图，
@@ -5680,9 +5830,24 @@ export function createTerrainEditModule() {
       }
       if (this._useTexture && this._staticViewTexture) {
         if (baked && baked.key === bakeKey) {
-          this._applyStaticViewTexture(view, baked.result)
+          const bakedComplete = baked.complete === true
+          this._applyStaticViewTexture(view, baked.result, bakedComplete, false)
+          view._upgradeDone = bakedComplete || !this._resolveTextureBake(grid.bounds).upgrade
+          if (!view._upgradeDone) this._queueStaticUpgrade(record.id)
         } else {
-          this._queueStaticViewTexture(record.id)
+          // `_viewBakes` 里没有（例如 clear 后恢复到同一范围）：查「范围 + 影像签名」缓存，
+          // 命中就直接套上，连快档都不用重新烘
+          const memHit = this._lookupMemoryBake(
+            this._textureCacheKey(grid.bounds),
+            this._staticBakeKey(grid)
+          )
+          if (memHit) {
+            this._applyStaticViewTexture(view, memHit.result, memHit.complete, false)
+            view._upgradeDone = memHit.complete || !this._resolveTextureBake(grid.bounds).upgrade
+            if (!view._upgradeDone) this._queueStaticUpgrade(record.id)
+          } else {
+            this._queueStaticViewTexture(record.id)
+          }
         }
       }
       return this
@@ -5868,6 +6033,301 @@ export function createTerrainEditModule() {
       return [b.minLng, b.minLat, b.maxLng, b.maxLat].map((v: number) => Number(v).toFixed(6)).join(',')
     },
 
+    /** 取影像图层对应的 URL（缓存签名用） @private */
+    _imageryLayerUrl(this: TerrainEditInstance & Record<string, any>, provider: any): string {
+      const raw =
+        (provider && provider._resource && (provider._resource.url || provider._resource._url)) ||
+        (provider &&
+          provider._tileProvider &&
+          provider._tileProvider._resource &&
+          (provider._tileProvider._resource.url || provider._tileProvider._resource._url)) ||
+        (provider && (provider.url || provider._url)) ||
+        ''
+      return String(raw)
+    },
+
+    /** 当前可见烘焙图层的签名：图层切换后签名变化，旧缓存自然失效 @private */
+    _imagerySignature(this: TerrainEditInstance & Record<string, any>, list?: any[]): string {
+      const layers = Array.isArray(list) ? list : this._bakeLayers()
+      return layers
+        .map((l: any) => {
+          const p = (l && (l.imageryProvider || l.provider)) || l
+          const alpha = l && typeof l.alpha === 'number' ? l.alpha : 1
+          return `${this._imageryLayerUrl(p)}@${alpha}`
+        })
+        .join('|')
+    },
+
+    /** 烘焙缓存键：范围（6 位小数）+ 影像签名 @private */
+    _textureCacheKey(this: TerrainEditInstance & Record<string, any>, bounds: any, list?: any[]): string {
+      if (!bounds) return ''
+      const b = [bounds.minLng, bounds.minLat, bounds.maxLng, bounds.maxLat]
+        .map((v: number) => Number(v).toFixed(6))
+        .join(',')
+      return `${b}#${this._imagerySignature(list)}`
+    },
+
+    /**
+     * 解析当前生效的烘焙策略：默认仍是「2048 快档 + 按范围自适应的升清档」两段式。
+     * - `quick: null` → 单段式，直接用升清档（缺省用默认高清档）一次烘完；
+     * - `upgrade: null / false` → 只烘快档一次，不再升清；
+     * - 各档内部字段未写的沿用该档默认值。
+     * @private
+     */
+    _resolveTextureBake(this: TerrainEditInstance & Record<string, any>, bounds?: any) {
+      const raw: any = this._textureBakeOptions || {}
+      const b = bounds || (this._grid && this._grid.bounds) || null
+      let longSide = 2000
+      if (b) {
+        const centerLat = (b.minLat + b.maxLat) / 2
+        longSide = Math.max(
+          (b.maxLng - b.minLng) * 111319.49 * Math.cos((centerLat * Math.PI) / 180),
+          (b.maxLat - b.minLat) * 111319.49
+        )
+      }
+      const upgradeOff = raw.upgrade === false || raw.upgrade === null
+      const quickOff = raw.quick === null
+      const upgradeBase = {
+        maxSize: Math.min(4096, Math.max(512, Math.round(longSide / 0.45))),
+        maxTiles: 1400,
+        metersPerPixel: 0.26,
+        timeoutMs: 60000
+      }
+      const upgradePreset: any = upgradeOff
+        ? null
+        : { ...upgradeBase, ...(raw.upgrade && typeof raw.upgrade === 'object' ? raw.upgrade : {}) }
+      const quickBase = { maxSize: 2048, maxTiles: 220, metersPerPixel: 0.45, timeoutMs: 16000 }
+      let quickPreset: any = quickOff
+        ? null
+        : { ...quickBase, ...(raw.quick && typeof raw.quick === 'object' ? raw.quick : {}) }
+      let quickIsFinal = false
+      if (!quickPreset) {
+        // 跳过快档（单段式）：用升清档一次烘到位；升清档也关了就用默认高清档
+        quickPreset = upgradePreset ? { ...upgradePreset } : { ...upgradeBase }
+        quickIsFinal = true
+      }
+      if (!upgradePreset) quickIsFinal = true
+      return {
+        quick: quickPreset,
+        upgrade: upgradePreset,
+        quickIsFinal,
+        upgradeOnCacheHit: raw.upgradeOnCacheHit !== false,
+        cache: raw.cache && typeof raw.cache.load === 'function' ? raw.cache : null
+      }
+    },
+
+    /**
+     * 把一次烘焙结果记进「范围 + 影像签名」内存缓存（LRU），并按需写入持久化钩子。
+     * @private
+     */
+    _rememberBake(
+      this: TerrainEditInstance & Record<string, any>,
+      bounds: any,
+      result: any,
+      complete: boolean,
+      persist = false
+    ) {
+      if (!result || !bounds || !this._bakeCache) return this
+      const key = this._textureCacheKey(bounds)
+      const prev: any = this._bakeCache.get(key)
+      const nextComplete = complete === true
+      const px = (r: any) => (r && r.canvas ? (r.canvas.width || 0) * (r.canvas.height || 0) : 0)
+      const better =
+        !prev ||
+        (nextComplete && !prev.complete) ||
+        (nextComplete === prev.complete &&
+          ((result.level || 0) > ((prev.result && prev.result.level) || 0) ||
+            px(result) >= px(prev.result)))
+      if (better) {
+        // Map 保持插入顺序：删了重插让它成为最近使用
+        this._bakeCache.delete(key)
+        this._bakeCache.set(key, { key, result, complete: nextComplete, at: Date.now() })
+        while (this._bakeCache.size > MAX_BAKE_CACHE_ENTRIES) {
+          const oldest = this._bakeCache.keys().next()
+          if (oldest.done) break
+          this._bakeCache.delete(oldest.value)
+        }
+      }
+      if (persist) {
+        const provider = this._textureBakeOptions && this._textureBakeOptions.cache
+        if (provider && typeof provider.save === 'function') {
+          const b = {
+            minLng: bounds.minLng,
+            minLat: bounds.minLat,
+            maxLng: bounds.maxLng,
+            maxLat: bounds.maxLat
+          }
+          const entry: TerrainTextureCacheEntry = {
+            key,
+            bounds: b,
+            level: result.level || 0,
+            tiles: result.tiles || 0,
+            missing: result.missing || 0,
+            width: (result.canvas && result.canvas.width) || result.width || 0,
+            height: (result.canvas && result.canvas.height) || result.height || 0,
+            complete: nextComplete,
+            canvas: result.canvas,
+            createdAt: Date.now()
+          }
+          try {
+            void Promise.resolve(
+              provider.save(entry, { imagery: this._imagerySignature(), bounds: b })
+            ).catch(() => undefined)
+          } catch (e) {
+            /* 宿主钩子异常不影响贴图 */
+          }
+        }
+      }
+      return this
+    },
+
+    /** 内存缓存查询：先按「范围 + 影像签名」，再兼容旧的 `_viewBakes[regionId]` @private */
+    _lookupMemoryBake(this: TerrainEditInstance & Record<string, any>, cacheKey: string, boundsKey: string) {
+      const hit: any = this._bakeCache ? this._bakeCache.get(cacheKey) : null
+      if (hit && hit.result) return { result: hit.result, complete: hit.complete === true }
+      const legacy: any =
+        this._viewBakes && this._regionId ? this._viewBakes.get(this._regionId) : null
+      if (legacy && legacy.result && legacy.key === boundsKey) {
+        return { result: legacy.result, complete: legacy.complete === true }
+      }
+      return null
+    },
+
+    /** 判断两份经纬度范围是否一致 @private */
+    _boundsMatch(this: TerrainEditInstance & Record<string, any>, a: any, b: any): boolean {
+      if (!a || !b) return false
+      const span = Math.max(1e-9, b.maxLng - b.minLng, b.maxLat - b.minLat)
+      const tol = Math.max(1e-9, span * 1e-5)
+      return (
+        Math.abs(a.minLng - b.minLng) <= tol &&
+        Math.abs(a.minLat - b.minLat) <= tol &&
+        Math.abs(a.maxLng - b.maxLng) <= tol &&
+        Math.abs(a.maxLat - b.maxLat) <= tol
+      )
+    },
+
+    /** 把 Blob 图片解码成 Canvas（浏览器环境；拿不到 DOM 时返回 null） @private */
+    async _blobToCanvas(this: TerrainEditInstance & Record<string, any>, blob: Blob): Promise<any> {
+      if (!blob || typeof document === 'undefined') return null
+      try {
+        if (typeof createImageBitmap === 'function') {
+          const bitmap: any = await createImageBitmap(blob)
+          const w = bitmap.width || 0
+          const h = bitmap.height || 0
+          if (!w || !h) return null
+          const canvas = document.createElement('canvas')
+          canvas.width = w
+          canvas.height = h
+          const ctx = canvas.getContext('2d')
+          if (!ctx) return null
+          ctx.drawImage(bitmap, 0, 0)
+          if (bitmap.close) bitmap.close()
+          return canvas
+        }
+        const url = URL.createObjectURL(blob)
+        try {
+          const img: any = await new Promise((resolve, reject) => {
+            const im = new Image()
+            im.onload = () => resolve(im)
+            im.onerror = () => reject(new Error('图片解码失败'))
+            im.src = url
+          })
+          const w = img.naturalWidth || img.width || 0
+          const h = img.naturalHeight || img.height || 0
+          if (!w || !h) return null
+          const canvas = document.createElement('canvas')
+          canvas.width = w
+          canvas.height = h
+          const ctx = canvas.getContext('2d')
+          if (!ctx) return null
+          ctx.drawImage(img, 0, 0)
+          return canvas
+        } finally {
+          try {
+            URL.revokeObjectURL(url)
+          } catch (e) {
+            /* ignore */
+          }
+        }
+      } catch (e) {
+        return null
+      }
+    },
+
+    /**
+     * 规范化一份缓存条目（内存结果 / 持久化条目 / `applyCachedTexture()` 入参）
+     * → 内部 `TerrainTextureResult` + 是否最终档。
+     * @param defaultComplete - 条目里没写 `complete` 时的默认判定
+     * @private
+     */
+    async _hydrateCachedBake(
+      this: TerrainEditInstance & Record<string, any>,
+      raw: any,
+      bounds: any,
+      defaultComplete: boolean
+    ) {
+      if (!raw || typeof raw !== 'object') return null
+      const src: any =
+        raw.result && typeof raw.result === 'object' ? { ...raw.result, ...raw } : raw
+      let canvas: any = src.canvas || null
+      if (!canvas && src.blob) canvas = await this._blobToCanvas(src.blob)
+      if (!canvas) return null
+      const width = Number(canvas.width || src.width) || 0
+      const height = Number(canvas.height || src.height) || 0
+      if (!(width > 0) || !(height > 0)) return null
+      const b = src.bounds && typeof src.bounds === 'object' ? src.bounds : bounds
+      const dLng = b.maxLng - b.minLng
+      const dLat = b.maxLat - b.minLat
+      if (!(dLng > 0) || !(dLat > 0)) return null
+      const uv = (lng: number, lat: number): [number, number] => [
+        (lng - b.minLng) / dLng,
+        (lat - b.minLat) / dLat
+      ]
+      const result: TerrainTextureResult = {
+        canvas,
+        width,
+        height,
+        level: Number(src.level) || 0,
+        tiles: Number(src.tiles) || 0,
+        missing: Number(src.missing) || 0,
+        uv
+      }
+      const complete = typeof src.complete === 'boolean' ? src.complete : defaultComplete
+      return { result, complete }
+    },
+
+    /** 从持久化钩子读取并规范化一份缓存；未配置 / 未命中 / 出错都返回 null @private */
+    async _loadPersistedBake(
+      this: TerrainEditInstance & Record<string, any>,
+      cacheKey: string,
+      bounds: any,
+      list: any[],
+      provider: TerrainTextureCacheProvider
+    ) {
+      let raw: any = null
+      try {
+        raw = await Promise.race([
+          Promise.resolve(
+            provider.load(cacheKey, {
+              imagery: this._imagerySignature(list),
+              bounds: { ...bounds }
+            })
+          ),
+          new Promise((resolve) => setTimeout(() => resolve(null), PERSISTENT_CACHE_LOAD_TIMEOUT_MS))
+        ])
+      } catch (e) {
+        raw = null
+      }
+      if (!raw) return null
+      // 宿主的存储键可能只按范围索引：范围对不上宁可不用，避免把别的区域的贴图套上来
+      if (raw.bounds && !this._boundsMatch(raw.bounds, bounds)) return null
+      try {
+        return await this._hydrateCachedBake(raw, bounds, false)
+      } catch (e) {
+        return null
+      }
+    },
+
     /**
      * 烘焙要用的影像图层列表：所有可见图层，**默认跳过纯注记叠加层**。
      *
@@ -5901,6 +6361,8 @@ export function createTerrainEditModule() {
       const view = this._views.get(id)
       if (!view || view.texturePending) return this
       if (this._bakeQueue.indexOf(id) >= 0) return this
+      // 重新排队时清掉之前 `cancelTextureBake(id)` 留下的取消标记
+      view._bakeCancelled = false
       // 不按「已贴图块数」限流：早先超过预算直接放弃排队，被放弃的区域就永远
       // 停在顶点色（用户反馈的「加到第三/第四个区域后旧区域变灰」）。显存由
       // `STATIC_VIEW_PIXEL_BUDGET` 按档位降级兜底，队列只负责任务调度。
@@ -5999,6 +6461,8 @@ export function createTerrainEditModule() {
 
     /** 排队只读视图高清升档 @private */
     _queueStaticUpgrade(this: TerrainEditInstance & Record<string, any>, id: string) {
+      // 烘焙策略关掉了升清（upgrade: null / false）：不再排队高清档
+      if (!this._resolveTextureBake().upgrade) return this
       if (!this._staticUpgradeQueue) this._staticUpgradeQueue = []
       if (this._staticUpgradeCurrent === id) return this
       if (this._staticUpgradeQueue.indexOf(id) < 0) this._staticUpgradeQueue.push(id)
@@ -6073,6 +6537,7 @@ export function createTerrainEditModule() {
       const alive = () =>
         !this._disposed &&
         this._useTexture &&
+        !view._bakeCancelled &&
         this._views.has(view.id) &&
         this._views.get(view.id) === view
       // 旧活动区的在飞快档已经落地并套上贴图：排队任务直接收工，别重复再烘一遍
@@ -6087,22 +6552,48 @@ export function createTerrainEditModule() {
       // 空闲后再在后台逐个升，新任务一来立即让路。
       // 快档直接对齐屏幕影像：复用 Cesium 影像缓存里正在显示的瓦片，几乎零耗时，
       // 和周围影像同层级、同色调（不再先用 512/12 级那张又糊又绿的旧图占位）。
-      const got = await this._bakeStaticTier(view, list, bounds, {
-        maxSize: Math.min(2048, Math.max(1024, Math.round(Math.max(
-          (b.maxLng - b.minLng) * 111319.49 * Math.cos((((b.minLat + b.maxLat) / 2) * Math.PI) / 180),
-          (b.maxLat - b.minLat) * 111319.49
-        ) / 0.45))),
+      const rawBake: any = this._textureBakeOptions || {}
+      const strategy = this._resolveTextureBake(bounds)
+      const longSide = Math.max(
+        (b.maxLng - b.minLng) *
+          111319.49 *
+          Math.cos(((b.minLat + b.maxLat) / 2) * (Math.PI / 180)),
+        (b.maxLat - b.minLat) * 111319.49
+      )
+      const staticQuickBase = {
+        maxSize: Math.min(2048, Math.max(1024, Math.round(longSide / 0.45))),
         maxTiles: 220,
         metersPerPixel: 0.45,
         timeoutMs: 9000
-      }, 20000, usable, alive)
+      }
+      // 单段式（quick: null）直接按升清档烘一次到位；否则按快档（可被 quick 覆盖）
+      const quickTier: any =
+        rawBake.quick === null
+          ? { ...strategy.quick, maxSize: Math.min(strategy.quick.maxSize || 2048, 2048) }
+          : rawBake.quick && typeof rawBake.quick === 'object'
+            ? { ...staticQuickBase, ...rawBake.quick }
+            : staticQuickBase
+      const quickIsFinal = rawBake.quick === null || !strategy.upgrade
+      const got = await this._bakeStaticTier(
+        view,
+        list,
+        bounds,
+        quickTier,
+        Math.max(20000, (Number(quickTier.timeoutMs) || 9000) + 4000),
+        usable,
+        alive
+      )
       if (got) {
         if (!alive()) return this
         view._bakeRetryCount = 0
-        this._applyStaticViewTexture(view, got)
-        // 高清升档先排队，必须等所有快档 / 活动区贴图空闲后再跑；否则一块区域的
-        // 1024 瓦高清会长期占着全局槽位，把后面仍在等快档的区域堵成灰块。
-        this._queueStaticUpgrade(view.id)
+        this._applyStaticViewTexture(view, got, quickIsFinal, true)
+        if (quickIsFinal) {
+          view._upgradeDone = true
+        } else {
+          // 高清升档先排队，必须等所有快档 / 活动区贴图空闲后再跑；否则一块区域的
+          // 1024 瓦高清会长期占着全局槽位，把后面仍在等快档的区域堵成灰块。
+          this._queueStaticUpgrade(view.id)
+        }
       } else {
         // 快档失败（超时 / 限流 / 黑图质检拒收）不是终点：不重试就永远停在顶点色，
         // 屏幕上就是一块灰。退避后重新排队，最多 4 次；成功落地即清零。
@@ -6124,7 +6615,14 @@ export function createTerrainEditModule() {
       view: any,
       list: any[],
       bounds: any,
-      tier: { maxSize: number; maxTiles: number; metersPerPixel: number; timeoutMs?: number },
+      tier: {
+        maxSize: number
+        maxTiles: number
+        metersPerPixel: number
+        timeoutMs?: number
+        concurrency?: number
+        retries?: number
+      },
       timeoutMs: number,
       usable: (r: any) => boolean,
       alive: () => boolean
@@ -6135,7 +6633,11 @@ export function createTerrainEditModule() {
         if (!alive()) return null
         got = await Promise.race([
           // 取消探针：视图被换掉 / 删除后，在途的这一路立刻停止再发瓦片请求
-          buildImageryTexture(Cesium, list, bounds, { ...tier, shouldCancel: () => !alive() }),
+          buildImageryTexture(Cesium, list, bounds, {
+            ...tier,
+            tileRetries: tier.retries,
+            shouldCancel: () => !alive()
+          }),
           new Promise((_, reject) =>
             setTimeout(() => reject(new Error('区域贴图超时')), timeoutMs)
           )
@@ -6177,6 +6679,7 @@ export function createTerrainEditModule() {
       const alive = () =>
         !this._disposed &&
         this._useTexture &&
+        !view._bakeCancelled &&
         this._views.has(view.id) &&
         this._views.get(view.id) === view
       const paused = () => !!(priorityPause && priorityPause())
@@ -6188,8 +6691,20 @@ export function createTerrainEditModule() {
       const cap = remain >= 512 * 512 ? Math.min(2048, Math.floor(Math.sqrt(remain))) : 512
       // 中清（≤1024）过渡、高清（≤cap）最后。高清 maxTiles 900→320：0.6m/px 覆盖
       // 2400m 见方约 245 瓦，320 足够整块；900 只会把限流窗口拉长到分钟级。
+      // 升清档参数可由 `textureBake.upgrade` 覆盖（maxSize 仍受像素预算 cap 封顶）
+      const rawBake: any = this._textureBakeOptions || {}
+      if (rawBake.upgrade === false || rawBake.upgrade === null) return true
+      const userUpgrade: any =
+        rawBake.upgrade && typeof rawBake.upgrade === 'object' ? rawBake.upgrade : {}
       const tiers = [
-        { maxSize: cap, maxTiles: 1024, metersPerPixel: 0.26, timeoutMs: 60000 }
+        {
+          maxSize: Math.min(cap, Number(userUpgrade.maxSize) || cap),
+          maxTiles: Number(userUpgrade.maxTiles) || 1024,
+          metersPerPixel: Number(userUpgrade.metersPerPixel) || 0.26,
+          timeoutMs: Number(userUpgrade.timeoutMs) || 60000,
+          concurrency: userUpgrade.concurrency,
+          retries: userUpgrade.retries
+        }
       ]
       // 已烘好的最好一档（快档结果）：升档只在更好时覆盖
       let result: any = (this._viewBakes.get(view.id) || {}).result || null
@@ -6222,17 +6737,28 @@ export function createTerrainEditModule() {
           if (!better) continue
         }
         result = got
-        this._applyStaticViewTexture(view, got)
+        this._applyStaticViewTexture(view, got, true, true)
       }
       return true
     },
 
     /** 把烘好的画布套到某块只读视图上 @private */
-    _applyStaticViewTexture(this: TerrainEditInstance & Record<string, any>, view: any, result: any) {
+    _applyStaticViewTexture(
+      this: TerrainEditInstance & Record<string, any>,
+      view: any,
+      result: any,
+      complete?: boolean,
+      persist?: boolean
+    ) {
       // 影像贴图开关关闭后，任何迟到的只读视图贴图结果都不允许往网格上挂
       if (!this._useTexture || !this._staticViewTexture) return this
+      const isComplete = complete === true
+      // 只读视图烘出的结果也记进「范围 + 影像签名」烘焙缓存：切回活动区 / 恢复同范围格网直接复用
+      if (view && view.grid) this._rememberBake(view.grid.bounds, result, isComplete, persist === true)
       // 这块区域配了材质 / 手绘：走带区域材质的专用材质分支（材质、手绘与影像叠加）
-      if (this._staticViewHasSurface(view)) return this._applyStaticSurfaceViewTexture(view, result)
+      if (this._staticViewHasSurface(view)) {
+        return this._applyStaticSurfaceViewTexture(view, result, isComplete, persist)
+      }
       const mesh = view.mesh
       const geometry = mesh && mesh.geometry
       if (!geometry || !result || !result.canvas) return this
@@ -6292,7 +6818,7 @@ export function createTerrainEditModule() {
         tex.needsUpdate = true
         view.textureSize = nextSize
         this._syncTerrainClip()
-        this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result })
+        this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result, complete: isComplete })
         this._texturedPixels = Math.max(0, (this._texturedPixels || 0) - prevSize) + nextSize
         return this
       }
@@ -6342,7 +6868,7 @@ export function createTerrainEditModule() {
       this._syncTerrainClip()
       // 缓存这一份烘焙结果（低清先存、高清到了覆盖）：只读视图重建时直接复用，
       // 不用再打影像服务要一遍瓦片
-      this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result })
+      this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result, complete: isComplete })
       this._texturedPixels = Math.max(0, (this._texturedPixels || 0) - prevSize) + nextSize
       if (old && old !== this._staticMat) old.dispose()
       if (oldMap && oldMap !== tex && oldMap.dispose) oldMap.dispose()
@@ -6354,7 +6880,14 @@ export function createTerrainEditModule() {
      * 该视图专属的画布副本，再建一份带材质注入的独立材质。
      * @private
      */
-    _applyStaticSurfaceViewTexture(this: TerrainEditInstance & Record<string, any>, view: any, result: any) {
+    _applyStaticSurfaceViewTexture(
+      this: TerrainEditInstance & Record<string, any>,
+      view: any,
+      result: any,
+      complete?: boolean,
+      _persist?: boolean
+    ) {
+      const isComplete = complete === true
       const mesh = view.mesh
       const geometry = mesh && mesh.geometry
       if (!geometry || !result || !result.canvas) return this
@@ -6424,7 +6957,7 @@ export function createTerrainEditModule() {
         tex.needsUpdate = true
         view.textureSize = nextSize
         this._syncTerrainClip()
-        this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result })
+        this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result, complete: isComplete })
         this._texturedPixels = Math.max(0, (this._texturedPixels || 0) - prevSize) + nextSize
         this._syncStaticViewMaterialUniforms(view)
         return this
@@ -6448,7 +6981,7 @@ export function createTerrainEditModule() {
       view.textureSize = nextSize
       // 裁剪环的准入只看「网格在场且可见」，贴图落地后照旧重算一次
       this._syncTerrainClip()
-      this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result })
+      this._viewBakes.set(view.id, { key: this._staticBakeKey(grid), result, complete: isComplete })
       this._texturedPixels = Math.max(0, (this._texturedPixels || 0) - prevSize) + nextSize
       if (old && old !== this._staticMat) old.dispose()
       if (oldMap && oldMap !== tex && oldMap.dispose) oldMap.dispose()
@@ -6799,7 +7332,8 @@ export function createTerrainEditModule() {
     _extendMaskAlphaToOuterRim(
       this: TerrainEditInstance & Record<string, any>,
       alpha: Float32Array,
-      grid: TerrainGrid
+      grid: TerrainGrid,
+      range?: { minR: number; maxR: number; minC: number; maxC: number } | null
     ) {
       if (!alpha || !grid) return this
       const seg = grid.segments
@@ -6808,18 +7342,25 @@ export function createTerrainEditModule() {
       for (let i = 0; i < grid.vertexCount; i++) {
         if (!grid.inside[i]) alpha[i] = 0
       }
-      for (let r = 0; r <= seg; r++) {
-        for (let c = 0; c <= seg; c++) {
+      // 只有 alpha>0 的 inside 顶点才会向外沿写值；这些顶点一定落在掩膜 range
+      // 对应的一组顶点 [minR..maxR+1]×[minC..maxC+1] 里。早先每次都扫整张
+      // 601×601 顶点表（每格再看 9 个邻居），拖拽期每 90ms 一次白扫 36 万次。
+      const r0 = range ? Math.max(0, range.minR) : 0
+      const r1 = range ? Math.min(seg, range.maxR + 1) : seg
+      const c0 = range ? Math.max(0, range.minC) : 0
+      const c1 = range ? Math.min(seg, range.maxC + 1) : seg
+      for (let r = r0; r <= r1; r++) {
+        for (let c = c0; c <= c1; c++) {
           const i = r * stride + c
           if (!grid.inside[i]) continue
           const a = alpha[i]
           if (!(a > 0)) continue
-          const r0 = Math.max(0, r - 1)
-          const r1 = Math.min(seg, r + 1)
-          const c0 = Math.max(0, c - 1)
-          const c1 = Math.min(seg, c + 1)
-          for (let rr = r0; rr <= r1; rr++) {
-            for (let cc = c0; cc <= c1; cc++) {
+          const rr0 = Math.max(0, r - 1)
+          const rr1 = Math.min(seg, r + 1)
+          const cc0 = Math.max(0, c - 1)
+          const cc1 = Math.min(seg, c + 1)
+          for (let rr = rr0; rr <= rr1; rr++) {
+            for (let cc = cc0; cc <= cc1; cc++) {
               const j = rr * stride + cc
               if (grid.inside[j]) continue
               if (alpha[j] < a) alpha[j] = a
@@ -6850,12 +7391,32 @@ export function createTerrainEditModule() {
         this._editClipBounds = null
         this._editClipRings = null
         this._editClipRingsGrid = null
+        this._maskDirtyRect = null
         this._updateEditMaskTexture(alpha, grid.stride)
         this._writeEditAlpha(geometry)
         return this
       }
 
       const cellM = grid.cellSize > 0 ? grid.cellSize : 1
+      // 增量掩膜只扫「这一笔改过的格子」：`_pendingRect` 是顶点行列范围（已外扩 1 格），
+      // 而 `buildEditMask` 的 `dirty` 是**格**范围 `{ minR, maxR, minC, maxC }`，
+      // 且一格由 4 个角顶点决定 —— 顶点行 r 变化会影响格行 r-1 与 r。
+      // 早先把 `_pendingRect`（字段名 minRow/minCol…）原样传进去，`d.minR` 是 undefined →
+      // `Math.max(0, undefined) = NaN` → 清旧记录和重扫的循环一次都不跑，拖拽期增量掩膜
+      // 变成了空操作（掩膜 / 轮廓 / 裁剪洞停在上一笔），直到收笔全量重扫才一次性跳变。
+      const pr = this._stroking
+        ? this._maskDirtyRect || this._pendingRect
+        : this._pendingRect
+      const dirtyCells = pr
+        ? {
+            minR: Math.max(0, pr.minRow - 1),
+            maxR: Math.min(seg - 1, pr.maxRow),
+            minC: Math.max(0, pr.minCol - 1),
+            maxC: Math.min(seg - 1, pr.maxCol)
+          }
+        : null
+      // 这一拍的增量矩形已经被消费，立刻清掉：下一拍只扫新改动。
+      this._maskDirtyRect = null
       const mask = buildEditMask({
         segments: seg,
         stride: grid.stride,
@@ -6874,11 +7435,11 @@ export function createTerrainEditModule() {
         reuse: this._maskBuffers,
         // 只把这一帧改过的矩形交给掩膜做增量扫描（见 buildEditMask 的 `dirty`）：
         // 全量重扫 600 段格网要 20ms 以上，而拖拽期每 90ms 就要重算一次。
-        // `_pendingRect` 是「上一帧成功刷新之后所有落笔的并集」，比实际改动只大不小。
-        dirty: this._pendingRect || null
+        // 范围由「上一帧成功刷新之后所有落笔的并集」`_pendingRect` 换算而来，只大不小。
+        dirty: dirtyCells
       })
       this._maskBuffers = mask.buffers
-      this._extendMaskAlphaToOuterRim(mask.alpha, grid)
+      this._extendMaskAlphaToOuterRim(mask.alpha, grid, mask.range)
       // 掩膜的缓冲是复用同一块 `Float32Array` 的（`reuse`），直接把引用接过来即可：
       // 早先这里再 `alpha.set(mask.alpha)` 拷贝一遍 36 万个 float，拖拽期每 90ms 白拷一次。
       this._editAlpha = mask.alpha
@@ -7807,6 +8368,15 @@ export function createTerrainEditModule() {
         if (maxRow > rect.maxRow) rect.maxRow = maxRow
         if (minCol < rect.minCol) rect.minCol = minCol
         if (maxCol > rect.maxCol) rect.maxCol = maxCol
+      }
+      const mrect = this._maskDirtyRect
+      if (!mrect) {
+        this._maskDirtyRect = { minRow, maxRow, minCol, maxCol }
+      } else {
+        if (minRow < mrect.minRow) mrect.minRow = minRow
+        if (maxRow > mrect.maxRow) mrect.maxRow = maxRow
+        if (minCol < mrect.minCol) mrect.minCol = minCol
+        if (maxCol > mrect.maxCol) mrect.maxCol = maxCol
       }
       return this
     },
@@ -8965,7 +9535,8 @@ export function createTerrainEditModule() {
       }
       this._viewBakes.set(this._regionId, {
         key: this._staticBakeKey(this._grid),
-        result
+        result,
+        complete: this._textureComplete === true
       })
       return this
     },
@@ -8985,16 +9556,21 @@ export function createTerrainEditModule() {
     _applySurfaceTexture(
       this: TerrainEditInstance & Record<string, any>,
       result: any,
-      bounds: { minLng: number; minLat: number; maxLng: number; maxLat: number }
+      bounds: { minLng: number; minLat: number; maxLng: number; maxLat: number },
+      options?: { complete?: boolean; persist?: boolean } | boolean
     ) {
       // 影像贴图已关闭：晚到的异步结果一律丢弃（取消 token 之外再加一道状态兜底）
       if (!this._useTexture) return this
+      const opts = typeof options === 'boolean' ? { complete: options } : options || {}
       this._texture = result
       this._textureBounds = bounds
+      this._textureComplete = opts.complete === true
       this._pristineCanvas = null
       this._pristineSource = null
-      // 新贴图（快档 / 升清）一到就同步进只读缓存，后续切区 / 新增区域直接复用
+      // 新贴图（快档 / 升清 / 缓存命中）一到就同步进只读缓存，后续切区 / 新增区域直接复用
       this._cacheActiveTexture()
+      // 记进「范围 + 影像签名」缓存（与区域 id 无关）；按需落进持久化钩子
+      this._rememberBake(bounds, result, this._textureComplete, opts.persist === true)
       const boundsKey = this._textureBoundsKey(bounds)
       try {
         const g: any = globalThis as any
@@ -9053,7 +9629,15 @@ export function createTerrainEditModule() {
     },
 
     /**
-     * 向影像图层取一块覆盖当前范围的地表贴图
+     * 向影像图层取一块覆盖当前范围的地表贴图。
+     *
+     * 取图顺序：
+     * 1. 内存烘焙缓存（范围 + 影像签名，跨区域 / 切区 / 恢复格网复用，命中即零请求）；
+     * 2. 持久化缓存钩子 `textureBake.cache`（IndexedDB / 宿主自实现，命中也不再发瓦片）；
+     * 3. 按烘焙策略现烘：默认「快档 + 后台升清」两段式，可用 `textureBake` 改成单段式或只烘快档。
+     *
+     * 缓存命中且已是最终档（`complete: true`）时直接套用，**不再**调用 `_upgradeTexture()`；
+     * 只有缓存里还是快档、且策略允许时才补一次升清。
      * @private
      */
     async _requestTexture(this: TerrainEditInstance & Record<string, any>) {
@@ -9061,6 +9645,12 @@ export function createTerrainEditModule() {
       const list = this._bakeLayers()
       if (!list.length) return this
       const b = this._grid.bounds
+      // 固定烘整块格网（UV 恒在 [0,1] 内，不跟编辑掩膜包围盒走）
+      const minLng = b.minLng
+      const maxLng = b.maxLng
+      const minLat = b.minLat
+      const maxLat = b.maxLat
+      const bounds = { minLng, minLat, maxLng, maxLat }
       const token = ++this._textureToken
       // 贴图没就绪前**不能把网格藏起来**：裁剪洞是 `_syncTerrainClip` 按掩膜挖的，
       // 网格一藏，洞底下既没有 Cesium 地形也没有 three 块面，直接透出天空（黑斑）。
@@ -9081,65 +9671,77 @@ export function createTerrainEditModule() {
       // 现在固定烘整块格网：UV 恒在 [0,1] 内，**结构上不可能再出现 clamp 拉丝**，
       // 也不再需要「掩膜超界就补烘」这条随时可能失效的链路。
       // 代价只是瓦片张数（900m 在 18 级是 8×8=64 张，一次烘完，之后不再补烘）。
-      const minLng = b.minLng
-      const maxLng = b.maxLng
-      const minLat = b.minLat
-      const maxLat = b.maxLat
-      // 贴图分辨率按范围大小自适应：范围越大，同样的画布越糊，
-      // 2400m 用 2048 只有 1.2m/像素，平地上都能看出比周围影像软一档。
-      // 这里把长边对齐到「约 0.35m/像素」，并在瓦片数上限内取层级。
-      const centerLat = (minLat + maxLat) / 2
-      const longSide = Math.max(
-        (maxLng - minLng) * 111319.49 * Math.cos((centerLat * Math.PI) / 180),
-        (maxLat - minLat) * 111319.49
-      )
-      // 0.26m/像素 = 本地纬度影像 18 级（≈0.53m/像素）的两倍采样，
-      // 正好让 pickLevel 落在 18 级 —— 也就是屏幕上正在显示的那一级。
-      // 用 0.5 会落到 17 级：17 级瓦片在这一带是另一套（更绿、更旧）的成像，
-      // 贴回坑里就出现"刷的是路面、补上来的是草地"。
-      const texPreset = {
-        // 0.45m/像素 ≈ 本地纬度 18 级影像的原始分辨率：一格画布对应一个影像像元，
-        // 编辑区和周围影像的锐度、颗粒完全一致（这正是「看起来是同一张图」的前提）。
-        maxSize: Math.min(4096, Math.max(512, Math.round(longSide / 0.45))),
-        maxTiles: 1400,
-        metersPerPixel: 0.26,
-        timeoutMs: 60000
-      }
-      // 快档直接对齐屏幕影像：`buildImageryTexture` 会优先复用 Cesium 已加载的
-      // 缓存瓦片（与周围同层级、同色调、同锐度，几乎零耗时），没缓存时才联网补。
-      // 早先快档是 512/12 级（约 8~16m/像素，还是另一套更绿的旧影像）：贴到坑里
-      // 就是「整片发绿发糊」，而且各区域卡在不同档位，四个区域四个样。
-      // 快档：层级只求「同色同源、几秒内能出来」。maxTiles 限 220 张，2400~2688m
-      // 这块会自动退到 16 级（约 116+25 张，几秒烘完），3360m 退到 15 级；之前放
-      // 1024 张会选 17 级（529+144 张），限流下二三十秒才出图还常缺几十张。
-      const fastPreset = { maxSize: 2048, maxTiles: 220, metersPerPixel: 0.45, timeoutMs: 16000 }
-      // 切回之前做过只读视图的区域时（它活跃过 → 只读烘过），先直接套用 `_viewBakes`
-      // 里已经烘好的影像；否则又得从 512 占位级重来一遍 —— 那一档被放大后就是
-      // 用户截图里「区域 2 激活后整片发绿发糊」的样子。高清升级仍照常在后台跑。
-      const cachedKey = [minLng, minLat, maxLng, maxLat]
-        .map((v: number) => Number(v).toFixed(6))
-        .join(',')
-      const cachedBake: any =
-        this._viewBakes && this._regionId ? this._viewBakes.get(this._regionId) : null
-      if (cachedBake && cachedBake.key === cachedKey && cachedBake.result) {
+      const boundsKey = this._textureBoundsKey(bounds)
+      const cacheKey = this._textureCacheKey(bounds, list)
+      const strategy = this._resolveTextureBake(bounds)
+      const stale = () => token !== this._textureToken || this._disposed || !this._useTexture
+      /** 落地一张结果并复位「贴图未就绪」状态；本路已过期时返回 false */
+      const applyResult = (
+        result: any,
+        complete: boolean,
+        persist: boolean
+      ): boolean => {
+        if (stale()) {
+          if (this._pendingToken === token) {
+            this._pendingToken = 0
+            this._texturePending = false
+          }
+          return false
+        }
         this._texturePending = false
         this._pendingToken = 0
         this._texRetryCount = 0
-        this._applySurfaceTexture(cachedBake.result, { minLng, minLat, maxLng, maxLat })
-        void this._upgradeTexture(
-          Cesium,
-          list,
-          { minLng, minLat, maxLng, maxLat },
-          [texPreset],
-          token
-        )
+        // 首张贴图必须在 `_rebuild()` 之前写好：重建会走 `_refreshEditRegion`，
+        // 那里会拿它和掩膜范围比对，晚一步就自己触发补烘循环。
+        // 材质已带 map（例如上一档贴图还在 / 切区缓存命中）时原地换图，不重建网格。
+        this._applySurfaceTexture(result, bounds, { complete, persist })
+        return true
+      }
+      /** 需要时发起后台升清（缓存里已是最终档绝不调用） */
+      const startUpgrade = (complete: boolean, onCacheHit: boolean) => {
+        if (complete || !strategy.upgrade) return
+        if (onCacheHit && !strategy.upgradeOnCacheHit) return
+        void this._upgradeTexture(Cesium, list, bounds, strategy.upgrade, token)
+      }
+
+      // ── 1. 内存缓存：范围 + 影像签名命中 ───────────────────────────────
+      // 切回做过的区域、恢复同一范围的格网（撤销 / 重做 / 模板 / importData）时
+      // 直接套用已烘好的画布；已是最终档就不再触发任何瓦片请求。
+      const memHit = this._lookupMemoryBake(cacheKey, boundsKey)
+      if (memHit) {
+        if (applyResult(memHit.result, memHit.complete, false)) {
+          startUpgrade(memHit.complete, true)
+        }
         this._pumpStaticUpgrades()
         return this
       }
-      // 先把这张低清同源影像铺上去，用户几秒后就能正常刷。
-      // 中清 / 全分辨率两版放到后台依次烘（见 `_upgradeTexture`）：
-      // 高清要两百多张瓦片、经常一两分钟，绝不能挡在这里。
+
+      // ── 2. 持久化缓存钩子：页面重开 / 新会话也能零请求复用 ─────────────
+      if (strategy.cache) {
+        const hydrated = await this._loadPersistedBake(cacheKey, bounds, list, strategy.cache)
+        if (stale()) {
+          if (this._pendingToken === token) {
+            this._pendingToken = 0
+            this._texturePending = false
+          }
+          this._pumpStaticUpgrades()
+          return this
+        }
+        if (hydrated) {
+          if (applyResult(hydrated.result, hydrated.complete, false)) {
+            startUpgrade(hydrated.complete, true)
+          }
+          this._pumpStaticUpgrades()
+          return this
+        }
+      }
+
+      // ── 3. 现烘：按策略（默认快档，或单段式直接用升清档） ───────────────
+      const quickPreset = strategy.quick
+      const quickIsFinal = strategy.quickIsFinal === true
       let result: any = null
+      // 外层超时：快档至少留 20s，且不能小于该档自己的时间预算（配置了更长预算时不能被外层提前掐断）
+      const outerTimeout = Math.max(20000, (Number(quickPreset.timeoutMs) || 16000) + 4000)
       // 刚加完新区域 / 切区时，同一时刻常有好几路烘图在打影像服务（限流 429），
       // 只试一次就退到顶点色，那块编辑区就成了纯灰块。多试一次、错开 800ms。
       for (let attempt = 0; attempt < 2 && !result; attempt++) {
@@ -9148,12 +9750,13 @@ export function createTerrainEditModule() {
             // 取消探针：切区 / 新的贴图请求进来后旧的一路立刻停发瓦片。
             // 不取消的话旧区域那几百张瓦片还在后台跑，和新区域抢限流窗口，
             // 结果是所有区域一起 429、一起停在灰色顶点色。
-            buildImageryTexture(Cesium, list, { minLng, minLat, maxLng, maxLat }, {
-              ...fastPreset,
-              shouldCancel: () => token !== this._textureToken || this._disposed
+            buildImageryTexture(Cesium, list, bounds, {
+              ...quickPreset,
+              tileRetries: quickPreset.retries,
+              shouldCancel: stale
             }),
             new Promise((_, reject) =>
-              setTimeout(() => reject(new Error('取地表贴图超时')), 20000)
+              setTimeout(() => reject(new Error('取地表贴图超时')), outerTimeout)
             )
           ])
           if (result) {
@@ -9169,13 +9772,13 @@ export function createTerrainEditModule() {
         }
         if (!result && attempt === 0) {
           await new Promise((r) => setTimeout(r, 800))
-          if (token !== this._textureToken || this._disposed) break
+          if (stale()) break
         }
       }
       // 期间范围又变了 / 已销毁，丢弃这次结果：此时自己已不是最新一路请求，
       // 但若 `_texturePending` 仍是本路置上的（比如新一路还没开始 / 已被切区清掉），
       // 必须由这里复位，否则网格会永远停在「贴图没就绪」的状态里。
-      if (token !== this._textureToken || this._disposed || !this._useTexture) {
+      if (stale()) {
         if (this._pendingToken === token) {
           this._pendingToken = 0
           this._texturePending = false
@@ -9184,27 +9787,17 @@ export function createTerrainEditModule() {
         return this
       }
       if (result) {
-        this._texturePending = false
-        this._pendingToken = 0
-        this._texRetryCount = 0
-        // 首张贴图必须在 `_rebuild()` 之前写好：重建会走 `_refreshEditRegion`，
-        // 那里会拿它和掩膜范围比对，晚一步就自己触发补烘循环。
-        // 材质已带 map（例如上一档贴图还在 / 切区缓存命中）时原地换图，不重建网格。
-        this._applySurfaceTexture(result, { minLng, minLat, maxLng, maxLat })
-        void this._upgradeTexture(
-          Cesium,
-          list,
-          { minLng, minLat, maxLng, maxLat },
-          [texPreset],
-          token
-        )
+        const complete = quickIsFinal
+        if (applyResult(result, complete, true)) {
+          startUpgrade(complete, false)
+        }
         this._pumpStaticUpgrades()
       } else {
         // 连一张都取不到：保持顶点色，至少编辑功能还能用（网格不隐藏，不会透空）。
         this._texturePending = false
         this._pendingToken = 0
         if (this._surface) this._surface.visible = true
-        // 不能一次失败就永远停在顶点色（整片草绿）：退避后再试，最多 4 次
+        // 不能一次失败就永远停在顶点色（整片草绿）：退避后再试，最多 8 次
         const retries = (this._texRetryCount = (this._texRetryCount || 0) + 1)
         if (retries <= 8) {
           setTimeout(() => {
@@ -9235,6 +9828,14 @@ export function createTerrainEditModule() {
       token: number
     ) {
       if (this._disposed) return this
+      // 已经是最终档、且范围没变：不再重复发一轮瓦片请求（缓存命中后旧逻辑会无条件再升清一遍）
+      if (
+        this._textureComplete &&
+        this._texture &&
+        this._textureBoundsKey(this._textureBounds) === this._textureBoundsKey(bounds)
+      ) {
+        return this
+      }
       this._upgradeReq = { Cesium, list, bounds, preset, token }
       if (this._upgrading) return this
       this._upgrading = true
@@ -9258,6 +9859,7 @@ export function createTerrainEditModule() {
                 result = await Promise.race([
                   buildImageryTexture(req.Cesium, req.list, req.bounds, {
                     ...item,
+                    tileRetries: item.retries,
                     // 升档动辄几百张瓦片（60s 预算）：切区 / 新请求一到必须立刻停，
                     // 否则旧区域的高清档会把新区域的快档拖死在限流里
                     shouldCancel: () => !ok()
@@ -9303,7 +9905,7 @@ export function createTerrainEditModule() {
             const sameLevelTighter =
               !!cur && result.level === cur.level && newMiss + 0.02 < curMiss
             if (!betterLevel && !sameLevelCleaner && !sameLevelTighter) continue
-            this._applySurfaceTexture(result, req.bounds)
+            this._applySurfaceTexture(result, req.bounds, { complete: true, persist: true })
             console.log(
               '[terrain-edit] 地表贴图已升级到 level',
               result.level,
@@ -10170,6 +10772,7 @@ export function createTerrainEditModule() {
       this._upgradeReq = null
       this._texRetryCount = 0
       this._texture = null
+      this._textureComplete = false
       this._textureBounds = null
       this._textureRefitKey = null
       // 关闭影像后活动区在途的手绘材质加载作废（无画布可画）
@@ -10204,9 +10807,25 @@ export function createTerrainEditModule() {
       // 这里不立刻释放旧纹理：新纹理还没到，当前地表材质仍在用它。
       // 等新画布到位后 `_ensureMapTexture()` 会按画布不同自动释放旧的。
       // 主动刷新（切换影像图层）必须丢掉旧缓存，否则 `_requestTexture` 会直接
-      // 命中 `_viewBakes` 把刷新前的旧图又贴回来
+      // 命中缓存把刷新前的旧图又贴回来。内存缓存按「范围 + 影像签名」存的，
+      // 这里整表清空并通知持久化钩子删掉对应的键。
+      if (this._bakeCache && this._bakeCache.size) {
+        const provider: any = this._textureBakeOptions && this._textureBakeOptions.cache
+        const keys = Array.from(this._bakeCache.keys())
+        this._bakeCache.clear()
+        if (provider && typeof provider.delete === 'function') {
+          for (const k of keys) {
+            try {
+              void Promise.resolve(provider.delete(k)).catch(() => undefined)
+            } catch (e) {
+              /* ignore */
+            }
+          }
+        }
+      }
       if (this._regionId && this._viewBakes) this._viewBakes.delete(this._regionId)
       this._texture = null
+      this._textureComplete = false
       // 范围也随之作废：新画布的盒子要重新记，否则补烘判断会拿旧范围比对
       this._textureBounds = null
       if (this._textureRefitTimer) {
@@ -10216,6 +10835,132 @@ export function createTerrainEditModule() {
       this._textureRefitKey = null
       this._useTexture = true
       await this._requestTexture()
+      return this
+    },
+
+    /**
+     * 修改地表贴图烘焙策略（浅合并到已有配置；`quick` / `upgrade` 预设内部再浅合并）。
+     * 对之后发起的贴图请求生效；需要立刻重烘时再调 `refreshTexture()`。
+     */
+    setTextureBakeOptions(
+      this: TerrainEditInstance & Record<string, any>,
+      options: TerrainTextureBakeOptions = {}
+    ) {
+      const prev: any = this._textureBakeOptions || {}
+      const next: any = { ...prev }
+      if (options && typeof options === 'object') {
+        for (const key of Object.keys(options)) {
+          const v: any = (options as any)[key]
+          if (v === undefined) continue
+          if (
+            (key === 'quick' || key === 'upgrade') &&
+            v &&
+            typeof v === 'object' &&
+            prev[key] &&
+            typeof prev[key] === 'object'
+          ) {
+            next[key] = { ...prev[key], ...v }
+          } else {
+            next[key] = v
+          }
+        }
+      }
+      this._textureBakeOptions = next
+      if (this._options) this._options.textureBake = next
+      return this
+    },
+
+    /**
+     * 取消指定区域（缺省当前活动区域）在途的快档 / 升清请求，并丢弃迟到结果。
+     * 传了 `regionId` 时同时取消该只读视图排队的快档 / 升清。
+     */
+    cancelTextureBake(this: TerrainEditInstance & Record<string, any>, regionId?: string) {
+      const activeId: string = this._regionId || DEFAULT_REGION_ID
+      if (!regionId || regionId === activeId) {
+        // 改 token 让所有在途请求的取消探针 / 迟到检查立刻判定过期
+        this._textureToken = (this._textureToken || 0) + 1
+        this._pendingToken = 0
+        this._texturePending = false
+        this._upgradeReq = null
+        this._texRetryCount = 0
+      }
+      if (regionId) {
+        const qi = this._bakeQueue ? this._bakeQueue.indexOf(regionId) : -1
+        if (qi >= 0) this._bakeQueue.splice(qi, 1)
+        const ui = this._staticUpgradeQueue ? this._staticUpgradeQueue.indexOf(regionId) : -1
+        if (ui >= 0) this._staticUpgradeQueue.splice(ui, 1)
+        const view: any = this._views ? this._views.get(regionId) : null
+        if (view) {
+          view._bakeCancelled = true
+          if (view.texturePending) view.texturePending = false
+        }
+      }
+      return this
+    },
+
+    /**
+     * 直接把一份已有的烘焙结果（缓存画布 / 持久化恢复的图片）套到区域上；
+     * 先取消该区域在途的快档 / 升清，迟到结果不会再覆盖这份贴图。
+     */
+    async applyCachedTexture(
+      this: TerrainEditInstance & Record<string, any>,
+      entry: TerrainTextureCacheEntry | TerrainTextureResult,
+      options: TerrainTextureApplyCachedOptions = {}
+    ) {
+      if (this._disposed) return this
+      if (!entry || typeof entry !== 'object') {
+        throw new CesiumDevKitError('INVALID_ARGUMENT', 'applyCachedTexture() 需要传入缓存贴图对象')
+      }
+      const activeId: string = this._regionId || DEFAULT_REGION_ID
+      const targetId = options && options.regionId ? options.regionId : activeId
+      const isActive = targetId === activeId
+      const record = !isActive && this._regions ? this._regions.get(targetId) : null
+      const grid = isActive ? this._grid : record && record.grid
+      if (!grid) {
+        throw new CesiumDevKitError(
+          'INVALID_ARGUMENT',
+          `applyCachedTexture() 找不到目标区域：${targetId}`
+        )
+      }
+      const b = grid.bounds
+      const targetBounds = { minLng: b.minLng, minLat: b.minLat, maxLng: b.maxLng, maxLat: b.maxLat }
+      const rawBounds: any = (entry as any).bounds
+      if (rawBounds && !this._boundsMatch(rawBounds, targetBounds)) {
+        throw new CesiumDevKitError(
+          'INVALID_ARGUMENT',
+          'applyCachedTexture() 缓存贴图范围与目标区域不一致'
+        )
+      }
+      const defaultComplete =
+        options && typeof options.complete === 'boolean'
+          ? options.complete
+          : typeof (entry as any).complete === 'boolean'
+            ? (entry as any).complete
+            : true
+      const hydrated = await this._hydrateCachedBake(entry, targetBounds, defaultComplete)
+      if (!hydrated) {
+        throw new CesiumDevKitError(
+          'INVALID_ARGUMENT',
+          'applyCachedTexture() 缓存贴图缺少可用画布或图片数据'
+        )
+      }
+      if (this._disposed) return this
+      const persist = !!(options && options.persist === true)
+      if (isActive) {
+        if (!this._useTexture) return this
+        this.cancelTextureBake()
+        this._applySurfaceTexture(hydrated.result, targetBounds, {
+          complete: hydrated.complete,
+          persist
+        })
+      } else {
+        const view: any = this._views ? this._views.get(targetId) : null
+        if (view) {
+          this.cancelTextureBake(targetId)
+          this._applyStaticViewTexture(view, hydrated.result, hydrated.complete, persist)
+          view._upgradeDone = hydrated.complete
+        }
+      }
       return this
     },
 
@@ -11685,6 +12430,7 @@ export function createTerrainEditModule() {
       this._maskBuffers = null
       this._waterLevel = null
       this._texture = null
+      this._textureComplete = false
       this._texturePending = false
       this._pendingToken = 0
       this._upgradeReq = null
@@ -11865,6 +12611,7 @@ export function createTerrainEditModule() {
       // 历史属于上一份地形，载入后不该还能撤回去；贴图按新范围重取
       this._history = []
       this._texture = null
+      this._textureComplete = false
       this._texturePending = false
       this._pendingToken = 0
       this._upgradeReq = null
@@ -11963,6 +12710,7 @@ export function createTerrainEditModule() {
       this._history = []
       this._waterLevel = null
       this._texture = null
+      this._textureComplete = false
       if (this._textureRefitTimer) {
         window.clearTimeout(this._textureRefitTimer)
         this._textureRefitTimer = null
@@ -12509,8 +13257,10 @@ export function createTerrainEditModule() {
         this._textureRefitTimer = null
       }
       this._texture = null
+      this._textureComplete = false
       this._textureBounds = null
       this._disposeSurfaceTextures()
+      if (this._bakeCache) this._bakeCache.clear()
       this._grid = null
       this._polygon = []
       this._polygonHeight = []

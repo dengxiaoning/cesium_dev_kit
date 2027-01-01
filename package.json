@@ -1,6 +1,6 @@
 {
   "name": "cesium_dev_kit",
-  "version": "1.18.0",
+  "version": "1.19.0",
   "description": "A Cesium development kit: plotting, measurement, analysis, custom materials/primitives, sensors, heatmap, effects, terrain editing, earthwork, roads, water editing, 3D Tiles, video fusion, performance diagnostics, scene documents and more.",
   "keywords": [
     "cesium",

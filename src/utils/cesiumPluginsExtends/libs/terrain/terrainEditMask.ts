@@ -71,8 +71,18 @@ export interface EditMaskBuffers {
   movedRange?: EditMaskRange | null
   /** 填掉内部孔洞后的有效格（1 = 参与渲染），每次按 `moved` 重算 */
   filled?: Uint8Array
+  /** 上一次调用结束时的 filled 快照，用来找出「这次哪些格的有效状态变了」 */
+  prevFilled?: Uint8Array
   /** 孔洞填充用的栈缓冲 */
   holeStack?: Int32Array
+  /** 上一次结果的概览（增量无变化时直接复用，避免重算环 / 扫范围） */
+  active?: boolean
+  range?: EditMaskRange | null
+  rings?: Array<Array<[number, number]>>
+  /** 上一次结果里的洞格总数 */
+  clipCount?: number
+  /** 上一次结果实际采用的内缩层级（薄笔迹回退到更小层级时 != inset） */
+  clipAttempt?: number
 }
 
 /** 格坐标范围（含端点） */
@@ -251,14 +261,33 @@ export function traceContourRings(
   r0: number,
   r1: number,
   c0: number,
-  c1: number
+  c1: number,
+  maskField?: {
+    dist: Float32Array
+    inside: ArrayLike<number> | null
+    segments: number
+    margin: number
+  } | null
 ): Array<Array<[number, number]>> {
-  const keyOf = (p: [number, number]) => `${Math.round(p[0] * 1e5)}:${Math.round(p[1] * 1e5)}`
-  const pts = new Map<string, [number, number]>()
-  const outgoing = new Map<string, string[]>()
-  const addSegment = (a: [number, number], b: [number, number]) => {
-    const ka = keyOf(a)
-    const kb = keyOf(b)
+  // 轮廓点都落在格边上：用「格边」的整数编号作 key，而不是把浮点坐标拼成字符串。
+  // 早先每个线段都 `Math.round(x*1e5)+':'+...` 拼两个字符串再进 Map，一圈大轮廓
+  // 一千多条线段就是两千多个临时字符串，拖拽期每 90ms 重建一次纯给 GC 送垃圾
+  // （实测占满一次掩膜重建的小一半时间）。
+  // 同一条公共边两端取值顺序固定（见下面 edgePoint 注释），相邻格算出的点逐位一致，
+  // 所以按 (行, 列, 横/竖) 编号天然等价于按坐标去重。
+  const rBase = r0 - 1
+  const cBase = c0 - 1
+  const keyWidth = Math.abs(c1 - c0) + 3
+  const edgeKey = (r: number, c: number, vertical: 0 | 1): number =>
+    ((r - rBase) * keyWidth + (c - cBase)) * 2 + vertical
+  const pts = new Map<number, [number, number]>()
+  const outgoing = new Map<number, number[]>()
+  const addSegment = (
+    ka: number,
+    a: [number, number],
+    kb: number,
+    b: [number, number]
+  ) => {
     if (ka === kb) return
     if (!pts.has(ka)) pts.set(ka, a)
     if (!pts.has(kb)) pts.set(kb, b)
@@ -276,12 +305,41 @@ export function traceContourRings(
     return t < 0 ? 0 : t > 1 ? 1 : t
   }
 
+  const mSeg = maskField ? maskField.segments : 0
+  const mStride = mSeg + 1
+  const mDist = maskField ? maskField.dist : null
+  const mInside = maskField ? maskField.inside : null
+  const mMargin = maskField ? maskField.margin : 0
+  const sample = maskField
+    ? (rr: number, cc: number): number => {
+        if (rr < 0 || cc < 0 || rr > mSeg || cc > mSeg) return INF
+        if (mMargin > 0 && (rr < mMargin || cc < mMargin || rr > mSeg - mMargin || cc > mSeg - mMargin)) {
+          return INF
+        }
+        const ii = rr * mStride + cc
+        if (mInside && !mInside[ii]) return INF
+        return mDist![ii]
+      }
+    : fieldAt
+
+  // 每个顶点每行只采样一次（缓存上一行结果），避免每格 4 次重复取值：
+  // 大轮廓扫描 bbox 十几万格时，这能省掉四分之三的回调 / 边界判断开销。
+  const rowW = c1 - c0 + 2
+  let rowTop = new Float32Array(rowW)
+  let rowBot = new Float32Array(rowW)
+  const fillRow = (arr: Float32Array, rr: number) => {
+    for (let k = 0; k < rowW; k++) arr[k] = sample(rr, c0 + k)
+  }
+  fillRow(rowTop, r0)
+
   for (let r = r0; r <= r1; r++) {
+    fillRow(rowBot, r + 1)
     for (let c = c0; c <= c1; c++) {
-      const tl = fieldAt(r, c)
-      const tr = fieldAt(r, c + 1)
-      const br = fieldAt(r + 1, c + 1)
-      const bl = fieldAt(r + 1, c)
+      const ck = c - c0
+      const tl = rowTop[ck]
+      const tr = rowTop[ck + 1]
+      const br = rowBot[ck + 1]
+      const bl = rowBot[ck]
       const itl = tl <= level
       const itr = tr <= level
       const ibr = br <= level
@@ -290,50 +348,63 @@ export function traceContourRings(
       if (insideCount === 0 || insideCount === 4) continue
       // 边的编号：0 上、1 右、2 下、3 左；同一条公共边两端取值顺序固定，
       // 相邻格算出的插值点坐标逐位一致，串环时能按 key 无缝接上。
-      const edgePoint = (e: number): [number, number] => {
-        if (e === 0) return [c + interp(tl, tr), r]
-        if (e === 1) return [c + 1, r + interp(tr, br)]
-        if (e === 2) return [c + interp(bl, br), r + 1]
-        return [c, r + interp(tl, bl)]
+      // 返回 [key, x, y]：避免每个线段再分配一个坐标数组。
+      const edgePoint = (e: number): [number, number, number] => {
+        if (e === 0) return [edgeKey(r, c, 0), c + interp(tl, tr), r]
+        if (e === 1) return [edgeKey(r, c + 1, 1), c + 1, r + interp(tr, br)]
+        if (e === 2) return [edgeKey(r + 1, c, 0), c + interp(bl, br), r + 1]
+        return [edgeKey(r, c, 1), c, r + interp(tl, bl)]
       }
-      if (insideCount === 2) {
-        const edges: number[] = []
-        if (itl !== itr) edges.push(0)
-        if (itr !== ibr) edges.push(1)
-        if (ibl !== ibr) edges.push(2)
-        if (itl !== ibl) edges.push(3)
-        if (edges.length === 2) addSegment(edgePoint(edges[0]), edgePoint(edges[1]))
+      // 等值线在这一格穿过哪几条边（定长 4 个槽，避免每格分配 edges 数组）
+      let edgeCount = 0
+      const edges = [0, 0, 0, 0]
+      if (itl !== itr) edges[edgeCount++] = 0
+      if (itr !== ibr) edges[edgeCount++] = 1
+      if (ibl !== ibr) edges[edgeCount++] = 2
+      if (itl !== ibl) edges[edgeCount++] = 3
+      // 非鞍点（1 内 3 外 / 3 内 1 外 / 相邻 2 内 2 外）：只穿 2 条边，一条线段
+      if (edgeCount === 2) {
+        const epA = edgePoint(edges[0])
+        const epB = edgePoint(edges[1])
+        addSegment(epA[0], [epA[1], epA[2]], epB[0], [epB[1], epB[2]])
         continue
       }
-      // 鞍点（对角两内两外）：按格心均值决定走「连内角」还是「连外角」
+      // 鞍点（对角两内两外）：4 条边都被穿过，按格心均值决定「连内角」还是「连外角」，
+      // 两条线段各切掉一个角、互不相交。
+      //
+      // 曾经这里把所有 insideCount === 2 都当成「穿 2 条边」处理，对角情形（4 条边）
+      // 直接 continue —— 该格一条线段都不出，等值线在此断成 4 个端点，整圈大环串不闭合
+      // 被丢弃（只剩零星小环），交给 Cesium 的裁剪多边形里主洞消失，原地形整片盖回编辑区。
       const centerInside = (tl + tr + br + bl) / 4 <= level
-      const corners: Array<[boolean, number, number]> = [
-        [itl, 0, 3],
-        [itr, 0, 1],
-        [ibr, 1, 2],
-        [ibl, 2, 3]
-      ]
-      for (const [inside, eA, eB] of corners) {
-        if (inside === centerInside) continue
-        addSegment(edgePoint(eA), edgePoint(eB))
+      const cornerInside = [itl, itr, ibr, ibl]
+      const cornerEA = [0, 0, 1, 2]
+      const cornerEB = [3, 1, 2, 3]
+      for (let k = 0; k < 4; k++) {
+        if (cornerInside[k] === centerInside) continue
+        const epA = edgePoint(cornerEA[k])
+        const epB = edgePoint(cornerEB[k])
+        addSegment(epA[0], [epA[1], epA[2]], epB[0], [epB[1], epB[2]])
       }
     }
+    const swap = rowTop
+    rowTop = rowBot
+    rowBot = swap
   }
 
   const rings: Array<Array<[number, number]>> = []
   const maxSteps = 8 * (Math.abs(r1 - r0) + 2) * (Math.abs(c1 - c0) + 2) + 64
   while (true) {
-    let start: string | null = null
+    let start = -1
     for (const [k, list] of outgoing) {
       if (list.length) {
         start = k
         break
       }
     }
-    if (start == null) break
+    if (start < 0) break
     const startList = outgoing.get(start)!
     let cur = start
-    let next = startList.pop() as string
+    let next = startList.pop() as number
     const ring: Array<[number, number]> = [pts.get(cur)!]
     let closed = false
     let steps = 0
@@ -349,7 +420,7 @@ export function traceContourRings(
       ring.push(pts.get(next)!)
       if (!nextList.length) break
       cur = next
-      next = nextList.pop() as string
+      next = nextList.pop() as number
     }
     if (closed && ring.length >= 3) rings.push(simplifyRing(ring))
   }
@@ -465,15 +536,31 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
   const insideAt = (i: number) => (inside ? inside[i] !== 0 : true)
 
   const fadeTo = pad + fade
+  // 距离场只关心「到渐隐带以外」：大于 fadeTo+1 的精确值对 alpha / 洞格 / 等值线都等价，
+  // 统一封顶成 DIST_CAP。封顶后：
+  //   - 增量局部重算时，边界外保留的旧距离即使来自「已被撤掉的旧笔迹」也只会偏大，
+  //     不会把 alpha 算小；等值线跨 0.5/1.5 的相邻格两端值仍只可能是整数 0↔1 / 1↔2，
+  //     插值点坐标与不封顶时逐位一致。
+  const DIST_CAP = fadeTo + 1
 
   // 「被刷动过的格」跨次保留（`moved`），配合调用方传进来的 `dirty` 矩形，
   // 每次只扫**新改动的那一块**。
-  //
-  // 早先每次都全格网重扫一遍（600 段 = 36 万格 × 4 个角、外加 3 次整数组清零），
-  // 实测一次掩膜 29ms，而它每 90ms 就要重算一次 —— 拖动时的主要卡顿就在这里。
-  // 增量之后开销只跟「编辑面积」有关，和格网有多大无关。
   const reusableMoved = !!reuse && !!reuse.moved && reuse.moved.length === cellCount
-  const incremental = reusableMoved && !!options.dirty && !!reuse!.movedRange
+  // `dirty` 必须是完整的格范围（四个数值字段）。早先调用方把顶点矩形
+  // `{ minRow, maxRow, minCol, maxCol }` 直接传进来，字段名对不上 → 下方
+  // `Math.max(0, undefined) = NaN` → 清记录 / 重扫的循环一次都不跑，增量更新
+  // 静默变成空操作（拖拽期掩膜停在上一笔，收笔才整体跳一下）。这里加一道运行时校验：
+  // 字段缺失或非法就退回全量扫描 —— 慢一点，但不会算错。
+  const dirtyRange = options.dirty as EditMaskRange | null | undefined
+  const dirtyValid =
+    !!dirtyRange &&
+    Number.isFinite(dirtyRange.minR) &&
+    Number.isFinite(dirtyRange.maxR) &&
+    Number.isFinite(dirtyRange.minC) &&
+    Number.isFinite(dirtyRange.maxC)
+  const prevFilledOk = !!reuse && !!reuse.prevFilled && reuse.prevFilled.length === cellCount
+  const incremental =
+    reusableMoved && !!reuse!.movedRange && dirtyValid && prevFilledOk
   const movedCells = reusableMoved ? (reuse!.moved as Uint8Array) : new Uint8Array(cellCount)
 
   let mR0 = incremental ? reuse!.movedRange!.minR : segments
@@ -510,7 +597,7 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
   }
 
   if (incremental) {
-    const d = options.dirty as EditMaskRange
+    const d = dirtyRange as EditMaskRange
     const r0 = Math.max(0, d.minR)
     const c0 = Math.max(0, d.minC)
     const r1 = Math.min(segments - 1, d.maxR)
@@ -543,12 +630,23 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
     reuse && reuse.filled && reuse.filled.length === cellCount
       ? reuse.filled
       : new Uint8Array(cellCount)
+  const prevFilled =
+    reuse && reuse.prevFilled && reuse.prevFilled.length === cellCount
+      ? reuse.prevFilled
+      : new Uint8Array(cellCount)
   const holeStack =
     reuse && reuse.holeStack && reuse.holeStack.length >= cellCount
       ? reuse.holeStack
       : new Int32Array(cellCount)
   filled.set(movedCells)
   if (editedRange) {
+    // 只在「被刷动过的包围盒」里做孔洞洪泛：包围盒外没有任何被刷格，
+    // 外面的未刷格一定和格网边界连通（外部），不需要从整张 36 万格格网边界
+    // 洪泛一遍。
+    const fr0 = editedRange.minR
+    const fr1 = editedRange.maxR
+    const fc0 = editedRange.minC
+    const fc1 = editedRange.maxC
     let sp = 0
     const pushOutside = (ci: number) => {
       if (filled[ci] === 0) {
@@ -556,29 +654,59 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
         holeStack[sp++] = ci
       }
     }
-    for (let c = 0; c < segments; c++) {
-      pushOutside(c)
-      pushOutside((segments - 1) * segments + c)
+    for (let c = fc0; c <= fc1; c++) {
+      pushOutside(fr0 * segments + c)
+      if (fr1 !== fr0) pushOutside(fr1 * segments + c)
     }
-    for (let r = 0; r < segments; r++) {
-      pushOutside(r * segments)
-      pushOutside(r * segments + segments - 1)
+    for (let r = fr0; r <= fr1; r++) {
+      pushOutside(r * segments + fc0)
+      if (fc1 !== fc0) pushOutside(r * segments + fc1)
     }
     while (sp > 0) {
       const ci = holeStack[--sp]
       const r = (ci / segments) | 0
       const c = ci - r * segments
-      if (r > 0) pushOutside(ci - segments)
-      if (r < segments - 1) pushOutside(ci + segments)
-      if (c > 0) pushOutside(ci - 1)
-      if (c < segments - 1) pushOutside(ci + 1)
+      if (r > fr0) pushOutside(ci - segments)
+      if (r < fr1) pushOutside(ci + segments)
+      if (c > fc0) pushOutside(ci - 1)
+      if (c < fc1) pushOutside(ci + 1)
     }
-    for (let i = 0; i < cellCount; i++) {
-      const v = filled[i]
-      // 2 = 从边界可达的外部未刷格；0 = 被笔迹围住的内部孔洞
-      filled[i] = v === 0 ? 1 : v === 2 ? 0 : 1
+    for (let r = fr0; r <= fr1; r++) {
+      const line = r * segments
+      for (let c = fc0; c <= fc1; c++) {
+        const ci = line + c
+        const v = filled[ci]
+        // 2 = 从包围盒边界可达的外部未刷格；0 = 被笔迹围住的内部孔洞
+        filled[ci] = v === 0 ? 1 : v === 2 ? 0 : 1
+      }
     }
   }
+
+  // 找出「这次哪些格的有效覆盖状态（filled）真的变了」：增量路径只需要重算
+  // 这些格附近 ± 渐隐带宽的 alpha / dist / 洞格。笔刷在已经刷过的区域里继续改
+  // 高度时 filled 一格都没变 → 后续整段重算（距离变换 / 等值线）全部可以跳过。
+  let changedCells: EditMaskRange | null = null
+  if (incremental && editedRange) {
+    let cR0 = segments
+    let cR1 = -1
+    let cC0 = segments
+    let cC1 = -1
+    for (let r = editedRange.minR; r <= editedRange.maxR; r++) {
+      const line = r * segments
+      for (let c = editedRange.minC; c <= editedRange.maxC; c++) {
+        const ci = line + c
+        if (filled[ci] === prevFilled[ci]) continue
+        if (r < cR0) cR0 = r
+        if (r > cR1) cR1 = r
+        if (c < cC0) cC0 = c
+        if (c > cC1) cC1 = c
+      }
+    }
+    if (cR1 >= 0) changedCells = { minR: cR0, maxR: cR1, minC: cC0, maxC: cC1 }
+  }
+  // 当前 filled 留作下一次增量的对比基准
+  prevFilled.set(filled)
+
   const buffers: EditMaskBuffers = {
     alpha,
     cells,
@@ -587,65 +715,121 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
     moved: movedCells,
     movedRange: editedRange,
     filled,
-    holeStack
+    prevFilled,
+    holeStack,
+    active: reuse ? reuse.active : undefined,
+    range: reuse ? reuse.range : undefined,
+    rings: reuse ? reuse.rings : undefined,
+    clipCount: reuse ? reuse.clipCount : undefined,
+    clipAttempt: reuse ? reuse.clipAttempt : undefined
+  }
+
+  if (incremental && !changedCells) {
+    // 覆盖状态没变：掩膜、洞环与上一次完全一致，直接复用。
+    // （movedRange 可能因为「被圈进已填孔洞的刷动格」变宽，已写进 buffers。）
+    const prevActive = buffers.active === true && !!buffers.range
+    const prevRings = prevActive && buffers.rings ? buffers.rings : []
+    return {
+      alpha,
+      active: prevActive,
+      range: prevActive ? (buffers.range as EditMaskRange) : null,
+      cells,
+      clipCells,
+      rings: prevRings,
+      buffers
+    }
   }
 
   if (!editedRange) {
     alpha.fill(0)
     cells.fill(0)
     clipCells.fill(0)
+    dist.fill(DIST_CAP)
+    buffers.active = false
+    buffers.range = null
+    buffers.rings = []
+    buffers.clipCount = 0
     return { alpha, active: false, range: null, cells, clipCells, rings: [], buffers }
   }
 
-  // 顶点范围（含端点）与格范围：距离超过 fadeTo 的地方 alpha 恒为 0，
-  // 没必要参与后续扫描。
-  const vRow0 = Math.max(0, editedRange.minR - fadeTo)
-  const vRow1 = Math.min(segments, editedRange.maxR + 1 + fadeTo)
-  const vCol0 = Math.max(0, editedRange.minC - fadeTo)
-  const vCol1 = Math.min(segments, editedRange.maxC + 1 + fadeTo)
-  const cRow0 = vRow0
-  const cRow1 = Math.min(segments - 1, vRow1 - 1)
-  const cCol0 = vCol0
-  const cCol1 = Math.min(segments - 1, vCol1 - 1)
+  // 完整范围（用于环追踪 / 范围扫描 / 回退兜底）
+  const fVr0 = Math.max(0, editedRange.minR - fadeTo)
+  const fVr1 = Math.min(segments, editedRange.maxR + 1 + fadeTo)
+  const fVc0 = Math.max(0, editedRange.minC - fadeTo)
+  const fVc1 = Math.min(segments, editedRange.maxC + 1 + fadeTo)
+  const fullCellR0 = fVr0
+  const fullCellR1 = Math.min(segments - 1, fVr1 - 1)
+  const fullCellC0 = fVc0
+  const fullCellC1 = Math.min(segments - 1, fVc1)
+
+  // 本次需要重算的顶点矩形
+  let vr0: number
+  let vr1: number
+  let vc0: number
+  let vc1: number
+  if (incremental && changedCells) {
+    vr0 = Math.max(0, changedCells.minR - fadeTo)
+    vr1 = Math.min(segments, changedCells.maxR + 1 + fadeTo)
+    vc0 = Math.max(0, changedCells.minC - fadeTo)
+    vc1 = Math.min(segments, changedCells.maxC + 1 + fadeTo)
+  } else {
+    vr0 = fVr0
+    vr1 = fVr1
+    vc0 = fVc0
+    vc1 = fVc1
+  }
 
   // 只清「这次要写」的那一块：增量路径下，范围外的 alpha / dist 本来就是对的。
   if (!incremental) {
     alpha.fill(0)
     cells.fill(0)
     clipCells.fill(0)
-    dist.fill(INF)
+    dist.fill(DIST_CAP)
   } else {
-    for (let r = vRow0; r <= vRow1; r++) {
-      const from = r * stride + vCol0
-      const to = r * stride + vCol1 + 1
+    for (let r = vr0; r <= vr1; r++) {
+      const from = r * stride + vc0
+      const to = r * stride + vc1 + 1
       alpha.fill(0, from, to)
-      dist.fill(INF, from, to)
+      dist.fill(DIST_CAP, from, to)
     }
-    for (let r = cRow0; r <= cRow1; r++) {
-      const from = r * segments + cCol0
-      cells.fill(0, from, from + (cCol1 - cCol0) + 1)
-      clipCells.fill(0, from, from + (cCol1 - cCol0) + 1)
+    const ur0 = Math.max(0, vr0 - 1)
+    const ur1 = Math.min(segments - 1, vr1)
+    const uc0 = Math.max(0, vc0 - 1)
+    const uc1 = Math.min(segments - 1, vc1)
+    for (let r = ur0; r <= ur1; r++) {
+      const from = r * segments + uc0
+      const to = from + (uc1 - uc0) + 1
+      cells.fill(0, from, to)
+      clipCells.fill(0, from, to)
     }
   }
 
   // 种下距离场的 0：四个角都在有效编辑区（原笔迹或内部填充）里的格
-  for (let r = cRow0; r <= cRow1; r++) {
+  const sr0 = Math.max(0, vr0 - 1)
+  const sr1 = Math.min(segments - 1, vr1)
+  const sc0 = Math.max(0, vc0 - 1)
+  const sc1 = Math.min(segments - 1, vc1)
+  for (let r = sr0; r <= sr1; r++) {
     const line = r * stride
     const cellLine = r * segments
-    for (let c = cCol0; c <= cCol1; c++) {
+    for (let c = sc0; c <= sc1; c++) {
       if (!filled[cellLine + c]) continue
       const i = line + c
-      dist[i] = 0
-      dist[i + 1] = 0
-      dist[i + stride] = 0
-      dist[i + stride + 1] = 0
+      if (r >= vr0 && r <= vr1) {
+        if (c >= vc0 && c <= vc1) dist[i] = 0
+        if (c + 1 >= vc0 && c + 1 <= vc1) dist[i + 1] = 0
+      }
+      if (r + 1 >= vr0 && r + 1 <= vr1) {
+        if (c >= vc0 && c <= vc1) dist[i + stride] = 0
+        if (c + 1 >= vc0 && c + 1 <= vc1) dist[i + stride + 1] = 0
+      }
     }
   }
 
-  // 2. 两遍切比雪夫距离变换（单位：格），只扫笔迹附近。
-  //    范围外的 dist 保持 INF —— 那些顶点离笔迹一定超过 fadeTo。
-  for (let r = vRow0; r <= vRow1; r++) {
-    for (let c = vCol0; c <= vCol1; c++) {
+  // 2. 两遍切比雪夫距离变换（单位：格），只扫本次更新的矩形。
+  //    矩形外保留的旧值就是合法边界条件（见 DIST_CAP 注释）。
+  for (let r = vr0; r <= vr1; r++) {
+    for (let c = vc0; c <= vc1; c++) {
       const i = r * stride + c
       let d = dist[i]
       if (c > 0 && dist[i - 1] + 1 < d) d = dist[i - 1] + 1
@@ -654,11 +838,12 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
         if (c > 0 && dist[i - stride - 1] + 1 < d) d = dist[i - stride - 1] + 1
         if (c < segments && dist[i - stride + 1] + 1 < d) d = dist[i - stride + 1] + 1
       }
+      if (d > DIST_CAP) d = DIST_CAP
       dist[i] = d
     }
   }
-  for (let r = vRow1; r >= vRow0; r--) {
-    for (let c = vCol1; c >= vCol0; c--) {
+  for (let r = vr1; r >= vr0; r--) {
+    for (let c = vc1; c >= vc0; c--) {
       const i = r * stride + c
       let d = dist[i]
       if (c < segments && dist[i + 1] + 1 < d) d = dist[i + 1] + 1
@@ -667,17 +852,14 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
         if (c < segments && dist[i + stride + 1] + 1 < d) d = dist[i + stride + 1] + 1
         if (c > 0 && dist[i + stride - 1] + 1 < d) d = dist[i + stride - 1] + 1
       }
+      if (d > DIST_CAP) d = DIST_CAP
       dist[i] = d
     }
   }
 
   // 3. alpha：平台 + 渐隐；块最外圈 margin 格直接归零（那里是块面的羽化带，挖洞会透空）
-  let minR = segments
-  let maxR = -1
-  let minC = segments
-  let maxC = -1
-  for (let r = vRow0; r <= vRow1; r++) {
-    for (let c = vCol0; c <= vCol1; c++) {
+  for (let r = vr0; r <= vr1; r++) {
+    for (let c = vc0; c <= vc1; c++) {
       const i = r * stride + c
       if (!insideAt(i)) continue
       if (margin > 0 && (r < margin || c < margin || r > segments - margin || c > segments - margin)) {
@@ -688,13 +870,146 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
       alpha[i] = d <= pad ? 1 : Math.max(0, 1 - (d - pad) / fade)
     }
   }
+
+  // cells：任何一角 alpha>0 的格可见
+  const uR0 = Math.max(0, vr0 - 1)
+  const uR1 = Math.min(segments - 1, vr1)
+  const uC0 = Math.max(0, vc0 - 1)
+  const uC1 = Math.min(segments - 1, vc1)
+  for (let r = uR0; r <= uR1; r++) {
+    const line = r * stride
+    const cellLine = r * segments
+    for (let c = uC0; c <= uC1; c++) {
+      const i = line + c
+      const a = Math.max(alpha[i], alpha[i + 1], alpha[i + stride], alpha[i + stride + 1])
+      cells[cellLine + c] = a > 0 ? 1 : 0
+    }
+  }
+
+  // 4. 洞口：四角都在「平台再内缩 inset 格」以内的格，且避开块边界羽化带。
+  //    洞环在距离场上取等值线，跨格边线性插值，边界是斜切而不是方齿。
+  const writeClipRect = (
+    r0: number,
+    c0: number,
+    r1: number,
+    c1: number,
+    limit: number,
+    clearExisting: boolean
+  ): number => {
+    let cnt = 0
+    for (let r = r0; r <= r1; r++) {
+      const line = r * stride
+      const cellLine = r * segments
+      if (clearExisting) clipCells.fill(0, cellLine + c0, cellLine + c1 + 1)
+      if (margin > 0 && (r < margin || r > segments - 1 - margin)) continue
+      for (let c = c0; c <= c1; c++) {
+        if (margin > 0 && (c < margin || c > segments - 1 - margin)) continue
+        const i = line + c
+        const d = Math.max(dist[i], dist[i + 1], dist[i + stride], dist[i + stride + 1])
+        if (d > limit) continue
+        if (!insideAt(i) || !insideAt(i + 1) || !insideAt(i + stride) || !insideAt(i + stride + 1)) {
+          continue
+        }
+        const ci = cellLine + c
+        if (clearExisting || clipCells[ci] === 0) {
+          if (clipCells[ci] === 0) cnt++
+          clipCells[ci] = 1
+        }
+      }
+    }
+    return cnt
+  }
+
+  let clipCount = 0
+  let usedAttempt = inset
+  if (incremental) {
+    const prevCount =
+      typeof reuse!.clipCount === 'number' && Number.isFinite(reuse!.clipCount)
+        ? reuse!.clipCount
+        : 0
+    const prevAttempt =
+      typeof reuse!.clipAttempt === 'number' && Number.isFinite(reuse!.clipAttempt)
+        ? reuse!.clipAttempt
+        : inset
+    if (prevAttempt !== inset) {
+      // 上一次薄笔迹回退到过更小的内缩层级：整片 clipCells 的口径都和 inset 不一致，
+      // 直接按 inset 重新走一遍全范围尝试，避免新旧口径混在一起。
+      clipCount = 0
+      usedAttempt = inset
+      for (let attempt = inset; attempt >= 0 && !clipCount; attempt--) {
+        usedAttempt = attempt
+        clipCount = writeClipRect(
+          fullCellR0,
+          fullCellC0,
+          fullCellR1,
+          fullCellC1,
+          pad - attempt,
+          true
+        )
+      }
+    } else {
+      // 先把本次更新区域里旧的洞格清掉并统计被移除的数量
+      let removed = 0
+      for (let r = uR0; r <= uR1; r++) {
+        const cellLine = r * segments
+        for (let c = uC0; c <= uC1; c++) {
+          if (clipCells[cellLine + c]) removed++
+        }
+      }
+      for (let r = uR0; r <= uR1; r++) {
+        const cellLine = r * segments
+        clipCells.fill(0, cellLine + uC0, cellLine + uC1 + 1)
+      }
+      const added = writeClipRect(uR0, uC0, uR1, uC1, pad - inset, false)
+      clipCount = prevCount - removed + added
+      if (clipCount <= 0 && inset > 0) {
+        // 整个编辑区在当前层级的洞格都没了：从更小的内缩量逐级重试（与全量一致）
+        clipCount = 0
+        usedAttempt = 0
+        for (let attempt = inset - 1; attempt >= 0; attempt--) {
+          clipCount = writeClipRect(
+            fullCellR0,
+            fullCellC0,
+            fullCellR1,
+            fullCellC1,
+            pad - attempt,
+            true
+          )
+          if (clipCount > 0) {
+            usedAttempt = attempt
+            break
+          }
+        }
+      }
+    }
+  } else {
+    clipCount = 0
+    usedAttempt = inset
+    for (let attempt = inset; attempt >= 0 && !clipCount; attempt--) {
+      usedAttempt = attempt
+      clipCount = writeClipRect(
+        fullCellR0,
+        fullCellC0,
+        fullCellR1,
+        fullCellC1,
+        pad - attempt,
+        true
+      )
+    }
+  }
+
+  // 统计可见格范围（使用 alpha 的判定，与 cells 完全同口径）
+  let minR = segments
+  let maxR = -1
+  let minC = segments
+  let maxC = -1
   let visible = 0
-  for (let r = cRow0; r <= cRow1; r++) {
-    for (let c = cCol0; c <= cCol1; c++) {
-      const i = r * stride + c
+  for (let r = fullCellR0; r <= fullCellR1; r++) {
+    const line = r * stride
+    for (let c = fullCellC0; c <= fullCellC1; c++) {
+      const i = line + c
       const a = Math.max(alpha[i], alpha[i + 1], alpha[i + stride], alpha[i + stride + 1])
       if (a <= 0) continue
-      cells[r * segments + c] = 1
       visible++
       if (r < minR) minR = r
       if (r > maxR) maxR = r
@@ -702,68 +1017,58 @@ export function buildEditMask(options: EditMaskOptions): EditMaskResult {
       if (c > maxC) maxC = c
     }
   }
-  if (!visible) return { alpha, active: false, range: null, cells, clipCells, rings: [], buffers }
-
-  // 4. 洞口：四角都在「平台再内缩 inset 格」以内的格，且避开块边界羽化带。
-  //    内缩是为了让洞边一定压在 alpha=1 的区域里，渐隐带底下仍保留真实地形。
-  //
-  //    洞环不再沿格子外边界直角描边（那会形成一格一个方齿的锯齿），而是在距离场
-  //    上取「limit + 半格」的等值线：边界落在格内任意位置、拐角被斜切成 45°，
-  //    同时等值线仍完全落在 dist ≤ pad 的实心平台里（相邻格距离最多差 1 格），
-  //    洞边依然是 alpha=1，不会透空。inset=0 时无法再外扩半格（会碰渐隐带），
-  //    保留旧的格边追踪。
-  let clipCount = 0
-  let usedAttempt = inset
-  for (let attempt = inset; attempt >= 0 && !clipCount; attempt--) {
-    usedAttempt = attempt
-    for (let r = cRow0; r <= cRow1; r++) {
-      const from = r * segments + cCol0
-      clipCells.fill(0, from, from + (cCol1 - cCol0) + 1)
-    }
-    const limit = pad - attempt
-    for (let r = cRow0; r <= cRow1; r++) {
-      if (margin > 0 && (r < margin || r > segments - 1 - margin)) continue
-      for (let c = cCol0; c <= cCol1; c++) {
-        if (margin > 0 && (c < margin || c > segments - 1 - margin)) continue
-        const i = r * stride + c
-        const d = Math.max(dist[i], dist[i + 1], dist[i + stride], dist[i + stride + 1])
-        if (d > limit) continue
-        if (!insideAt(i) || !insideAt(i + 1) || !insideAt(i + stride) || !insideAt(i + stride + 1)) {
-          continue
-        }
-        clipCells[r * segments + c] = 1
-        clipCount++
-      }
-    }
+  if (!visible) {
+    buffers.active = false
+    buffers.range = null
+    buffers.rings = []
+    buffers.clipCount = 0
+    return { alpha, active: false, range: null, cells, clipCells, rings: [], buffers }
   }
 
   let rings: Array<Array<[number, number]>> = []
   if (clipCount) {
     if (usedAttempt >= 1) {
       const level = pad - usedAttempt + 0.5
-      const fieldAt = (r: number, c: number): number => {
-        if (r < 0 || c < 0 || r > segments || c > segments) return INF
-        const i = r * stride + c
-        if (!insideAt(i)) return INF
-        if (margin > 0 && (r < margin || c < margin || r > segments - margin || c > segments - margin)) {
-          return INF
+      rings = traceContourRings(
+        null as unknown as (r: number, c: number) => number,
+        level,
+        fullCellR0,
+        fullCellR1,
+        fullCellC0,
+        fullCellC1,
+        { dist, inside, segments, margin }
+      )
+      // 兜底校验：等值线追踪出来的环，面积总和应当和洞格数（clipCount）对得上
+      // （半格等值线比格子略大，正常约 1.0~1.2 倍）。对不上说明追踪漏了大环 / 断链，
+      // 这时宁可退回逐格直角边界描环（粗糙但一定闭合），也绝不能把残缺的环交给
+      // Cesium 裁剪——主洞缺失会让原地形整片盖回编辑区（平滑收笔后“坑被填平”）。
+      if (rings.length) {
+        let areaSum = 0
+        for (const ring of rings) {
+          let a = 0
+          for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+            a += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1]
+          }
+          areaSum += Math.abs(a) / 2
         }
-        return dist[i]
+        if (areaSum < clipCount * 0.5 || areaSum > clipCount * 2.5) rings = []
       }
-      rings = traceContourRings(fieldAt, level, cRow0, cRow1, cCol0, cCol1)
     }
     if (!rings.length) {
-      rings = traceMaskRings(clipCells, segments, { minR: cRow0, maxR: cRow1, minC: cCol0, maxC: cCol1 })
+      rings = traceMaskRings(clipCells, segments, {
+        minR: fullCellR0,
+        maxR: fullCellR1,
+        minC: fullCellC0,
+        maxC: fullCellC1
+      })
     }
   }
 
-  return {
-    alpha,
-    active: true,
-    range: { minR: Math.max(0, minR), maxR, minC: Math.max(0, minC), maxC },
-    cells,
-    clipCells,
-    rings,
-    buffers
-  }
+  const range = { minR: Math.max(0, minR), maxR, minC: Math.max(0, minC), maxC }
+  buffers.active = true
+  buffers.range = range
+  buffers.rings = rings
+  buffers.clipCount = clipCount
+  buffers.clipAttempt = usedAttempt
+  return { alpha, active: true, range, cells, clipCells, rings, buffers }
 }

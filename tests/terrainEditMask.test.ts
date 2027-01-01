@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import {
   buildEditMask,
   simplifyClipRing,
+  traceContourRings,
   traceMaskRings
 } from '../src/utils/cesiumPluginsExtends/libs/terrain/terrainEditMask'
 
@@ -350,6 +351,163 @@ describe('buildEditMask 增量扫描', () => {
     const full = buildEditMask(opts)
     expect(Array.from(back.alpha)).toEqual(Array.from(full.alpha))
     expect(Array.from(back.cells)).toEqual(Array.from(full.cells))
+  })
+
+  it('增量扫描每一步都与全量一致：消除毛刺 / 回填 / 孤立碎点时主洞环不能丢', () => {
+    // 录屏回归（平滑收笔后原地形盖回）：真正拿增量结果和「新建缓冲的全量结果」对比，
+    // 覆盖负向回填、孤立碎点（平滑笔刷边缘渗写）、对角相接（等值线鞍点）三种情况。
+    const seg = 80
+    const grid = flatGrid(seg)
+    let reuse: any = null
+    let seed = 0x2f6e2b1
+    const rand = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff)
+    const baseOpts = { padCells: 1, fadeCells: 2, clipInsetCells: 1 }
+    // 先整片下沉一块（模拟下沉 / 整平挖的坑）
+    sinkCellBlock(grid, 18, 48, 18, 48, 20)
+    const ringKey = (rings: Array<Array<[number, number]>>) =>
+      JSON.stringify(rings.map((r) => r.map(([x, y]) => [Math.round(x * 1e3), Math.round(y * 1e3)])))
+
+    for (let step = 0; step < 24; step++) {
+      // 每次改一小块顶点：先回填、再稍微改深、再在外缘放碎点
+      const r0 = 15 + Math.floor(rand() * 30)
+      const c0 = 15 + Math.floor(rand() * 30)
+      const r1 = Math.min(seg - 1, r0 + 2 + Math.floor(rand() * 8))
+      const c1 = Math.min(seg - 1, c0 + 2 + Math.floor(rand() * 8))
+      const delta = step % 3 === 0 ? -1.5 : step % 3 === 1 ? 0.7 : -(0.2 + rand() * 3)
+      for (let r = r0; r <= r1; r++) {
+        for (let c = c0; c <= c1; c++) grid.current[r * grid.stride + c] -= delta
+      }
+      // 顶点范围 → 格范围：顶点 r 参与格 r-1 与 r（与 TerrainEdit._refreshEditRegion 一致）
+      const dirty = {
+        minR: Math.max(0, r0 - 1),
+        maxR: r1,
+        minC: Math.max(0, c0 - 1),
+        maxC: c1
+      }
+      const inc = buildEditMask({ ...grid, ...baseOpts, reuse, dirty })
+      reuse = inc.buffers
+      const full = buildEditMask({ ...grid, ...baseOpts })
+      expect(inc.active).toBe(full.active)
+      expect(Array.from(inc.buffers.moved)).toEqual(Array.from(full.buffers.moved))
+      expect(Array.from(inc.cells)).toEqual(Array.from(full.cells))
+      expect(Array.from(inc.clipCells)).toEqual(Array.from(full.clipCells))
+      expect(ringKey(inc.rings)).toBe(ringKey(full.rings))
+    }
+  })
+
+  it('dirty 字段非法时退回全量扫描（不会再静默空转）', () => {
+    const grid = flatGrid(32)
+    sinkCellBlock(grid, 10, 14, 10, 14, 20)
+    const opts = { ...grid, padCells: 2, fadeCells: 2, clipInsetCells: 1 }
+    const first = buildEditMask(opts)
+    // 模拟早先的字段名错配：把顶点矩形 { minRow... } 硬塞成 dirty
+    const badDirty = { minRow: 9, maxRow: 14, minCol: 9, maxCol: 14 } as any
+    sinkCellBlock(grid, 18, 22, 18, 22, 20)
+    const next = buildEditMask({ ...opts, reuse: first.buffers, dirty: badDirty })
+    const full = buildEditMask(opts)
+    expect(next.cells[20 * 32 + 20]).toBe(1)
+    expect(Array.from(next.cells)).toEqual(Array.from(full.cells))
+    expect(Array.from(next.clipCells)).toEqual(Array.from(full.clipCells))
+  })
+})
+
+describe('traceContourRings 鞍点（对角两内两外）', () => {
+  /** 用「被刷动的格」造一份与 buildEditMask 同口径的切比雪夫 dist 场（洞格角点=0） */
+  function distFromCells(seg: number, cells: Array<[number, number]>) {
+    const stride = seg + 1
+    const dist = new Float32Array(stride * stride).fill(1e6)
+    for (const [r, c] of cells) {
+      dist[r * stride + c] = 0
+      dist[r * stride + c + 1] = 0
+      dist[(r + 1) * stride + c] = 0
+      dist[(r + 1) * stride + c + 1] = 0
+    }
+    // 真实 dist 场：0 是洞格角点，其余顶点按切比雪夫距离向外递增（这里只需 1 就够撑起 0.5 等值线）
+    for (let i = 0; i < dist.length; i++) if (dist[i] > 0.5) dist[i] = 1
+    return { dist, stride }
+  }
+  const area = (ring: number[][]) => {
+    let s = 0
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      s += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1]
+    }
+    return Math.abs(s) / 2
+  }
+
+  it('对角相隔一格的碎块在鞍点格处不断链：闭合环数量与面积都对', () => {
+    const seg = 16
+    const { dist, stride } = distFromCells(seg, [[4, 4], [6, 6]])
+    const fieldAt = (r: number, c: number) => (r < 0 || c < 0 || r > seg || c > seg ? 1e6 : dist[r * stride + c])
+    const rings = traceContourRings(fieldAt, 0.5, 0, seg - 1, 0, seg - 1)
+    // 鞍点格 (5,5) 的 4 个角是「对角两内两外」：漏掉它，等值线在此断成 4 个端点，
+    // 两条链都串不成闭环被丢弃（旧实现返回 0 个环）。按格心均值连内角后两碎块并成一圈。
+    expect(rings.length).toBe(1)
+    let total = 0
+    for (const ring of rings) {
+      expect(ring.length).toBeGreaterThanOrEqual(3)
+      total += area(ring)
+    }
+    // 鞍点处连内角：两块碎格并成一条闭合环（各自外扩半格 + 中间细颈），面积远大于 0
+    expect(total).toBeGreaterThan(1.5)
+    const ring = rings[0]
+    const inside = (px: number, py: number) => {
+      let hit = false
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const [xi, yi] = ring[i]
+        const [xj, yj] = ring[j]
+        if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) hit = !hit
+      }
+      return hit
+    }
+    expect(inside(4.5, 4.5)).toBe(true)
+    expect(inside(6.5, 6.5)).toBe(true)
+  })
+
+  it('大地块 + 贴着边界的对角碎点：主洞环完整，所有洞格中心都落在环内', () => {
+    const seg = 48
+    const grid = flatGrid(seg)
+    sinkCellBlock(grid, 10, 34, 10, 34, 20)
+    // 在主块拐角外侧斜着撒一串孤立碎点（平滑笔刷边缘渗写的典型形态）
+    const specks: Array<[number, number]> = []
+    for (let k = 0; k < 8; k++) {
+      const r = 35 + k
+      const c = 35 + k
+      if (r < seg && c < seg) {
+        sinkCellBlock(grid, r, r, c, c, 0.3)
+        specks.push([r, c])
+      }
+    }
+    // 紧贴主块右边界外一列的对角碎点（与主块只在对角相接 → 边界等值线出现鞍点）
+    for (let k = 0; k < 6; k++) {
+      sinkCellBlock(grid, 12 + k * 2, 12 + k * 2, 36, 36, 0.3)
+    }
+    const mask = buildEditMask({ ...grid, padCells: 1, fadeCells: 2, clipInsetCells: 1 })
+    const rings = mask.rings
+    expect(rings.length).toBeGreaterThanOrEqual(1)
+    const biggest = rings.reduce((a, b) => (area(b) > area(a) ? b : a))
+    // 主环必须包住主块（以前鞍点断链时主环整圈被丢弃，只剩碎点小环甚至一个不剩）
+    expect(area(biggest)).toBeGreaterThan(20 * 20)
+    const insideAny = (px: number, py: number) => {
+      for (const ring of rings) {
+        let inside = false
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+          const [xi, yi] = ring[i]
+          const [xj, yj] = ring[j]
+          if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside
+        }
+        if (inside) return true
+      }
+      return false
+    }
+    let solid = 0
+    for (let r = 0; r < seg; r++) {
+      for (let c = 0; c < seg; c++) {
+        if (!mask.clipCells[r * seg + c]) continue
+        solid++
+        expect(insideAny(c + 0.5, r + 0.5)).toBe(true)
+      }
+    }
+    expect(solid).toBeGreaterThan(400)
   })
 })
 

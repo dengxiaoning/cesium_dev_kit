@@ -6,7 +6,7 @@
  */
 import type { TerrainBrushImpact, TerrainGrid } from '../terrainGrid'
 
-/** 整平拖拽参数（整条路径扫掠范围内按局部工作面压平） */
+/** 整平拖拽参数（整条路径扫掠范围内按同一水平目标面压平） */
 export interface TerrainLevelStrokeOptions {
   /** 本笔经过的路径点（起点 -> 中间点 -> 当前终点） */
   points: Array<{ lng: number; lat: number }>
@@ -16,10 +16,8 @@ export interface TerrainLevelStrokeOptions {
   strength?: number
   /**
    * 显式目标标高（米）。给了就整片压到该绝对标高（可上可下，同一水平面）；
-   * 不给则自动：沿整条路径逐点取「落笔处附近原地面的主地面高程」，连成一条跟随
-   * 沿线地形的局部目标面（削高填低：坑洼填到目标面、凸起削到目标面）。
-   * 目标面跟着路径走而不是锁死落笔点一个绝对标高，长距离拖过梯田 / 台阶 / 陡坡时
-   * 不会把整条扫掠带拉成一个几百米长的大平台。
+   * 不给则自动：取「落笔点附近原地面的主地面高程」作为整笔唯一的水平目标面
+   * （削高填低：坑洼 / 低台阶填到目标面、凸起 / 高台削到目标面，一遍抹平）。
    */
   targetHeight?: number | null
   /**
@@ -52,9 +50,9 @@ interface PathProjection {
  * 整平拖拽：对「起点 → 中间点 → 终点」整条路径扫掠到的笔刷范围（胶囊/圆盘）
  * 一次性按局部目标面削高填低，不再受台阶落差逐级限深、也不再逐点叠圆章。
  *
- * - 自动目标：沿路径逐点取该处附近原地面（`strokeBase`）的主地面高程（局部圆盘采样，
- *   剔除陡壁样本，多平台票数接近时优先较低平台；无主峰时退回中位高程），按里程插值
- *   得到一条平滑跟随地形的局部目标面。单点落笔等价于取落笔处的主地面高程。
+ * - 自动目标：只取落笔点附近原地面（`strokeBase`）的主地面高程（局部圆盘采样，
+ *   剔除陡壁样本，多平台票数接近时优先较低平台；无主峰时退回中位高程），整笔锁定
+ *   成同一个水平目标面——拖过起伏 / 台阶地面时整条扫掠带都被压成这一块水平面。
  * - 手动目标：整片压到指定目标标高（同一水平面）。
  * - 每次计算都基于本笔开始时的 `strokeBase` 从原地面重算，同一区域反复整平幂等，
  *   不会越压越深、越压越坑。
@@ -537,67 +535,30 @@ export function applyLevelStrokePath(
     return n > 0 ? sum / n : medianOf(pool)
   }
 
-  // 自动目标面：沿路径逐点取局部主地面高程，做成随里程变化的折线目标
+  // 自动目标：取「落笔点」附近原地面的主地面高程，整笔锁定成同一个水平目标面。
+  //
+  // 为什么不能沿路径逐点取目标：拖过起伏 / 凹凸的地面时，逐点目标本身就跟着原地形
+  // 起伏走，整平结果只是把「垂直拖动方向」压平，沿拖动方向仍然保留原来的山包与坑洼
+  // ——用户看到的就是「整平了但地面还是坑坑洼洼没抹平」。面板文案约定得很清楚：
+  // 自动 = 落笔点附近主地面高程作为一个水平目标面（不被周围高墙 / 高阶地抬高），
+  // 削高填低。单点落笔等价于取落笔处主地面高程；手动目标仍是压到指定绝对标高。
   let targetAt: (s: number) => number
   let displayTarget: number
   if (manual != null) {
     displayTarget = manual
     targetAt = () => manual
   } else {
-    const raw: number[] = new Array(px.length)
-    let fallback = NaN
-    for (let i = 0; i < px.length; i++) {
-      const h = localPlatformAt(px[i], py[i])
-      if (h != null && Number.isFinite(h)) {
-        raw[i] = h
-        if (!Number.isFinite(fallback)) fallback = h
-      } else {
-        raw[i] = NaN
-      }
+    let h = localPlatformAt(px[0], py[0])
+    if (h == null || !Number.isFinite(h)) {
+      // 落笔点附近没有有效高度（块边 / 全 NaN）：退回落笔点所在格网顶点的原始高程
+      const c = clamp(Math.round((pts[0].lng - b.minLng) / grid.dLng), 0, grid.segments)
+      const r = clamp(Math.round((pts[0].lat - b.minLat) / grid.dLat), 0, grid.segments)
+      const hv = baseArr[r * grid.stride + c]
+      h = Number.isFinite(hv) ? hv : 0
     }
-    // 缺失点用前一有效值 / 全局兜底填补
-    let lastValid = NaN
-    for (let i = 0; i < px.length; i++) {
-      if (Number.isFinite(raw[i])) lastValid = raw[i]
-      else if (Number.isFinite(lastValid)) raw[i] = lastValid
-    }
-    lastValid = NaN
-    for (let i = px.length - 1; i >= 0; i--) {
-      if (Number.isFinite(raw[i])) lastValid = raw[i]
-      else if (Number.isFinite(lastValid)) raw[i] = lastValid
-    }
-    for (let i = 0; i < px.length; i++) {
-      if (!Number.isFinite(raw[i])) raw[i] = Number.isFinite(fallback) ? fallback : 0
-    }
-    // 3 点中值滤波去掉单点跳变，避免目标折线抖动
-    const smooth: number[] = new Array(px.length)
-    for (let i = 0; i < px.length; i++) {
-      if (px.length >= 3 && i > 0 && i < px.length - 1) {
-        const a = raw[i - 1]
-        const m = raw[i]
-        const c = raw[i + 1]
-        smooth[i] = a > m ? (m > c ? m : a > c ? c : a) : a > c ? a : m > c ? c : m
-      } else {
-        smooth[i] = raw[i]
-      }
-    }
-    displayTarget = smooth[0]
-    targetAt = (s: number): number => {
-      if (px.length === 1 || totalLen <= 1e-6) return smooth[0]
-      if (s <= 0) return smooth[0]
-      if (s >= totalLen) return smooth[px.length - 1]
-      // 找到 s 所在的路径段（pathDist 单调递增）
-      let lo = 0
-      let hi = px.length - 1
-      while (hi - lo > 1) {
-        const mid = (lo + hi) >> 1
-        if (pathDist[mid] <= s) lo = mid
-        else hi = mid
-      }
-      const seg = pathDist[hi] - pathDist[lo]
-      const t = seg > 1e-9 ? (s - pathDist[lo]) / seg : 0
-      return smooth[lo] + (smooth[hi] - smooth[lo]) * t
-    }
+    const fixed = h
+    displayTarget = fixed
+    targetAt = () => fixed
   }
 
   let changed = 0

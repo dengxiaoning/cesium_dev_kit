@@ -27,6 +27,14 @@ const METERS_PER_DEG_LAT = 111319.49079327358
 const DEFAULT_BRUSH_RATE = 1
 const DEFAULT_BRUSH_SMOOTHNESS = 0.5
 const DEFAULT_BRUSH_CORE = 0.9
+/**
+ * 单顶点最小有效改动量（米）。
+ *
+ * 与掩膜判定「这一格被动过」的阈值 EDIT_EPS（0.05m）保持一致：笔刷边缘权重趋近 0 的地方
+ * 算出来的改动只有几毫米到几厘米，肉眼看不出来，却会让掩膜在编辑区外缘多出一圈零散的
+ * 「已改动」碎格 —— 洞口轮廓随之长出毛刺 / 碎环。低于该阈值的写入直接忽略。
+ */
+const MIN_WRITE_DELTA = 0.05
 
 function clamp(value: number, min: number, max: number): number {
   return value < min ? min : value > max ? max : value
@@ -109,6 +117,8 @@ export function applySmoothBrush(
       const avg = sampleAt(row, col)
       if (!Number.isFinite(avg)) continue
       const next = h0 + (avg - h0) * k
+      // 边缘弱笔触：改动量还没到掩膜能识别的阈值，不写（见 MIN_WRITE_DELTA）
+      if (Math.abs(next - h0) <= MIN_WRITE_DELTA) continue
       const cur = grid.current[index]
       if (Math.abs(next - cur) > 1e-6) {
         grid.current[index] = next

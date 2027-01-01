@@ -201,6 +201,34 @@ kit.terrainEdit.clearSurfacePatches() // 全部清掉，回到原始影像
 手绘区域画完后重新刷地形也会保留（重新采样影像后自动重烘焙），但 `clear()` 会一起清掉；
 快照只记 URL 来源的贴图，本地 `File` 来源的在 `importData()` 后需要重新上传。
 
+### 地表贴图烘焙策略与缓存
+
+默认是「快档 + 后台升清」两段式：先用 2048 快档几秒内铺满编辑区，再后台换成高清。可以用模块选项
+`textureBake` 或运行时 `setTextureBakeOptions()` 改两档参数（`maxSize` / `maxTiles` / `metersPerPixel` /
+`timeoutMs` / `concurrency` / `retries`），也可以 `quick: null` 跳过快档一次烘到位，或 `upgrade: null`
+关掉升清只烘快档一次。
+
+- 缓存按「经纬度范围 + 影像图层签名」复用：切回做过的区域、撤销重做、套模板、恢复同一范围的格网（含 `clear()` 后重新载入），
+  只要范围和影像没变就直接套用已烘好的画布；已是最终档的缓存命中后不再调用升清，也不会再发瓦片请求。
+- `textureBake.cache` 可接持久化钩子（`{ load, save?, delete? }`），或直接用内置的
+  `createIndexedDBTextureCache()`（从 `cesium_dev_kit/terrain` 引入），页面重开也能零请求复用。
+- `applyCachedTexture(entry, { regionId?, complete?, persist? })` 直接把已有画布 / 持久化图片套到区域上，
+  同时取消该区域在途的快档 / 升清；`cancelTextureBake(regionId?)` 单独取消在途请求。
+- `importData()` 的高度场分段上限与 `importHeightField()` 对齐到 1024（早先卡在 256），大格网项目可直接用公开接口恢复。
+
+```ts
+import { createIndexedDBTextureCache } from 'cesium_dev_kit/terrain'
+
+// 单段式：跳过快档、一次烘到高清；并把烘焙结果落到 IndexedDB，页面重开直接复用
+kit.terrainEdit.setTextureBakeOptions({
+  quick: null,
+  upgrade: { maxSize: 4096, maxTiles: 1400, metersPerPixel: 0.26, concurrency: 8, retries: 3 },
+  cache: createIndexedDBTextureCache({ maxEntries: 8 })
+})
+// 也可在创建模块时传入同样的 textureBake 选项
+// 外部已有缓存画布时：await kit.terrainEdit.applyCachedTexture({ canvas, bounds, complete: true })
+```
+
 多区域下材质与手绘**按区域隔离**：`setFloorMaterial` / `setWallMaterial` / `addSurfacePatch` /
 `removeSurfacePatch` / `clearSurfacePatches` / `getSurfacePatches` / `clearSurfaceMaterials` 都多了一个可选参数
 `regionId`（缺省为当前活动区域）。非活动区域的材质 / 手绘会画在它自己的只读视图上，与活动区域互不串扰；

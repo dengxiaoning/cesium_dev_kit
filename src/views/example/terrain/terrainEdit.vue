@@ -211,7 +211,7 @@ const DEFAULT_FALLBACK_HEIGHT = 1200
 // 天地图 tk（公共演示额度）。它会被天地图服务端临时限流：限流期间瓦片全部返回
 // 429「该tk已限流」，底图一张都过不去，页面只剩缓存里的低级别糊瓦片。
 // 所以页面里配了天地图失败自动兜底（见 installTdtBasemapFallback），不依赖这个 tk 一直可用。
-const TDT_KEY = '65a5f62a964c1d5b23fa81bc34147973'
+const TDT_KEY = '7eb11c0c503429878691ac917238f87f'
 const TDT_SUBDOMAINS = ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7']
 
 /**
@@ -383,8 +383,12 @@ export default {
       await this.buildArea({ lng: DEFAULT_CENTER[0], lat: DEFAULT_CENTER[1] })
       // 建区后按真实地形高程再对准一次
       this.focusArea()
-      // 涂抹过程中统计不需要每帧刷新，按固定间隔采样即可
-      this.statsTimer = setInterval(() => this.updateStats(), 700)
+      // 拖动过程中不刷新统计：terrainStats 要扫整张 36 万顶点高度场，每 700ms 卡一拍，
+      // 正好和掩膜刷新 / 裁剪更新撞在一起，手感上就是「平滑拖动一卡一卡」。
+      this.statsTimer = setInterval(() => {
+        if (this.terrainEdit && this.terrainEdit._stroking) return
+        this.updateStats()
+      }, 700)
     },
     //Test： 左键点击后位置
     getClickPosition () {

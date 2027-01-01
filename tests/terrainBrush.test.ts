@@ -853,9 +853,10 @@ describe('下沉笔刷（Level 式水平削平）', () => {
     expect(maxDiff).toBeLessThan(1e-4)
   })
 
-  it('整平沿长坡拖动：目标面跟随沿线地形，不会把整段坡压成落笔点的绝对平面', () => {
-    // 沿 x 方向 0.2 的坡（40m 落差 8m）：旧实现锁死落笔点绝对标高，会把整条坡拉成同一个
-    // 水平面（低处被抬高 / 高处被削平）；新实现目标面随里程跟随当地主地面高程。
+  it('整平沿整条路径压成同一水平面：目标取落笔处工作面标高，不被沿坡地形带偏', () => {
+    // 沿 x 方向 0.2 的坡（40m 落差 8m）：整平是「削高填低抹成一块水平面」，
+    // 自动目标只取落笔点附近的主地面标高；若沿路径逐点重新取目标，拖过起伏地面时
+    // 结果会沿拖动方向保留原地形起伏（看起来就是“整平了但没抹平”）。
     const grid = makeGrid((x) => 1000 + x * 0.2, 600)
     const radius = 10
     const base = new Float32Array(grid.current)
@@ -871,11 +872,14 @@ describe('下沉笔刷（Level 式水平削平）', () => {
       strokeBase: base
     })
     expect(impact).not.toBeNull()
+    const target = impact!.target
     const hi = sampleGridHeight(grid, pts[0].lng, pts[0].lat, { height: grid.current })!
     const lo = sampleGridHeight(grid, pts[2].lng, pts[2].lat, { height: grid.current })!
-    expect(hi).toBeGreaterThan(1001)
-    expect(lo).toBeLessThan(1001)
-    expect(hi - lo).toBeGreaterThan(6)
+    expect(target).toBeGreaterThan(1001)
+    expect(target).toBeLessThan(1006)
+    expect(hi).toBeCloseTo(target, 2)
+    expect(lo).toBeCloseTo(target, 2)
+    expect(Math.abs(hi - lo)).toBeLessThan(0.02)
     // 幂等：同一路径再整平一次不再变化
     const before = new Float32Array(grid.current)
     applyLevelStrokePath(grid, { points: pts, radius, strength: 1, strokeBase: base })
@@ -2328,8 +2332,8 @@ describe('平滑与阶梯平滑笔刷', () => {
   })
 })
 
-describe('整平笔刷：跨梯田长拖不把整片抹成一个大平台（录屏回归）', () => {
-  it('半径 10m 沿梯田拖动：目标面跟随沿线台阶，低处不会被抬到落笔台阶高度', () => {
+describe('整平笔刷：拖过起伏 / 台阶地面一遍抹成一个水平面（录屏回归）', () => {
+  it('半径 10m 沿梯田长拖：整条轨迹削高填低压成落笔点的同一水平面', () => {
     // 沿 x 每 24m 一阶、每阶下降 3m 的梯田（x<-60 外侧保持同高），模拟录屏里的梯田坡面
     const heightAt = (x: number) => 1012 - Math.floor((x + 60) / 24) * 3
     const grid = makeGrid((x) => heightAt(x), 600)
@@ -2339,10 +2343,16 @@ describe('整平笔刷：跨梯田长拖不把整片抹成一个大平台（录�
     for (let x = -48; x <= 48; x += 4) pts.push({ lng: center.lng + x / mLng, lat: center.lat })
     const impact = applyLevelStrokePath(grid, { points: pts, radius, strength: 1, strokeBase: base })
     expect(impact).not.toBeNull()
-    // 整条路径 96m、落差 9m：旧实现锁死落笔点绝对标高 1009~1012，会把末端整阶抬到 9m 高；
-    // 新实现目标面跟随沿线台阶，任意格相对原地面的改动都只是一阶左右（<= 5m）
+    // 整条路径 96m、落差 12m：整平后轨迹范围内应全部落在落笔台阶的同一标高上，
+    // 不再沿途保留每一级台阶（否则用户看到的就是“整平没把地面抹平”）。
+    const startH = sampleGridHeight(grid, pts[0].lng, pts[0].lat, { height: grid.current })!
+    const endH = sampleGridHeight(grid, pts[pts.length - 1].lng, pts[pts.length - 1].lat, {
+      height: grid.current
+    })!
+    expect(Math.abs(endH - startH)).toBeLessThan(0.02)
     let maxDelta = 0
-    let endDiff = 0
+    let minAlong = Infinity
+    let maxAlong = -Infinity
     for (let i = 0; i < grid.vertexCount; i++) {
       const row = (i / grid.stride) | 0
       const col = i - row * grid.stride
@@ -2352,10 +2362,14 @@ describe('整平笔刷：跨梯田长拖不把整片抹成一个大平台（录�
       if (x < -48 - radius || x > 48 + radius) continue
       const d = Math.abs(grid.current[i] - base[i])
       if (d > maxDelta) maxDelta = d
-      if (x > 40 && Math.abs(y) < 4) endDiff = Math.max(endDiff, d)
+      if (Math.abs(y) < 4) {
+        minAlong = Math.min(minAlong, grid.current[i])
+        maxAlong = Math.max(maxAlong, grid.current[i])
+      }
     }
-    expect(maxDelta).toBeLessThan(5)
-    expect(endDiff).toBeLessThan(4.5)
+    // 确实跨越台阶做了削高填低（末阶原本低 12m），且轨迹中线压成同一水平面
+    expect(maxDelta).toBeGreaterThan(8)
+    expect(maxAlong - minAlong).toBeLessThan(0.05)
   })
 })
 
@@ -2400,5 +2414,32 @@ describe('普通平滑笔刷（独立模块）：硬边界与轻量写入', () =
       strokeBase: new Float32Array(grid2.current)
     })
     expect(noop).toBeNull()
+  })
+
+  it('笔刷边缘的弱改动不写入：改动量低于掩膜阈值（5cm）的顶点保持原值，不在编辑区外缘长碎点', () => {
+    // 缓坡上落笔：权重从圆心到半径平滑趋零，边缘一圈算出来的改动只有毫米级。
+    // 这些写入肉眼不可见，却会让「|current-base|>eps」的已编辑格沿半径外缘长出孤立碎点。
+    const grid = makeGrid((x, y) => 1000 + x * 0.02 + y * 0.01 + Math.sin(x / 2) * 3, 600)
+    const base = new Float32Array(grid.current)
+    const radius = 18
+    const impact = applySmoothBrush(grid, {
+      lng: center.lng,
+      lat: center.lat,
+      radius,
+      strength: 0.6,
+      smoothness: 0.5,
+      hardness: 0.9,
+      strokeBase: base
+    })
+    expect(impact).not.toBeNull()
+    let tiny = 0
+    let changed = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const d = Math.abs(grid.current[i] - base[i])
+      if (d > 1e-6 && d <= 0.05 + 1e-6) tiny++
+      if (d > 1e-6) changed++
+    }
+    expect(changed).toBeGreaterThan(0)
+    expect(tiny).toBe(0)
   })
 })

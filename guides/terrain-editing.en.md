@@ -244,6 +244,39 @@ was off; patches survive
 further sculpting (they are re-baked after the imagery is re-sampled) but `clear()` wipes them;
 snapshots only keep URL sources, so `File`-based textures must be re-uploaded after `importData()`.
 
+### Surface texture bake strategy and cache
+
+By default the kit bakes in two passes: a 2048 quick pass fills the edit region within seconds, then a
+high-res pass replaces it in the background. Use the `textureBake` module option or
+`setTextureBakeOptions()` at runtime to tune either pass (`maxSize` / `maxTiles` / `metersPerPixel` /
+`timeoutMs` / `concurrency` / `retries`), set `quick: null` for a single pass straight to the
+high-res preset, or `upgrade: null` to disable the background upgrade.
+
+- Bakes are reused by **bounds + imagery layer signature**: switching back to a region, undo / redo,
+  template apply, restoring a grid with the same bounds (including after `clear()`) all reuse the baked
+  canvas with zero tile requests. A cache hit that is already final (`complete: true`) never triggers
+  `_upgradeTexture` again.
+- `textureBake.cache` accepts a persistence hook (`{ load, save?, delete? }`), or use the built-in
+  `createIndexedDBTextureCache()` from `cesium_dev_kit/terrain` so the cache survives page reloads.
+- `applyCachedTexture(entry, { regionId?, complete?, persist? })` applies an existing canvas / persisted
+  image directly and cancels in-flight quick / upgrade requests for that region; `cancelTextureBake(regionId?)`
+  cancels them on their own.
+- `importData()` now accepts up to 1024 grid segments, matching `importHeightField()` (it used to stop at 256),
+  so large-grid projects can restore through the public API.
+
+```ts
+import { createIndexedDBTextureCache } from 'cesium_dev_kit/terrain'
+
+// single pass straight to high-res, persisted to IndexedDB for zero-request reloads
+kit.terrainEdit.setTextureBakeOptions({
+  quick: null,
+  upgrade: { maxSize: 4096, maxTiles: 1400, metersPerPixel: 0.26, concurrency: 8, retries: 3 },
+  cache: createIndexedDBTextureCache({ maxEntries: 8 })
+})
+// the same textureBake option can be passed when creating the module
+// or apply a canvas you already have: await kit.terrainEdit.applyCachedTexture({ canvas, bounds, complete: true })
+```
+
 With multiple regions, materials and patches are **isolated per region**: `setFloorMaterial`,
 `setWallMaterial`, `addSurfacePatch`, `removeSurfacePatch`, `clearSurfacePatches`,
 `getSurfacePatches` and `clearSurfaceMaterials` all take an optional trailing `regionId`

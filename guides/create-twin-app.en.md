@@ -126,6 +126,9 @@ automatically, which is handy for screenshots.
 | Add a 3D Tiles model | `kit.tiles.add('tileset.json', { flyTo: true })`, then `layer.setStyle(...)` |
 | Replace business layers | Replace `buildPark`, return a named `CustomDataSource` |
 | Add annotations / analysis | `kit.annotation` / `kit.analysis` — the nodes they create land in scene documents automatically |
+| Add roads | `kit.road` (see the [road guide](./road.en.md)) |
+| Add lakes / rivers | `kit.waterEdit` (see the [water guide](./water.en.md)); install `three` and call `kit.threeJs.initThree()` for 3D fusion |
+| Edit terrain / compute earthwork | `kit.terrainEdit` / `kit.earthwork` (see the [terrain editing guide](./terrain-editing.en.md)) |
 | Chase stuttering | Open the overlay with `?perf`, or get conclusions from `kit.perf.report()` |
 
 ---

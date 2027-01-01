@@ -6,6 +6,29 @@
 在发版时生成 —— 尚未发版的改动记录在 `.changeset/` 目录，而不是写在这里。
 版本号怎么判定、多久发一次，见 [RELEASING.md](RELEASING.md)。
 
+## 1.19.0 - 2027-01-01
+
+### 新增 / 变更（Added / Changed）
+
+- TerrainEdit 地表贴图烘焙策略可配 + 持久化缓存（#120）
+  
+  - 新增 `textureBake` 模块选项与 `setTextureBakeOptions()`：可改快档 / 升清档的 `maxSize` / `maxTiles` / `metersPerPixel` / `timeoutMs` / `concurrency` / `retries`；`quick: null` 单段式一次烘到位，`upgrade: null` 关掉后台升清
+  - 修复缓存命中后仍无条件调用 `_upgradeTexture()` 重复发瓦片请求的问题：已是最终档的缓存命中直接套用，不再升清
+  - 烘焙缓存改为按「经纬度范围 + 影像图层签名」复用（跨区域 / 撤销重做 / 套模板 / 恢复格网），`clear()` 后同范围恢复也能命中
+  - 新增 `textureBake.cache` 持久化钩子与 `createIndexedDBTextureCache()` 内置 IndexedDB 实现（从 `cesium_dev_kit/terrain` 导出）
+  - 新增 `applyCachedTexture()`（直接套用缓存画布 / 持久化图片并取消在途请求）与 `cancelTextureBake()`
+  - `importData()` 高度场分段上限从 256 对齐到 1024（与 `importHeightField()` 一致）
+
+### 修复（Fixed）
+
+- TerrainEdit 笔刷与掩膜修复：整平抹平、平滑拖拽卡顿
+  
+  - 整平笔刷自动目标改回「落笔点附近主地面高程」作为整笔唯一的水平目标面，削高填低，拖过起伏 / 台阶地面时不再沿路径保留原地形坑洼
+  - 平滑笔刷忽略低于掩膜识别阈值（0.05m）的边缘微小写入，避免编辑区外缘长出零散碎格和毛刺洞环
+  - 重写 `buildEditMask` 增量路径：只重算有效覆盖状态变化的格子及其渐隐带，距离场封顶并只在编辑包围盒内做孔洞洪泛，轮廓追踪改用整数格边键与行缓存采样
+  - 修复增量掩膜把顶点脏矩形当格范围传入导致字段错位、拖拽期掩膜停在上一笔的问题；`_refreshEditRegion` 改为只把本拍新增的改动矩形交给掩膜
+  - 外沿掩膜扩散只扫描当前掩膜范围；示例页涂抹过程中跳过每 700ms 的整场统计扫描
+
 ## 1.18.0 - 2026-12-31
 
 ### 新增 / 变更（Added / Changed）

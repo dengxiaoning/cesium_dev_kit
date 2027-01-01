@@ -26,7 +26,7 @@ const require = createRequire(import.meta.url)
  * 所以 `^1.6.0` 遇上 1.7.1 是合法的，不会拦发布。
  * 用户也可以 --kit 覆盖（比如指向本地 tarball 或 git 地址）。
  */
-export const DEFAULT_KIT_RANGE = '^1.7.1'
+export const DEFAULT_KIT_RANGE = '^1.18.0'
 
 /** npm 包版本，--version 用 */
 export function readOwnVersion() {
