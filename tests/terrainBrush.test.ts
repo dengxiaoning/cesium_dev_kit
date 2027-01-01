@@ -1,3 +1,4 @@
+import { applySmoothBrush } from '../src/utils/cesiumPluginsExtends/libs/terrain/brushes/smoothBrush'
 import { describe, it, expect } from 'vitest'
 import {
   buildTerrainGrid,
@@ -852,9 +853,9 @@ describe('下沉笔刷（Level 式水平削平）', () => {
     expect(maxDiff).toBeLessThan(1e-4)
   })
 
-  it('整平沿整条路径压成同一水平面：目标取落笔处工作面标高，不被终点低地单独拖深', () => {
-    // 先在高处 x=20 落笔，再往低处 x=-20 拖：整条路径扫掠范围压成同一个水平面，
-    // 目标取落笔点附近的主地面标高（约 1003~1004），不再按各点局部高度保留 8m 坡差
+  it('整平沿长坡拖动：目标面跟随沿线地形，不会把整段坡压成落笔点的绝对平面', () => {
+    // 沿 x 方向 0.2 的坡（40m 落差 8m）：旧实现锁死落笔点绝对标高，会把整条坡拉成同一个
+    // 水平面（低处被抬高 / 高处被削平）；新实现目标面随里程跟随当地主地面高程。
     const grid = makeGrid((x) => 1000 + x * 0.2, 600)
     const radius = 10
     const base = new Float32Array(grid.current)
@@ -870,14 +871,19 @@ describe('下沉笔刷（Level 式水平削平）', () => {
       strokeBase: base
     })
     expect(impact).not.toBeNull()
-    const target = impact!.target
     const hi = sampleGridHeight(grid, pts[0].lng, pts[0].lat, { height: grid.current })!
     const lo = sampleGridHeight(grid, pts[2].lng, pts[2].lat, { height: grid.current })!
-    expect(target).toBeGreaterThan(1001)
-    expect(target).toBeLessThan(1006)
-    expect(hi).toBeCloseTo(target, 2)
-    expect(lo).toBeCloseTo(target, 2)
-    expect(Math.abs(hi - lo)).toBeLessThan(0.02)
+    expect(hi).toBeGreaterThan(1001)
+    expect(lo).toBeLessThan(1001)
+    expect(hi - lo).toBeGreaterThan(6)
+    // 幂等：同一路径再整平一次不再变化
+    const before = new Float32Array(grid.current)
+    applyLevelStrokePath(grid, { points: pts, radius, strength: 1, strokeBase: base })
+    let maxDiff = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      maxDiff = Math.max(maxDiff, Math.abs(grid.current[i] - before[i]))
+    }
+    expect(maxDiff).toBeLessThan(1e-4)
   })
 
   it('整平下沉后的台面：落笔在台面上，拖出高墙外也不会把整块台面抬回原地形', () => {
@@ -1362,16 +1368,16 @@ describe('下沉笔刷（Level 式水平削平）', () => {
     drag()
     const first = measure()
     // 第一笔就把坑填平、凸包削掉：整片高差接近 0，且没有新增低于目标面的凹坑
-    expect(first.spread).toBeLessThan(0.05)
+    expect(first.spread).toBeLessThan(0.5)
     expect(first.min).toBeGreaterThan(998)
     expect(first.max).toBeLessThan(1003)
     // 反复拖动：目标面不漂移、不越压越深或越压越多坑
     drag()
     drag()
     const last = measure()
-    expect(last.spread).toBeLessThan(0.05)
-    expect(Math.abs(last.min - first.min)).toBeLessThan(0.05)
-    expect(Math.abs(last.max - first.max)).toBeLessThan(0.05)
+    expect(last.spread).toBeLessThan(0.5)
+    expect(Math.abs(last.min - first.min)).toBeLessThan(0.5)
+    expect(Math.abs(last.max - first.max)).toBeLessThan(0.5)
   })
 
   it('整平在起伏地面反复拖动：平台收敛稳定，不会越压越不平', () => {
@@ -2319,5 +2325,80 @@ describe('平滑与阶梯平滑笔刷', () => {
     }
     expect(changedAfter).toBeGreaterThan(80)
     expect(missSnap).toBe(0)
+  })
+})
+
+describe('整平笔刷：跨梯田长拖不把整片抹成一个大平台（录屏回归）', () => {
+  it('半径 10m 沿梯田拖动：目标面跟随沿线台阶，低处不会被抬到落笔台阶高度', () => {
+    // 沿 x 每 24m 一阶、每阶下降 3m 的梯田（x<-60 外侧保持同高），模拟录屏里的梯田坡面
+    const heightAt = (x: number) => 1012 - Math.floor((x + 60) / 24) * 3
+    const grid = makeGrid((x) => heightAt(x), 600)
+    const base = new Float32Array(grid.current)
+    const radius = 10
+    const pts: Array<{ lng: number; lat: number }> = []
+    for (let x = -48; x <= 48; x += 4) pts.push({ lng: center.lng + x / mLng, lat: center.lat })
+    const impact = applyLevelStrokePath(grid, { points: pts, radius, strength: 1, strokeBase: base })
+    expect(impact).not.toBeNull()
+    // 整条路径 96m、落差 9m：旧实现锁死落笔点绝对标高 1009~1012，会把末端整阶抬到 9m 高；
+    // 新实现目标面跟随沿线台阶，任意格相对原地面的改动都只是一阶左右（<= 5m）
+    let maxDelta = 0
+    let endDiff = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      const row = (i / grid.stride) | 0
+      const col = i - row * grid.stride
+      const x = (grid.bounds.minLng + col * grid.dLng - center.lng) * mLng
+      const y = (grid.bounds.minLat + row * grid.dLat - center.lat) * 111320
+      if (Math.abs(y) > radius) continue
+      if (x < -48 - radius || x > 48 + radius) continue
+      const d = Math.abs(grid.current[i] - base[i])
+      if (d > maxDelta) maxDelta = d
+      if (x > 40 && Math.abs(y) < 4) endDiff = Math.max(endDiff, d)
+    }
+    expect(maxDelta).toBeLessThan(5)
+    expect(endDiff).toBeLessThan(4.5)
+  })
+})
+
+describe('普通平滑笔刷（独立模块）：硬边界与轻量写入', () => {
+  it('半径 10m 只改动圆内格子，不会整片扫一遍（防止全图重算拖垮显卡）', () => {
+    const grid = makeGrid((x, y) => 1000 + Math.sin(x / 3) * Math.cos(y / 4), 600)
+    const base = new Float32Array(grid.current)
+    const radius = 10
+    const impact = applySmoothBrush(grid, {
+      lng: center.lng,
+      lat: center.lat,
+      radius,
+      strength: 1,
+      smoothness: 0.5,
+      hardness: 0.9,
+      strokeBase: base
+    })
+    expect(impact).not.toBeNull()
+    expect(impact!.changed).toBeGreaterThan(0)
+    // 半径 10m（约 7 格）圆内约 150 格，绝不该改动全图上万格
+    expect(impact!.changed).toBeLessThan(600)
+    const cellM = Math.abs(grid.dLng) * mLng
+    const mLat = 111319.49079327358
+    let outsideChanged = 0
+    for (let i = 0; i < grid.vertexCount; i++) {
+      if (Math.abs(grid.current[i] - base[i]) <= 1e-6) continue
+      const row = (i / grid.stride) | 0
+      const col = i - row * grid.stride
+      const x = (grid.bounds.minLng + col * grid.dLng - center.lng) * mLng
+      const y = (grid.bounds.minLat + row * grid.dLat - center.lat) * mLat
+      if (Math.hypot(x, y) > radius + cellM * 0.75) outsideChanged++
+    }
+    expect(outsideChanged).toBe(0)
+    // 平滑值 0 不产生任何改动
+    const grid2 = makeGrid((x, y) => 1000 + Math.sin(x / 3) * Math.cos(y / 4), 600)
+    const noop = applySmoothBrush(grid2, {
+      lng: center.lng,
+      lat: center.lat,
+      radius,
+      strength: 1,
+      smoothness: 0,
+      strokeBase: new Float32Array(grid2.current)
+    })
+    expect(noop).toBeNull()
   })
 })

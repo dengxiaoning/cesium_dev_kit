@@ -8,9 +8,6 @@ import { CesiumDevKitError, reportError } from './errors'
 import type { ThreeJsInstance } from './ThreeJs'
 import {
   applyBrush,
-  applyLevelStrokePath,
-  applyLowerStrokePath,
-  applyTerraceSmoothStrokePath,
   brushCenterHeight,
   buildContourSegments,
   buildGridFromHeightField,
@@ -32,8 +29,13 @@ import {
   terrainStats,
   terrainVertexColor
 } from './terrain/terrainGrid'
+// 各笔刷模式已拆成独立模块：改一种笔刷不会波及其他笔刷
+import { applyLevelStrokePath } from './terrain/brushes/levelStroke'
+import { applyLowerStrokePath } from './terrain/brushes/lowerStroke'
+import { applyTerraceSmoothStrokePath } from './terrain/brushes/terraceSmoothStroke'
+import { applySmoothBrush } from './terrain/brushes/smoothBrush'
 import { buildImageryTexture, slopeDrapeOffset } from './terrain/terrainTexture'
-import { buildEditMask } from './terrain/terrainEditMask'
+import { buildEditMask, simplifyClipRing } from './terrain/terrainEditMask'
 import { rayMarchStep } from './terrain/terrainPick'
 import { createRenderedHeightSampler } from './terrain/renderedTerrainHeight'
 import {
@@ -151,6 +153,45 @@ const STROKE_STEP_RATIO = 0.1
 
 /** 导出数据的格式标识：用来判断一份 JSON 到底是不是本模块导出的地形 */
 const TERRAIN_SNAPSHOT_KIND = 'cesium-dev-kit:terrain-edit' as const
+
+/**
+ * 给 Cesium 的 `ClippingPolygon.prototype.computeRectangle` 加一层结果缓存（幂等）。
+ *
+ * Cesium 的 `ClippingPolygonCollection.computeIntersectionWithBoundingVolume` 会在
+ * **每一帧、每一个候选地形瓦片**的可见性判定里调用 `polygon.computeRectangle()`，
+ * 而这个方法没有任何缓存：每次都把整圈顶点重新做一遍笛卡尔→经纬度换算
+ * （`PolygonGeometry.computeRectangleFromPositions`）。实测一个 39 点的洞在 60fps 下
+ * 每 2 秒要算 14640 次、白烧 1.1 秒 CPU（≈56% 单核），即使什么都不操作。
+ * 洞的顶点在 `ClippingPolygon` 构造后就不再变化，结果只取决于 `this`，缓存后每次
+ * 调用只剩 4 个数字的拷贝，开销直接归零。
+ * @private
+ */
+function ensureClipPolygonRectCache(cesium: any): void {
+  try {
+    const C: any = cesium || null
+    const proto = C && C.ClippingPolygon && C.ClippingPolygon.prototype
+    if (!proto || typeof proto.computeRectangle !== 'function' || proto.__cdkRectCache) return
+    const cache = new WeakMap<object, any>()
+    const orig = proto.computeRectangle
+    proto.computeRectangle = function (this: object, result?: any) {
+      let rect = cache.get(this)
+      if (!rect) {
+        rect = orig.call(this)
+        if (rect) cache.set(this, rect)
+      }
+      if (!rect) return orig.call(this, result)
+      if (!result) return rect
+      result.west = rect.west
+      result.south = rect.south
+      result.east = rect.east
+      result.north = rect.north
+      return result
+    }
+    proto.__cdkRectCache = true
+  } catch {
+    // 缓存失败只影响性能，不影响功能
+  }
+}
 
 /**
  * 导出数据的版本号。
@@ -5013,6 +5054,13 @@ export function createTerrainEditModule() {
         this._rebuildCore()
       } catch (err) {
         reportError(err, { scope: 'TerrainEdit.rebuild' })
+        // 中途异常时 `_rebuildCore` 可能已经把新的 root / 网格挂进了场景：
+        // 只把 `_surface` 置空并不等于它不再渲染 —— 掩膜贴图还在、网格照画，
+        // 但 `_surface` 为 null 后 `_refreshEditRegion` 不再刷新掩膜、`_syncTerrainClip`
+        // 也会把地形洞撤掉，结果是原地形整片盖回编辑块上方，只从坑沿露几块残片，
+        // 并且以后任何一笔都恢复不了（录屏里的「整个区域变回未编辑地面」）。
+        // 这里连同场景里的 root / 网格一起清掉，宁可整块不显示，也不留半死不活的一层。
+        this._clearMeshes()
         this._surface = null
         this._clearTerrainClip()
       }
@@ -7089,9 +7137,24 @@ export function createTerrainEditModule() {
       ) {
         return this
       }
-      // 外部 clear()/setPolygon() 可能已经把裁剪撤掉了，这里用 _clip 兜底判断，
-      // 避免签名相同却不再重新挖洞。
-      if (sigKey === this._editClipSig && this._ctx.clip) return this
+      // 外部 clear()/setPolygon() 或者 Cesium 自己（场景重建 / 外部改过 globe.clippingPolygons）
+      // 可能已经把裁剪撤掉或换掉了：签名相同也要确认那个洞真的还挂当前 globe 上，
+      // 否则「签名没变 → 跳过」会让原地形永远盖在编辑块上面（整区变回未编辑地面）。
+      const viewer = this._viewer
+      const liveGlobe: any =
+        viewer && !viewer.isDestroyed?.() && viewer.scene ? viewer.scene.globe : null
+      const liveClip = this._ctx.clip
+      // 单测里会用 `{ fake: true }` 这种占位 clip 直接验证签名去重：没有 collection 字段时沿用旧语义直接跳过。
+      const clipAttached =
+        !!liveClip &&
+        (liveClip.collection === undefined ||
+          (!!liveGlobe &&
+            liveClip.globe === liveGlobe &&
+            liveGlobe.clippingPolygons === liveClip.collection &&
+            !(typeof liveClip.collection.isDestroyed === 'function' && liveClip.collection.isDestroyed())))
+      if (sigKey === this._editClipSig && clipAttached) {
+        return this
+      }
       this._editClipSig = sigKey
       this._lastClipAt = now
       this._applyTerrainClip(bounds || null, rings as any)
@@ -7154,13 +7217,21 @@ export function createTerrainEditModule() {
         }
         return this
       }
+      // Cesium 每帧每个瓦片都会重算裁剪多边形的包围矩形，不缓存会把单核吃满
+      ensureClipPolygonRectCache(Cesium)
       // 已经设过别人的裁剪：不去覆盖，避免和外部功能互相打架。
       // `Globe.clippingPolygons` 只有较高版本的 Cesium 类型里才声明（库声明支持 >=1.105），
       // 低版本已在上面按 `Cesium.ClippingPolygon*` 是否存在提前 return，运行时走不到这里；
       // 用结构化视图读写该成员，既不把 globe 整个退回 any，也能跨版本通过 typecheck。
       const clipGlobe = globe as typeof globe & { clippingPolygons?: any }
       const current = clipGlobe.clippingPolygons
-      if (current && (!this._ctx.clip || current !== this._ctx.clip.collection)) return this
+      if (current) {
+        // 自己上一次挂上去的集合（例如 `_ctx.clip` 被清掉但 globe 上还挂着）不算「别人的」，直接替换；
+        // 已销毁的残留集合（destroy 过还留在 globe 上）会让地形裁剪静默失效，必须摘掉重建。
+        const ours = !!(this._ctx.clip && this._ctx.clip.collection === current) || this._ctx.lastClipCollection === current
+        const dead = typeof current.isDestroyed === 'function' && current.isDestroyed()
+        if (!ours && !dead) return this
+      }
 
       // 裁剪多边形必须贴在该处地表高度上，不能放在椭球面（height = 0）。
       //
@@ -7193,10 +7264,20 @@ export function createTerrainEditModule() {
       // 环可能有多个（多笔互不相连），Cesium 会取它们的并集。
       const rings: any[] = []
       if (ringOverride && ringOverride.length) {
+        // 洞口轮廓先按 0.45 格容差简化再交给 Cesium：Cesium 的 ClippingPolygon 在**每帧、
+        // 每个可见地形瓦片**的可见性判定里都会把整圈点重算一遍经纬度（computeRectangle），
+        // 未简化的轮廓一两千个点会让单帧耗时飙到几百毫秒（界面整体卡顿/抖动）。
+        // 洞边在 alpha=1 平台内还留了约半格余量，0.45 格以内偏差不会露出透空缝。
+        const clipCellDeg =
+          clipGrid && clipGrid.dLng > 0 && clipGrid.dLat > 0
+            ? Math.min(clipGrid.dLng, clipGrid.dLat)
+            : 0
+        const clipTol = clipCellDeg > 0 ? clipCellDeg * 0.45 : 1e-9
         for (const ring of ringOverride) {
           if (!ring || ring.length < 3) continue
+          const simpleRing = simplifyClipRing(ring as Array<ArrayLike<number>>, clipTol, 128)
           const positions: any[] = []
-          for (const p of ring) {
+          for (const p of simpleRing) {
             // 别的区域的环自带高程（用错高度洞会整体平移，见上面的注释）
             const h = typeof p[2] === 'number' && Number.isFinite(p[2])
               ? p[2]
@@ -7257,6 +7338,10 @@ export function createTerrainEditModule() {
         this._clearTerrainClip()
         clipGlobe.clippingPolygons = collection
         this._ctx.clip = { globe: clipGlobe, collection }
+        // 记录「最后一次挂上去的集合」：即使 `_ctx.clip` 被别的路径先清掉，
+        // 清理和替换时也认得出 globe 上这个集合是自己的，不会当成外部裁剪而永远让路。
+        this._ctx.lastClipGlobe = clipGlobe
+        this._ctx.lastClipCollection = collection
         // 地形洞已经挖好，但 three 若没有和 Cesium 共享深度，块面仍会整片盖在地形上：
         // 前景山体挡不住它，看起来还是「贴片」。这里提示一次，方便集成时对齐配置。
         const threeJs: any = this._threeJs
@@ -7280,13 +7365,24 @@ export function createTerrainEditModule() {
      * @private
      */
     _clearTerrainClip(this: TerrainEditInstance & Record<string, any>) {
-      const clip = this._ctx.clip
-      if (!clip) return this
+      const clip =
+        this._ctx.clip ||
+        (this._ctx.lastClipCollection
+          ? { globe: this._ctx.lastClipGlobe, collection: this._ctx.lastClipCollection }
+          : null)
       this._ctx.clip = null
+      this._ctx.lastClipGlobe = null
+      this._ctx.lastClipCollection = null
+      if (!clip) return this
       try {
-        const globe = clip.globe
-        if (globe && !globe.isDestroyed?.() && globe.clippingPolygons === clip.collection) {
-          globe.clippingPolygons = undefined
+        // `clip.globe` 可能是旧 globe（场景重建过），当前 scene.globe 上挂着的同一个集合也要摘
+        const viewer = this._viewer
+        const sceneGlobe =
+          viewer && !viewer.isDestroyed?.() && viewer.scene ? (viewer.scene.globe as any) : null
+        for (const globe of [clip.globe, sceneGlobe]) {
+          if (globe && !globe.isDestroyed?.() && globe.clippingPolygons === clip.collection) {
+            globe.clippingPolygons = undefined
+          }
         }
       } catch (err) {
         /* 场景已销毁：不用再管 */
@@ -9824,6 +9920,17 @@ export function createTerrainEditModule() {
             const g = sampleGridHeight(target.grid, lng, lat, { height: state.base })
             if (g != null) state.target = g - (Number.isFinite(state.delta) ? state.delta : step)
           }
+        } else if (brush.mode === 'smooth') {
+          // 普通平滑走独立模块（不经过 applyBrush 的多模式共用分支）
+          impact = applySmoothBrush(target.grid, {
+            lng,
+            lat,
+            radius: brush.radius,
+            strength: brush.strength,
+            smoothness: brush.smoothness,
+            hardness: brush.hardness,
+            strokeBase: state.base
+          })
         } else if (brush.mode !== 'level' && brush.mode !== 'terraceSmooth') {
           impact = applyBrush(target.grid, {
             mode: brush.mode,

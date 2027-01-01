@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest'
-import { buildEditMask, traceMaskRings } from '../src/utils/cesiumPluginsExtends/libs/terrain/terrainEditMask'
+import {
+  buildEditMask,
+  simplifyClipRing,
+  traceMaskRings
+} from '../src/utils/cesiumPluginsExtends/libs/terrain/terrainEditMask'
 
 /** 建一个全平的格网，返回 current/base 两份高度 */
 function flatGrid(segments: number, height = 100) {
@@ -371,5 +375,58 @@ describe('traceMaskRings', () => {
     expect(Math.max(...xs)).toBe(seg)
     expect(Math.min(...ys)).toBe(0)
     expect(Math.max(...ys)).toBe(seg)
+  })
+})
+
+describe('simplifyClipRing', () => {
+  it('把上千点的圆形轮廓压到上限以内且不偏离容差', () => {
+    const n = 1500
+    const ring: Array<[number, number]> = []
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2
+      ring.push([Math.cos(a) * 20, Math.sin(a) * 20])
+    }
+    const out = simplifyClipRing(ring, 0.3, 48)
+    expect(out.length).toBeGreaterThanOrEqual(3)
+    expect(out.length).toBeLessThanOrEqual(48)
+    // 每个原始点到简化后折线的距离都要在 0.3 以内
+    const distToSeg = (p: [number, number], a: [number, number], b: [number, number]) => {
+      const dx = b[0] - a[0]
+      const dy = b[1] - a[1]
+      const l2 = dx * dx + dy * dy
+      let t = l2 > 0 ? ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2 : 0
+      t = Math.max(0, Math.min(1, t))
+      return Math.hypot(a[0] + dx * t - p[0], a[1] + dy * t - p[1])
+    }
+    for (const p of ring) {
+      let best = Infinity
+      for (let i = 0; i < out.length; i++) {
+        const d = distToSeg(p, out[i], out[(i + 1) % out.length])
+        if (d < best) best = d
+      }
+      expect(best).toBeLessThanOrEqual(0.3 + 1e-6)
+    }
+  })
+
+  it('保留第三个分量（多区域静态环自带高程），不修改输入数组', () => {
+    const ring: Array<[number, number, number]> = []
+    for (let i = 0; i < 200; i++) {
+      const a = (i / 200) * Math.PI * 2
+      ring.push([Math.cos(a) * 10, Math.sin(a) * 10, 1234])
+    }
+    const out = simplifyClipRing(ring, 0.2, 32)
+    expect(out.length).toBeLessThanOrEqual(32)
+    for (const p of out) expect(p[2]).toBe(1234)
+    expect(ring.length).toBe(200)
+  })
+
+  it('本就简单的环原样返回', () => {
+    const ring: Array<[number, number]> = [
+      [0, 0],
+      [4, 0],
+      [4, 4],
+      [0, 4]
+    ]
+    expect(simplifyClipRing(ring, 0.5, 16)).toEqual(ring)
   })
 })

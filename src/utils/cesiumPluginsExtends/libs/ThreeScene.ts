@@ -290,6 +290,35 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
       this._depthWarned = false
       this._postRenderRemove = null
       this._frustumPatch = null
+      // WebGL 上下文丢失保护：丢失期间不能再调 Cesium 渲染（见 renderCesium），
+      // 否则 Cesium 会拿 0 尺寸 drawingBuffer 建离屏纹理抛错，CesiumWidget 弹出
+      // 黑色错误遮罩并永久停止渲染——表现就是「黑屏」。
+      this._contextLost = false
+      this._onContextLost = null
+      this._onContextRestored = null
+      {
+        const scene0: any = this.cesiumViewer && this.cesiumViewer.scene
+        const canvas0: any = scene0 && scene0.canvas
+        if (canvas0 && typeof canvas0.addEventListener === 'function') {
+          this._onContextLost = (e: any) => {
+            this._contextLost = true
+            // 告诉浏览器我们希望在驱动恢复后拿回上下文（不 preventDefault 部分浏览器不会恢复）
+            if (e && typeof e.preventDefault === 'function') e.preventDefault()
+          }
+          this._onContextRestored = () => {
+            this._contextLost = false
+            if (typeof (this.options || {}).onContextRestored === 'function') {
+              try {
+                this.options.onContextRestored()
+              } catch (err) {
+                console.error('[cesium_dev_kit] onContextRestored 回调出错:', err)
+              }
+            }
+          }
+          canvas0.addEventListener('webglcontextlost', this._onContextLost, false)
+          canvas0.addEventListener('webglcontextrestored', this._onContextRestored, false)
+        }
+      }
       this._matrixScratch = {
         sceneToEcef: new Cesium.Matrix4(),
         viewLocal: new Cesium.Matrix4()
@@ -929,12 +958,21 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
     }
 
     renderCesium() {
+      if (this.cesiumViewer.isDestroyed()) return this
+      // WebGL 上下文丢失期间跳过渲染：此时 drawingBuffer 宽高为 0，Cesium 在
+      // updateAndClearFramebuffers 里会抛 "Expected width to be greater than 0"，
+      // CesiumWidget 捕获后弹出黑色错误遮罩并把渲染循环停掉（永久黑屏）。
+      const scene0: any = this.cesiumViewer.scene
+      const context0: any = scene0 && scene0.context
+      const gl0: any = context0 && context0._gl
+      if (this._contextLost || (gl0 && typeof gl0.isContextLost === 'function' && gl0.isContextLost())) {
+        this._contextLost = true
+        return this
+      }
       //与 cesium 默认渲染循环一致:先 resize 再 render。
       //关闭 useDefaultRenderLoop 后若只调 render,挂载瞬间 canvas 高度为 0 会导致
       //CesiumWidget._canRender 永远为 false(场景不再渲染、相机飞行也不会推进)
-      if (!this.cesiumViewer.isDestroyed()) {
-        this.cesiumViewer.resize()
-      }
+      this.cesiumViewer.resize()
       this.cesiumViewer.render()
       return this
     }
@@ -1446,6 +1484,19 @@ function initThreeScene({ THREE, Cesium, viewer }: any) {
       //先摘掉 postRender 监听，否则销毁过程中 postRender 还会回调到半销毁的场景
       this._uninstallPostRender()
       this._restoreCesiumLogDepthFrustum()
+      // 摘掉 WebGL 上下文丢失监听
+      try {
+        const scene0: any = this.cesiumViewer && !this.cesiumViewer.isDestroyed() ? this.cesiumViewer.scene : null
+        const canvas0: any = scene0 && scene0.canvas
+        if (canvas0 && typeof canvas0.removeEventListener === 'function') {
+          if (this._onContextLost) canvas0.removeEventListener('webglcontextlost', this._onContextLost, false)
+          if (this._onContextRestored) canvas0.removeEventListener('webglcontextrestored', this._onContextRestored, false)
+        }
+      } catch {
+        // 忽略：销毁阶段拿不到 canvas 不影响后续清理
+      }
+      this._onContextLost = null
+      this._onContextRestored = null
       this._frameCallbacks = []
       this._disposed = true
       ;(this as any).update = () => {}

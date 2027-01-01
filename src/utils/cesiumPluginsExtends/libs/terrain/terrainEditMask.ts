@@ -112,6 +112,113 @@ function clampInt(value: number | undefined, fallback: number, min: number, max:
   return n < min ? min : n > max ? max : n
 }
 
+/**
+ * 把洞口轮廓环简化成顶点数受控的多边形（Ramer–Douglas–Peucker）。
+ *
+ * 为什么必须做：等值线追踪出来的一圈点几乎每格一个（一笔画大了一两千个点），
+ * 而 Cesium 的 `ClippingPolygon.computeRectangle()` 会在**每一帧、每一个地形瓦片**
+ * 的可见性判定里把整圈点重新做一遍笛卡尔→经纬度换算。环上 2000 个点 × 几十个
+ * 可见瓦片 × 每帧 = 单帧几百毫秒纯 JS，渲染帧率掉到个位数，界面看着像整窗抖动。
+ *
+ * 洞边本来就压在掩膜 `alpha=1` 的平台内部（外圈还有好几格余量），按 0.7 格容差
+ * 简化肉眼看不出任何差别。点保留原始数组引用，附带的高程（多区域静态环的第三项）
+ * 不会丢。
+ *
+ * @param ring - 闭合环（隐式闭合，不重复首点），至少 3 个点
+ * @param tolerance - 允许的最大偏离（与坐标同单位）
+ * @param maxPoints - 目标顶点上限，超过时自动放宽容差重试
+ */
+export function simplifyClipRing<T extends ArrayLike<number>>(
+  ring: T[],
+  tolerance: number,
+  maxPoints = 96
+): T[] {
+  const n = ring.length
+  if (n <= 4) return ring.slice()
+  // 去掉相邻重复点（零长度边会让 RDP 的垂距计算退化）
+  const pts: T[] = []
+  for (let i = 0; i < n; i++) {
+    const p = ring[i]
+    const q = pts.length ? pts[pts.length - 1] : null
+    if (q && Math.abs(p[0] - q[0]) < 1e-12 && Math.abs(p[1] - q[1]) < 1e-12) continue
+    pts.push(p)
+  }
+  while (pts.length > 3) {
+    const a = pts[0]
+    const b = pts[pts.length - 1]
+    if (Math.abs(a[0] - b[0]) < 1e-12 && Math.abs(a[1] - b[1]) < 1e-12) pts.pop()
+    else break
+  }
+  if (pts.length <= 3) return pts
+  if (pts.length <= maxPoints && tolerance <= 0) return pts
+
+  const distSqToSegment = (p: T, a: T, b: T): number => {
+    const dx = b[0] - a[0]
+    const dy = b[1] - a[1]
+    const l2 = dx * dx + dy * dy
+    let t = l2 > 0 ? ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2 : 0
+    if (t < 0) t = 0
+    else if (t > 1) t = 1
+    const qx = a[0] + dx * t - p[0]
+    const qy = a[1] + dy * t - p[1]
+    return qx * qx + qy * qy
+  }
+  // 开链 RDP：链从 pts[i0] 到 pts[i1]（下标单调增），把需要保留的点下标写进 keep
+  const keep = new Uint8Array(pts.length)
+  const rdp = (i0: number, i1: number, tolSq: number) => {
+    keep[i0] = 1
+    keep[i1] = 1
+    const stack: number[] = [i0, i1]
+    while (stack.length) {
+      const hi = stack.pop() as number
+      const lo = stack.pop() as number
+      if (hi - lo < 2) continue
+      let far = -1
+      let farD = -1
+      const a = pts[lo]
+      const b = pts[hi]
+      for (let i = lo + 1; i < hi; i++) {
+        const d = distSqToSegment(pts[i], a, b)
+        if (d > farD) {
+          farD = d
+          far = i
+        }
+      }
+      if (far > lo && far < hi && farD > tolSq) {
+        keep[far] = 1
+        stack.push(lo, far, far, hi)
+      }
+    }
+  }
+  // 闭合环拆成两条开链：以离起点最远的点为界，两边分别简化
+  let farIdx = 0
+  let farD = -1
+  const p0 = pts[0]
+  for (let i = 1; i < pts.length; i++) {
+    const dx = pts[i][0] - p0[0]
+    const dy = pts[i][1] - p0[1]
+    const d = dx * dx + dy * dy
+    if (d > farD) {
+      farD = d
+      farIdx = i
+    }
+  }
+  let tol = Math.max(1e-12, tolerance)
+  let out: T[] = pts
+  for (let attempt = 0; attempt < 16; attempt++) {
+    keep.fill(0)
+    const tolSq = tol * tol
+    rdp(0, farIdx, tolSq)
+    rdp(farIdx, pts.length - 1, tolSq)
+    keep[pts.length - 1] = 1
+    out = []
+    for (let i = 0; i < pts.length; i++) if (keep[i]) out.push(pts[i])
+    if (out.length <= maxPoints) return out
+    tol *= 1.8
+  }
+  return out
+}
+
 /** 把 `[x, y]` 环里落在直线上的中间点去掉（格网追踪出来几乎全是直角拐点） */
 function simplifyRing(ring: Array<[number, number]>): Array<[number, number]> {
   const n = ring.length

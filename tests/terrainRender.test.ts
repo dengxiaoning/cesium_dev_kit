@@ -1085,3 +1085,65 @@ describe('笔刷光标：范围外收起、所有模式保持水平圆', () => {
     }
   })
 })
+
+describe('地形裁剪自愈（防止整区被原地形盖回）', () => {
+  function rawInstance() {
+    const Ctor = createTerrainEditModule() as any
+    const inst: any = new Ctor({}, {}, null, null, {})
+    const globe: any = { isDestroyed: () => false }
+    inst._viewer = { isDestroyed: () => false, scene: { globe } }
+    return { inst, globe }
+  }
+  function fakeCollection() {
+    return {
+      destroyed: false,
+      isDestroyed() {
+        return this.destroyed
+      },
+      destroy() {
+        this.destroyed = true
+      }
+    }
+  }
+
+  it('_ctx.clip 被清掉但 globe 上还挂着自己的集合时，_clearTerrainClip 仍能摘掉并销毁', () => {
+    const { inst, globe } = rawInstance()
+    const col = fakeCollection()
+    globe.clippingPolygons = col
+    inst._ctx.clip = null
+    inst._ctx.lastClipGlobe = globe
+    inst._ctx.lastClipCollection = col
+    inst._clearTerrainClip()
+    expect(globe.clippingPolygons).toBeUndefined()
+    expect(col.destroyed).toBe(true)
+    expect(inst._ctx.lastClipCollection).toBeNull()
+  })
+
+  it('签名没变但 globe 上的裁剪被外部换掉时，_syncTerrainClip 会重新挖洞', () => {
+    const { inst, globe } = rawInstance()
+    const grid = makeGrid(POLY_A, 100)
+    inst._grid = grid
+    inst._surface = { visible: true, parent: {} }
+    inst._root = { traverse: () => {} }
+    inst._editClipRings = [
+      [
+        [117.101, 36.251],
+        [117.111, 36.251],
+        [117.111, 36.261]
+      ]
+    ]
+    inst._editClipBounds = { minLng: 117.1, maxLng: 117.12, minLat: 36.25, maxLat: 36.27 }
+    let calls = 0
+    inst._applyTerrainClip = () => {
+      calls += 1
+      return inst
+    }
+    inst._syncTerrainClip()
+    expect(calls).toBe(1)
+    // 模拟 Cesium 把 globe 上的裁剪集合摘掉（原地形重新盖住编辑块）
+    globe.clippingPolygons = undefined
+    inst._ctx.clip = null
+    inst._syncTerrainClip()
+    expect(calls).toBe(2)
+  })
+})

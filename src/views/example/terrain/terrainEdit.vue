@@ -358,6 +358,21 @@ export default {
       this.scene = scene
       // 单帧循环交给 three 统一驱动：先渲染 cesium，再用同一帧的相机矩阵渲染 three
       threeJs.loop(() => this.scene.update())
+      // WebGL 上下文丢失 / 恢复兜底：Cesium 不支持上下文恢复（GPU 资源不会重建），
+      // 驱动重置后继续渲染只会一直黑屏。恢复后自动整页重载一次把场景重新建起来；
+      // 30 秒内只重载一次，避免驱动持续异常时陷入刷新死循环。
+      this._onCanvasContextRestored = () => {
+        try {
+          const key = '__terrainEditCtxReloadAt'
+          const last = Number(window.sessionStorage.getItem(key) || 0)
+          if (Date.now() - last < 30000) return
+          window.sessionStorage.setItem(key, String(Date.now()))
+        } catch {
+          // sessionStorage 不可用时直接重载
+        }
+        window.location.reload()
+      }
+      this.viewer.scene.canvas.addEventListener('webglcontextrestored', this._onCanvasContextRestored)
 
       // 先把镜头拉到默认编辑区，不等世界地形就绪 / 600 段高度场采样完。
       // 以前 focusArea 只在 setArea 完成后才调用：网络慢时页面会长时间停在远景地球，
@@ -1210,6 +1225,10 @@ export default {
     }
   },
   beforeUnmount () {
+    if (this._onCanvasContextRestored && this.viewer && this.viewer.scene && this.viewer.scene.canvas) {
+      this.viewer.scene.canvas.removeEventListener('webglcontextrestored', this._onCanvasContextRestored)
+    }
+    this._onCanvasContextRestored = null
     if (this.statsTimer) {
       clearInterval(this.statsTimer)
       this.statsTimer = null
